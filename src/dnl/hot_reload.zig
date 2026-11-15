@@ -64,8 +64,9 @@ pub const HotReloadWatcher = struct {
         }
 
         const ifd_res = std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK);
-        const inotify_fd: i32 = @intCast(ifd_res);
-        if (inotify_fd < 0) return error.InotifyInitFailed;
+        const signed_ifd: isize = @bitCast(ifd_res);
+        if (signed_ifd < 0) return error.InotifyInitFailed;
+        const inotify_fd: i32 = @intCast(signed_ifd);
         errdefer _ = std.os.linux.close(inotify_fd);
 
         const sfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
@@ -149,8 +150,9 @@ pub const HotReloadWatcher = struct {
         path_z[path.len] = 0;
 
         const wd_res = std.os.linux.inotify_add_watch(self.inotify_fd, &path_z, WATCH_MASK);
-        const wd: i32 = @intCast(wd_res);
-        if (wd >= 0) {
+        const signed_wd: isize = @bitCast(wd_res);
+        if (signed_wd >= 0) {
+            const wd: i32 = @intCast(signed_wd);
             // Update existing or append
             for (self.watches.items) |*w| {
                 if (std.mem.eql(u8, w.path, path)) {

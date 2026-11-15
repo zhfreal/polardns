@@ -71,6 +71,7 @@ pub const MatchLogger = struct {
         errdefer allocator.free(owned_path);
 
         const self = try allocator.create(MatchLogger);
+        errdefer allocator.destroy(self);
         self.* = .{
             .path = owned_path,
             .fd = std.atomic.Value(i32).init(-1),
@@ -94,8 +95,9 @@ pub const MatchLogger = struct {
         path_z[self.path.len] = 0;
 
         const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
-        const fd: i32 = @intCast(res);
-        if (fd < 0) return error.OpenFileFailed;
+        const signed_res: isize = @bitCast(res);
+        if (signed_res < 0) return error.OpenFileFailed;
+        const fd: i32 = @intCast(signed_res);
 
         self.fd.store(fd, .release);
     }
@@ -259,8 +261,9 @@ pub const RuleEngine = struct {
         path_z[clean_path.len] = 0;
 
         const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
-        const fd: i32 = @intCast(res);
-        if (fd < 0) return error.FileNotFound;
+        const signed_res: isize = @bitCast(res);
+        if (signed_res < 0) return error.FileNotFound;
+        const fd: i32 = @intCast(signed_res);
         defer _ = std.os.linux.close(fd);
 
         var buf: [131072]u8 = undefined;

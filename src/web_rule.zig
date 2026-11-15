@@ -71,8 +71,9 @@ pub fn writeFileAtomic(tmp_path: []const u8, final_path: []const u8, data: []con
     path_z[tmp_path.len] = 0;
 
     const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-    const fd: i32 = @intCast(res);
-    if (fd < 0) return error.OpenFileFailed;
+    const signed_res: isize = @bitCast(res);
+    if (signed_res < 0) return error.OpenFileFailed;
+    const fd: i32 = @intCast(signed_res);
 
     var written: usize = 0;
     while (written < data.len) {
@@ -100,9 +101,9 @@ pub fn createEmptyFile(path: []const u8) !void {
     path_z[path.len] = 0;
 
     const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-    const fd: i32 = @intCast(res);
-    if (fd >= 0) {
-        _ = std.os.linux.close(fd);
+    const signed_res: isize = @bitCast(res);
+    if (signed_res >= 0) {
+        _ = std.os.linux.close(@intCast(signed_res));
     }
 }
 

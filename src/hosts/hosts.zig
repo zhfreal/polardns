@@ -188,8 +188,9 @@ pub const Hosts = struct {
         path_z[path.len] = 0;
 
         const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
-        const fd: i32 = @intCast(res);
-        if (fd < 0) return error.FileNotFound;
+        const signed_res: isize = @bitCast(res);
+        if (signed_res < 0) return error.FileNotFound;
+        const fd: i32 = @intCast(signed_res);
         defer _ = std.os.linux.close(fd);
 
         var buf: [65536]u8 = undefined;

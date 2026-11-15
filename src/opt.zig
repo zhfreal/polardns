@@ -1,7 +1,7 @@
 //! Command line options parser and configuration merger for PolarDNS.
 //!
 //! Parses command-line arguments matching PolarDNS / chinadns-ng flags and aliases,
-//! validates mutual exclusivity, and merges with TOML / .conf configuration files.
+//! validates mutual exclusivity, and merges with TOML / YAML configuration files.
 
 const std = @import("std");
 const config = @import("config.zig");
@@ -755,7 +755,7 @@ pub const Opt = struct {
             \\Usage: polardns [OPTIONS]
             \\
             \\Options:
-            \\  -C, --config <FILE>           Config file path (.toml or .conf)
+            \\  -C, --config <FILE>           Config file path (.toml or .yaml)
             \\  -w, --workspace <DIR>         Workspace base directory for resolving relative paths
             \\      --user-agent <STR>        User-Agent header string [default: PolarDNS/1.23.0]
             \\  -b, --bind-addr <ADDRS>       Bind addresses (e.g. 127.0.0.1, ::1, unix:/path) [default: 127.0.0.1]
@@ -818,8 +818,9 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize
     path_z[path.len] = 0;
 
     const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
-    const fd: i32 = @intCast(res);
-    if (fd < 0) return error.FileNotFound;
+    const signed_res: isize = @bitCast(res);
+    if (signed_res < 0) return error.FileNotFound;
+    const fd: i32 = @intCast(signed_res);
     defer _ = std.os.linux.close(fd);
 
     var list = std.ArrayListUnmanaged(u8).empty;

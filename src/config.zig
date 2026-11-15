@@ -1,6 +1,6 @@
-//! Configuration file loader for PolarDNS (.toml and .conf).
+//! Configuration file loader for PolarDNS (.toml and .yaml).
 //!
-//! Parses PolarDNS structured TOML configuration:
+//! Parses PolarDNS structured TOML and YAML configurations:
 //! - [listeners], [listeners.tls] (ports, DoT/DoH/DoH3/DoQ, cert_pairs)
 //! - [upstreams.direct], [upstreams.proxy], [upstreams.groups.<name>], [upstreams.fallback]
 //! - [[rules]] (type = "upstream", tag = "...", domains = [...], path = "...")
@@ -9,6 +9,7 @@
 //! - Relative path resolution relative to workspace / config dir
 
 const std = @import("std");
+const build_info = @import("build_info");
 
 pub const CertPair = struct {
     cert: []const u8,
@@ -132,12 +133,24 @@ pub const ConfigFile = struct {
     pub fn parse(allocator: std.mem.Allocator, content: []const u8, config_path: ?[]const u8) !ConfigFile {
         var cfg = ConfigFile{ .allocator = allocator };
 
-        const is_toml = if (config_path) |p| std.mem.endsWith(u8, p, ".toml") else true;
+        const is_yaml = if (config_path) |p|
+            std.mem.endsWith(u8, p, ".yaml") or std.mem.endsWith(u8, p, ".yml")
+        else
+            false;
+        const is_toml = if (config_path) |p|
+            std.mem.endsWith(u8, p, ".toml")
+        else
+            !is_yaml;
 
-        if (is_toml) {
+        if (is_yaml) {
+            if (!build_info.enable_yaml) {
+                return error.YamlSupportDisabled;
+            }
+            try cfg.parseYaml(content);
+        } else if (is_toml) {
             try cfg.parseToml(content);
         } else {
-            try cfg.parseConf(content);
+            return error.UnsupportedConfigFormat;
         }
 
         // Path resolution
@@ -593,47 +606,673 @@ pub const ConfigFile = struct {
         }
     }
 
-    fn parseConf(self: *ConfigFile, content: []const u8) !void {
-        var it = std.mem.splitScalar(u8, content, '\n');
+    fn parseYaml(self: *ConfigFile, content: []const u8) !void {
+        if (!build_info.enable_yaml) return error.YamlSupportDisabled;
+
         var bind_addrs = std.ArrayListUnmanaged([]const u8).empty;
         var bind_ports = std.ArrayListUnmanaged(u16).empty;
+        var listen_list = std.ArrayListUnmanaged([]const u8).empty;
+        var iface_list = std.ArrayListUnmanaged([]const u8).empty;
+        var except_iface_list = std.ArrayListUnmanaged([]const u8).empty;
+        var dot_ports = std.ArrayListUnmanaged(u16).empty;
+        var doh_ports = std.ArrayListUnmanaged(u16).empty;
+        var doh3_ports = std.ArrayListUnmanaged(u16).empty;
+        var doq_ports = std.ArrayListUnmanaged(u16).empty;
+        var cert_pairs_list = std.ArrayListUnmanaged(CertPair).empty;
+
         var direct_srv = std.ArrayListUnmanaged([]const u8).empty;
         var proxy_srv = std.ArrayListUnmanaged([]const u8).empty;
+        var fallback_srv = std.ArrayListUnmanaged([]const u8).empty;
+        var groups_list = std.ArrayListUnmanaged(UpstreamGroupConfig).empty;
+        var rules_list = std.ArrayListUnmanaged(RuleConfig).empty;
+        var direct_sets_list = std.ArrayListUnmanaged([]const u8).empty;
+        var proxy_sets_list = std.ArrayListUnmanaged([]const u8).empty;
+        var adblock_list = std.ArrayListUnmanaged([]const u8).empty;
+        defer adblock_list.deinit(self.allocator);
+        var dns_rr_ip_list = std.ArrayListUnmanaged([]const u8).empty;
 
-        while (it.next()) |line_raw| {
-            const line = std.mem.trim(u8, line_raw, " \t\r");
-            if (line.len == 0 or line[0] == '#') continue;
+        // Pending rule tracking
+        var in_rule = false;
+        var rule_indent: usize = 0;
+        var current_rule_type: RuleType = .Upstream;
+        var current_rule_tag: ?[]const u8 = null;
+        var current_rule_path: ?[]const u8 = null;
+        var current_rule_url: ?[]const u8 = null;
+        var current_rule_refresh: ?u64 = null;
+        var current_rule_domains = std.ArrayListUnmanaged([]const u8).empty;
+        var rule_active_list: ?[]const u8 = null;
 
-            const split_idx = std.mem.indexOfAny(u8, line, " \t=") orelse line.len;
-            const key = std.mem.trim(u8, line[0..split_idx], " \t");
-            const val = if (split_idx < line.len)
-                std.mem.trim(u8, line[split_idx + 1 ..], " \t=")
-            else
-                "";
+        // Pending block cert_pair tracking
+        var pending_cert: ?[]const u8 = null;
+        var pending_key: ?[]const u8 = null;
 
-            if (std.mem.eql(u8, key, "bind-addr") or std.mem.eql(u8, key, "bind-address")) {
-                try bind_addrs.append(self.allocator, try self.allocator.dupe(u8, val));
-            } else if (std.mem.eql(u8, key, "bind-port") or std.mem.eql(u8, key, "port")) {
-                if (std.fmt.parseInt(u16, val, 10)) |p| {
-                    try bind_ports.append(self.allocator, p);
-                } else |_| {}
-            } else if (std.mem.eql(u8, key, "direct-dns") or std.mem.eql(u8, key, "polar-dns")) {
-                try direct_srv.append(self.allocator, try self.allocator.dupe(u8, val));
-            } else if (std.mem.eql(u8, key, "proxy-dns") or std.mem.eql(u8, key, "trust-dns")) {
-                try proxy_srv.append(self.allocator, try self.allocator.dupe(u8, val));
-            } else if (std.mem.eql(u8, key, "cache")) {
-                self.cache_size = std.fmt.parseInt(usize, val, 10) catch 0;
-            } else if (std.mem.eql(u8, key, "verbose")) {
-                self.verbose = true;
+        // Stack frame for section hierarchy
+        const Frame = struct {
+            indent: usize,
+            section: [64]u8,
+            section_len: usize,
+
+            fn getSection(frame: *const @This()) []const u8 {
+                return frame.section[0..frame.section_len];
+            }
+        };
+
+        var stack: [16]Frame = undefined;
+        var stack_len: usize = 0;
+
+        var active_list_key: ?[]const u8 = null;
+        var active_list_indent: usize = 0;
+
+        var line_it = std.mem.splitScalar(u8, content, '\n');
+        while (line_it.next()) |raw_line| {
+            const stripped = stripYamlComment(raw_line);
+            var line_indent: usize = 0;
+            while (line_indent < stripped.len and stripped[line_indent] == ' ') line_indent += 1;
+            const line = std.mem.trim(u8, stripped[line_indent..], " \t\r");
+            if (line.len == 0) continue;
+
+            const is_list_item = line[0] == '-' and (line.len == 1 or line[1] == ' ' or line[1] == '\t');
+
+            // Pop frames based on indent
+            if (!is_list_item) {
+                while (stack_len > 0 and stack[stack_len - 1].indent >= line_indent) {
+                    if (std.mem.eql(u8, stack[stack_len - 1].getSection(), "rules")) {
+                        try commitPendingRule(self.allocator, &rules_list, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &in_rule);
+                    }
+                    try commitPendingCertPair(self.allocator, &cert_pairs_list, &pending_cert, &pending_key);
+                    stack_len -= 1;
+                }
+                if (line_indent <= active_list_indent) {
+                    active_list_key = null;
+                }
+            } else {
+                while (stack_len > 0 and stack[stack_len - 1].indent > line_indent) {
+                    if (std.mem.eql(u8, stack[stack_len - 1].getSection(), "rules")) {
+                        try commitPendingRule(self.allocator, &rules_list, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &in_rule);
+                    }
+                    try commitPendingCertPair(self.allocator, &cert_pairs_list, &pending_cert, &pending_key);
+                    stack_len -= 1;
+                }
+            }
+
+            const current_section = if (stack_len > 0) stack[stack_len - 1].getSection() else "";
+
+            if (is_list_item) {
+                const item_raw = if (line.len > 1) std.mem.trim(u8, line[2..], " \t") else "";
+
+                if (std.mem.eql(u8, current_section, "rules")) {
+                    if (in_rule and rule_active_list != null and std.mem.eql(u8, rule_active_list.?, "domains") and line_indent > rule_indent) {
+                        const domain = parseYamlString(item_raw);
+                        if (domain.len > 0) {
+                            try current_rule_domains.append(self.allocator, try self.allocator.dupe(u8, domain));
+                        }
+                        continue;
+                    }
+
+                    try commitPendingRule(self.allocator, &rules_list, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &in_rule);
+                    in_rule = true;
+                    rule_indent = line_indent;
+                    rule_active_list = null;
+
+                    if (item_raw.len > 0) {
+                        if (splitYamlKeyValue(item_raw)) |kv| {
+                            applyRuleKey(self.allocator, kv.key, kv.val, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &rule_active_list) catch {};
+                        }
+                    }
+                    continue;
+                }
+
+                if (std.mem.eql(u8, current_section, "listeners.tls") and active_list_key != null and std.mem.eql(u8, active_list_key.?, "cert_pairs")) {
+                    try commitPendingCertPair(self.allocator, &cert_pairs_list, &pending_cert, &pending_key);
+                    if (item_raw.len > 0) {
+                        if (splitYamlKeyValue(item_raw)) |kv| {
+                            if (std.mem.eql(u8, kv.key, "cert")) {
+                                pending_cert = try self.allocator.dupe(u8, parseYamlString(kv.val));
+                            } else if (std.mem.eql(u8, kv.key, "key")) {
+                                pending_key = try self.allocator.dupe(u8, parseYamlString(kv.val));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                const val_item = parseYamlString(item_raw);
+                if (val_item.len == 0) continue;
+
+                if (std.mem.eql(u8, current_section, "") and active_list_key != null and std.mem.eql(u8, active_list_key.?, "adblock")) {
+                    try adblock_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                } else if (std.mem.eql(u8, current_section, "listeners")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "bind_addr")) {
+                            try bind_addrs.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "bind_port")) {
+                            if (std.fmt.parseInt(u16, val_item, 10)) |p| try bind_ports.append(self.allocator, p) else |_| {}
+                        } else if (std.mem.eql(u8, k, "listen")) {
+                            try listen_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "interface")) {
+                            try iface_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "except_interface")) {
+                            try except_iface_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "listeners.tls")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "dot_port")) {
+                            if (std.fmt.parseInt(u16, val_item, 10)) |p| try dot_ports.append(self.allocator, p) else |_| {}
+                        } else if (std.mem.eql(u8, k, "doh_port")) {
+                            if (std.fmt.parseInt(u16, val_item, 10)) |p| try doh_ports.append(self.allocator, p) else |_| {}
+                        } else if (std.mem.eql(u8, k, "doh3_port")) {
+                            if (std.fmt.parseInt(u16, val_item, 10)) |p| try doh3_ports.append(self.allocator, p) else |_| {}
+                        } else if (std.mem.eql(u8, k, "doq_port")) {
+                            if (std.fmt.parseInt(u16, val_item, 10)) |p| try doq_ports.append(self.allocator, p) else |_| {}
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.direct")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "servers")) {
+                            try direct_srv.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "sets")) {
+                            try direct_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.proxy")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "servers")) {
+                            try proxy_srv.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "sets")) {
+                            try proxy_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.fallback")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "servers")) {
+                            try fallback_srv.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                } else if (std.mem.startsWith(u8, current_section, "upstreams.groups.")) {
+                    const group_name = current_section["upstreams.groups.".len..];
+                    if (getOrCreateGroup(self.allocator, &groups_list, group_name)) |g| {
+                        if (active_list_key) |k| {
+                            if (std.mem.eql(u8, k, "servers")) {
+                                try appendStringToGroupServers(self.allocator, g, val_item);
+                            }
+                        }
+                    } else |_| {}
+                } else if (std.mem.eql(u8, current_section, "ipset")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "direct_sets") or std.mem.eql(u8, k, "polar_sets")) {
+                            try direct_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "proxy_sets") or std.mem.eql(u8, k, "gfw_sets")) {
+                            try proxy_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const kv = splitYamlKeyValue(line) orelse continue;
+            const key = kv.key;
+            const val = kv.val;
+
+            if (std.mem.eql(u8, current_section, "rules") and in_rule and line_indent > rule_indent) {
+                if (val.len == 0) {
+                    rule_active_list = key;
+                } else {
+                    rule_active_list = null;
+                    applyRuleKey(self.allocator, key, val, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &rule_active_list) catch {};
+                }
+                continue;
+            }
+
+            if (std.mem.eql(u8, current_section, "listeners.tls") and active_list_key != null and std.mem.eql(u8, active_list_key.?, "cert_pairs")) {
+                if (std.mem.eql(u8, key, "cert")) {
+                    pending_cert = try self.allocator.dupe(u8, parseYamlString(val));
+                } else if (std.mem.eql(u8, key, "key")) {
+                    pending_key = try self.allocator.dupe(u8, parseYamlString(val));
+                }
+                try commitPendingCertPair(self.allocator, &cert_pairs_list, &pending_cert, &pending_key);
+                continue;
+            }
+
+            if (val.len == 0) {
+                const parent = current_section;
+                if (parent.len == 0) {
+                    if (std.mem.eql(u8, key, "listeners")) {
+                        pushSection(&stack, &stack_len, line_indent, "listeners");
+                    } else if (std.mem.eql(u8, key, "upstreams")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams");
+                    } else if (std.mem.eql(u8, key, "rules")) {
+                        pushSection(&stack, &stack_len, line_indent, "rules");
+                    } else if (std.mem.eql(u8, key, "hosts")) {
+                        pushSection(&stack, &stack_len, line_indent, "hosts");
+                    } else if (std.mem.eql(u8, key, "cache")) {
+                        pushSection(&stack, &stack_len, line_indent, "cache");
+                    } else if (std.mem.eql(u8, key, "ssl")) {
+                        pushSection(&stack, &stack_len, line_indent, "ssl");
+                    } else if (std.mem.eql(u8, key, "ipset")) {
+                        pushSection(&stack, &stack_len, line_indent, "ipset");
+                    } else if (std.mem.eql(u8, key, "limits")) {
+                        pushSection(&stack, &stack_len, line_indent, "limits");
+                    } else if (std.mem.eql(u8, key, "logging")) {
+                        pushSection(&stack, &stack_len, line_indent, "logging");
+                    } else {
+                        active_list_key = key;
+                        active_list_indent = line_indent;
+                    }
+                } else if (std.mem.eql(u8, parent, "listeners")) {
+                    if (std.mem.eql(u8, key, "tls")) {
+                        pushSection(&stack, &stack_len, line_indent, "listeners.tls");
+                    } else {
+                        active_list_key = key;
+                        active_list_indent = line_indent;
+                    }
+                } else if (std.mem.eql(u8, parent, "upstreams")) {
+                    if (std.mem.eql(u8, key, "direct")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams.direct");
+                    } else if (std.mem.eql(u8, key, "proxy")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams.proxy");
+                    } else if (std.mem.eql(u8, key, "fallback")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams.fallback");
+                    } else if (std.mem.eql(u8, key, "groups")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams.groups");
+                    } else {
+                        active_list_key = key;
+                        active_list_indent = line_indent;
+                    }
+                } else if (std.mem.eql(u8, parent, "upstreams.groups")) {
+                    var s_buf: [64]u8 = undefined;
+                    const sec = std.fmt.bufPrint(&s_buf, "upstreams.groups.{s}", .{key}) catch "upstreams.groups";
+                    pushSection(&stack, &stack_len, line_indent, sec);
+                    _ = getOrCreateGroup(self.allocator, &groups_list, key) catch {};
+                } else {
+                    active_list_key = key;
+                    active_list_indent = line_indent;
+                }
+            } else {
+                if (std.mem.eql(u8, current_section, "")) {
+                    if (std.mem.eql(u8, key, "workspace")) {
+                        if (self.workspace) |ws| self.allocator.free(ws);
+                        self.workspace = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "user_agent") or std.mem.eql(u8, key, "user-agent")) {
+                        if (self.user_agent) |ua| self.allocator.free(ua);
+                        self.user_agent = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "adblock")) {
+                        try parseStringArray(self.allocator, val, &adblock_list);
+                    }
+                } else if (std.mem.eql(u8, current_section, "listeners")) {
+                    if (std.mem.eql(u8, key, "bind_addr")) {
+                        try parseStringArray(self.allocator, val, &bind_addrs);
+                    } else if (std.mem.eql(u8, key, "bind_port")) {
+                        try parseU16Array(self.allocator, val, &bind_ports);
+                    } else if (std.mem.eql(u8, key, "udp_only")) {
+                        self.udp_only = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "listen")) {
+                        try parseStringArray(self.allocator, val, &listen_list);
+                    } else if (std.mem.eql(u8, key, "interface")) {
+                        try parseStringArray(self.allocator, val, &iface_list);
+                    } else if (std.mem.eql(u8, key, "except_interface")) {
+                        try parseStringArray(self.allocator, val, &except_iface_list);
+                    } else if (std.mem.eql(u8, key, "bind_interfaces")) {
+                        self.bind_interfaces = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "bind_dynamic")) {
+                        self.bind_dynamic = parseYamlBool(val);
+                    }
+                } else if (std.mem.eql(u8, current_section, "listeners.tls")) {
+                    if (std.mem.eql(u8, key, "enable_dot")) {
+                        self.enable_dot = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "dot_port")) {
+                        try parseU16Array(self.allocator, val, &dot_ports);
+                    } else if (std.mem.eql(u8, key, "enable_doh")) {
+                        self.enable_doh = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "doh_port")) {
+                        try parseU16Array(self.allocator, val, &doh_ports);
+                    } else if (std.mem.eql(u8, key, "enable_doh3")) {
+                        self.enable_doh3 = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "doh3_port")) {
+                        try parseU16Array(self.allocator, val, &doh3_ports);
+                    } else if (std.mem.eql(u8, key, "enable_doq")) {
+                        self.enable_doq = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "doq_port")) {
+                        try parseU16Array(self.allocator, val, &doq_ports);
+                    } else if (std.mem.eql(u8, key, "doh_path")) {
+                        if (self.doh_path_owned) self.allocator.free(self.doh_path);
+                        self.doh_path = try self.allocator.dupe(u8, parseYamlString(val));
+                        self.doh_path_owned = true;
+                    } else if (std.mem.eql(u8, key, "cert_file")) {
+                        if (self.cert_file) |cf| self.allocator.free(cf);
+                        self.cert_file = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "key_file")) {
+                        if (self.key_file) |kf| self.allocator.free(kf);
+                        self.key_file = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "strict_sni")) {
+                        self.strict_sni = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "quic_idle_timeout_ms")) {
+                        self.quic_idle_timeout_ms = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 30000;
+                    } else if (std.mem.eql(u8, key, "cert_pairs")) {
+                        try parseCertPairs(self.allocator, val, &cert_pairs_list);
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.direct")) {
+                    if (std.mem.eql(u8, key, "servers")) {
+                        try parseStringArray(self.allocator, val, &direct_srv);
+                    } else if (std.mem.eql(u8, key, "no_ipv6")) {
+                        self.direct_no_ipv6 = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "all")) {
+                        self.direct_all = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "sets")) {
+                        try parseStringArray(self.allocator, val, &direct_sets_list);
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.proxy")) {
+                    if (std.mem.eql(u8, key, "servers")) {
+                        try parseStringArray(self.allocator, val, &proxy_srv);
+                    } else if (std.mem.eql(u8, key, "no_ipv6")) {
+                        self.proxy_no_ipv6 = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "all")) {
+                        self.proxy_all = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "sets")) {
+                        try parseStringArray(self.allocator, val, &proxy_sets_list);
+                    }
+                } else if (std.mem.eql(u8, current_section, "upstreams.fallback")) {
+                    if (std.mem.eql(u8, key, "servers")) {
+                        try parseStringArray(self.allocator, val, &fallback_srv);
+                    } else if (std.mem.eql(u8, key, "all")) {
+                        self.fallback_all = parseYamlBool(val);
+                    }
+                } else if (std.mem.startsWith(u8, current_section, "upstreams.groups.")) {
+                    const group_name = current_section["upstreams.groups.".len..];
+                    if (getOrCreateGroup(self.allocator, &groups_list, group_name)) |g| {
+                        if (std.mem.eql(u8, key, "servers")) {
+                            var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                            try parseStringArray(self.allocator, val, &s_arr);
+                            g.servers = try s_arr.toOwnedSlice(self.allocator);
+                        } else if (std.mem.eql(u8, key, "no_ipv6")) {
+                            g.no_ipv6 = parseYamlBool(val);
+                        } else if (std.mem.eql(u8, key, "all")) {
+                            g.all = parseYamlBool(val);
+                        } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                            var q_arr = std.ArrayListUnmanaged(u16).empty;
+                            try parseU16Array(self.allocator, val, &q_arr);
+                            g.filter_qtype = try q_arr.toOwnedSlice(self.allocator);
+                        }
+                    } else |_| {}
+                } else if (std.mem.eql(u8, current_section, "hosts")) {
+                    if (std.mem.eql(u8, key, "hosts_file")) {
+                        if (self.hosts_file) |hf| self.allocator.free(hf);
+                        self.hosts_file = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else {
+                        var ip_s = parseYamlString(val);
+                        if (ip_s.len >= 2 and ip_s[0] == '[' and ip_s[ip_s.len - 1] == ']') {
+                            ip_s = parseYamlString(std.mem.trim(u8, ip_s[1 .. ip_s.len - 1], " \t"));
+                        }
+                        if (ip_s.len > 0) {
+                            const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ key, ip_s });
+                            try dns_rr_ip_list.append(self.allocator, entry);
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "cache")) {
+                    if (std.mem.eql(u8, key, "size")) {
+                        self.cache_size = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 0;
+                    } else if (std.mem.eql(u8, key, "stale")) {
+                        self.cache_stale = std.fmt.parseInt(i32, parseYamlString(val), 10) catch 0;
+                    } else if (std.mem.eql(u8, key, "refresh")) {
+                        self.cache_refresh = std.fmt.parseInt(u8, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "nodata_ttl")) {
+                        self.cache_nodata_ttl = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 60;
+                    } else if (std.mem.eql(u8, key, "min_ttl")) {
+                        self.cache_min_ttl = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "max_ttl")) {
+                        self.cache_max_ttl = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "db_path") or std.mem.eql(u8, key, "db")) {
+                        if (self.cache_db) |cd| self.allocator.free(cd);
+                        self.cache_db = try self.allocator.dupe(u8, parseYamlString(val));
+                    }
+                } else if (std.mem.eql(u8, current_section, "ipset")) {
+                    if (std.mem.eql(u8, key, "direct_sets") or std.mem.eql(u8, key, "polar_sets")) {
+                        try parseStringArray(self.allocator, val, &direct_sets_list);
+                    } else if (std.mem.eql(u8, key, "proxy_sets") or std.mem.eql(u8, key, "gfw_sets")) {
+                        try parseStringArray(self.allocator, val, &proxy_sets_list);
+                    } else if (std.mem.eql(u8, key, "no_ipset_blacklist")) {
+                        self.no_ipset_blacklist = parseYamlBool(val);
+                    }
+                } else if (std.mem.eql(u8, current_section, "limits")) {
+                    if (std.mem.eql(u8, key, "timeout_ms")) {
+                        self.timeout_ms = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 1000;
+                    } else if (std.mem.eql(u8, key, "tcp_idle_timeout_ms")) {
+                        self.tcp_idle_timeout_ms = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 10000;
+                    } else if (std.mem.eql(u8, key, "quic_idle_timeout_ms")) {
+                        self.quic_idle_timeout_ms = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 30000;
+                    } else if (std.mem.eql(u8, key, "queue_timeout_ms")) {
+                        self.queue_timeout_ms = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 2000;
+                    } else if (std.mem.eql(u8, key, "max_concurrent_queries")) {
+                        self.max_concurrent_queries = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 1000;
+                    } else if (std.mem.eql(u8, key, "max_client_connections")) {
+                        self.max_client_connections = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 1024;
+                    } else if (std.mem.eql(u8, key, "worker_threads")) {
+                        self.worker_threads = std.fmt.parseInt(usize, parseYamlString(val), 10) catch null;
+                    }
+                } else if (std.mem.eql(u8, current_section, "logging")) {
+                    if (std.mem.eql(u8, key, "verbose")) {
+                        self.verbose = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "log_file")) {
+                        if (self.log_file) |lf| self.allocator.free(lf);
+                        self.log_file = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "log_level")) {
+                        if (self.log_level) |ll| self.allocator.free(ll);
+                        self.log_level = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "log_dns_match")) {
+                        if (self.log_dns_match) |ldm| self.allocator.free(ldm);
+                        self.log_dns_match = try self.allocator.dupe(u8, parseYamlString(val));
+                    } else if (std.mem.eql(u8, key, "log_dns_result")) {
+                        if (self.log_dns_result) |ldr| self.allocator.free(ldr);
+                        self.log_dns_result = try self.allocator.dupe(u8, parseYamlString(val));
+                    }
+                }
             }
         }
 
-        if (bind_addrs.items.len > 0) self.bind_addr = try bind_addrs.toOwnedSlice(self.allocator);
-        if (bind_ports.items.len > 0) self.bind_port = try bind_ports.toOwnedSlice(self.allocator);
-        if (direct_srv.items.len > 0) self.direct_servers = try direct_srv.toOwnedSlice(self.allocator);
-        if (proxy_srv.items.len > 0) self.proxy_servers = try proxy_srv.toOwnedSlice(self.allocator);
+        try commitPendingRule(self.allocator, &rules_list, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &in_rule);
+        try commitPendingCertPair(self.allocator, &cert_pairs_list, &pending_cert, &pending_key);
+
+        self.bind_addr = try bind_addrs.toOwnedSlice(self.allocator);
+        self.bind_port = try bind_ports.toOwnedSlice(self.allocator);
+        self.listen = try listen_list.toOwnedSlice(self.allocator);
+        self.interface = try iface_list.toOwnedSlice(self.allocator);
+        self.except_interface = try except_iface_list.toOwnedSlice(self.allocator);
+        self.dot_port = try dot_ports.toOwnedSlice(self.allocator);
+        self.doh_port = try doh_ports.toOwnedSlice(self.allocator);
+        self.doh3_port = try doh3_ports.toOwnedSlice(self.allocator);
+        self.doq_port = try doq_ports.toOwnedSlice(self.allocator);
+        self.cert_pairs = try cert_pairs_list.toOwnedSlice(self.allocator);
+
+        self.direct_servers = try direct_srv.toOwnedSlice(self.allocator);
+        self.proxy_servers = try proxy_srv.toOwnedSlice(self.allocator);
+        self.fallback_servers = try fallback_srv.toOwnedSlice(self.allocator);
+        self.custom_groups = try groups_list.toOwnedSlice(self.allocator);
+        self.rules = try rules_list.toOwnedSlice(self.allocator);
+        self.direct_sets = try direct_sets_list.toOwnedSlice(self.allocator);
+        self.proxy_sets = try proxy_sets_list.toOwnedSlice(self.allocator);
+        if (adblock_list.items.len > 0) self.adblock = try adblock_list.toOwnedSlice(self.allocator);
+        if (dns_rr_ip_list.items.len > 0) self.dns_rr_ip = try dns_rr_ip_list.toOwnedSlice(self.allocator);
+
+        for (self.rules) |r| {
+            if (r.rule_type == .Default) {
+                self.default_tag = r.tag;
+                break;
+            }
+        }
     }
 };
+
+fn commitPendingRule(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayListUnmanaged(RuleConfig),
+    r_type: *RuleType,
+    r_tag: *?[]const u8,
+    r_path: *?[]const u8,
+    r_url: *?[]const u8,
+    r_refresh: *?u64,
+    r_domains: *std.ArrayListUnmanaged([]const u8),
+    in_r: *bool,
+) !void {
+    if (!in_r.*) return;
+    try list.append(allocator, .{
+        .rule_type = r_type.*,
+        .tag = r_tag.* orelse try allocator.dupe(u8, "direct"),
+        .path = r_path.*,
+        .url = r_url.*,
+        .refresh = r_refresh.*,
+        .domains = try r_domains.toOwnedSlice(allocator),
+    });
+    r_tag.* = null;
+    r_path.* = null;
+    r_url.* = null;
+    r_refresh.* = null;
+    r_domains.* = std.ArrayListUnmanaged([]const u8).empty;
+    r_type.* = .Upstream;
+    in_r.* = false;
+}
+
+fn commitPendingCertPair(
+    allocator: std.mem.Allocator,
+    list: *std.ArrayListUnmanaged(CertPair),
+    cert_ref: *?[]const u8,
+    key_ref: *?[]const u8,
+) !void {
+    if (cert_ref.*) |c| {
+        if (key_ref.*) |k| {
+            try list.append(allocator, .{ .cert = c, .key = k });
+            cert_ref.* = null;
+            key_ref.* = null;
+        }
+    }
+}
+
+fn pushSection(stack: anytype, stack_len: *usize, indent: usize, section_str: []const u8) void {
+    if (stack_len.* < stack.len) {
+        var f = &stack[stack_len.*];
+        f.indent = indent;
+        const copy_len = @min(section_str.len, f.section.len);
+        @memcpy(f.section[0..copy_len], section_str[0..copy_len]);
+        f.section_len = copy_len;
+        stack_len.* += 1;
+    }
+}
+
+fn stripYamlComment(line: []const u8) []const u8 {
+    var in_single = false;
+    var in_double = false;
+    for (line, 0..) |c, i| {
+        if (c == '\'' and !in_double) {
+            in_single = !in_single;
+        } else if (c == '"' and !in_single) {
+            in_double = !in_double;
+        } else if (c == '#' and !in_single and !in_double) {
+            return line[0..i];
+        }
+    }
+    return line;
+}
+
+fn splitYamlKeyValue(line: []const u8) ?struct { key: []const u8, val: []const u8 } {
+    var in_single = false;
+    var in_double = false;
+    for (line, 0..) |c, i| {
+        if (c == '\'' and !in_double) {
+            in_single = !in_single;
+        } else if (c == '"' and !in_single) {
+            in_double = !in_double;
+        } else if (c == ':' and !in_single and !in_double) {
+            if (i + 1 == line.len or line[i + 1] == ' ' or line[i + 1] == '\t') {
+                const k = std.mem.trim(u8, line[0..i], " \t");
+                const v = if (i + 1 < line.len) std.mem.trim(u8, line[i + 1 ..], " \t") else "";
+                return .{ .key = k, .val = v };
+            }
+        }
+    }
+    return null;
+}
+
+fn parseYamlString(val: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, val, " \t\r");
+    if (trimmed.len >= 2) {
+        if ((trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') or
+            (trimmed[0] == '\'' and trimmed[trimmed.len - 1] == '\''))
+        {
+            return trimmed[1 .. trimmed.len - 1];
+        }
+    }
+    return trimmed;
+}
+
+fn parseYamlBool(val: []const u8) bool {
+    const s = std.mem.trim(u8, val, " \t\r\"'");
+    return std.mem.eql(u8, s, "true") or
+        std.mem.eql(u8, s, "yes") or
+        std.mem.eql(u8, s, "on") or
+        std.mem.eql(u8, s, "1");
+}
+
+fn applyRuleKey(
+    allocator: std.mem.Allocator,
+    key: []const u8,
+    val: []const u8,
+    rule_type: *RuleType,
+    rule_tag: *?[]const u8,
+    rule_path: *?[]const u8,
+    rule_url: *?[]const u8,
+    rule_refresh: *?u64,
+    rule_domains: *std.ArrayListUnmanaged([]const u8),
+    rule_active_list: *?[]const u8,
+) !void {
+    if (std.mem.eql(u8, key, "type")) {
+        const s = parseYamlString(val);
+        if (std.mem.eql(u8, s, "default")) {
+            rule_type.* = .Default;
+        } else {
+            rule_type.* = .Upstream;
+        }
+    } else if (std.mem.eql(u8, key, "tag")) {
+        if (rule_tag.*) |t| allocator.free(t);
+        rule_tag.* = try allocator.dupe(u8, parseYamlString(val));
+    } else if (std.mem.eql(u8, key, "path")) {
+        if (rule_path.*) |p| allocator.free(p);
+        rule_path.* = try allocator.dupe(u8, parseYamlString(val));
+    } else if (std.mem.eql(u8, key, "url")) {
+        if (rule_url.*) |u| allocator.free(u);
+        rule_url.* = try allocator.dupe(u8, parseYamlString(val));
+    } else if (std.mem.eql(u8, key, "refresh")) {
+        rule_refresh.* = std.fmt.parseInt(u64, parseYamlString(val), 10) catch null;
+    } else if (std.mem.eql(u8, key, "domains")) {
+        if (val.len > 0) {
+            try parseStringArray(allocator, val, rule_domains);
+        } else {
+            rule_active_list.* = "domains";
+        }
+    }
+}
+
+fn getOrCreateGroup(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(UpstreamGroupConfig), name: []const u8) !*UpstreamGroupConfig {
+    for (list.items) |*g| {
+        if (std.mem.eql(u8, g.name, name)) return g;
+    }
+    const new_g = UpstreamGroupConfig{
+        .name = try allocator.dupe(u8, name),
+    };
+    try list.append(allocator, new_g);
+    return &list.items[list.items.len - 1];
+}
+
+fn appendStringToGroupServers(allocator: std.mem.Allocator, group: *UpstreamGroupConfig, server: []const u8) !void {
+    var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+    for (group.servers) |s| {
+        try s_arr.append(allocator, s);
+    }
+    if (group.servers.len > 0) allocator.free(group.servers);
+    try s_arr.append(allocator, try allocator.dupe(u8, server));
+    group.servers = try s_arr.toOwnedSlice(allocator);
+}
+
+const parseTomlString = parseYamlString;
+const parseTomlBool = parseYamlBool;
 
 fn countChar(s: []const u8, c: u8) usize {
     var count: usize = 0;
@@ -650,33 +1289,36 @@ fn resolveSinglePath(allocator: std.mem.Allocator, path: []const u8, base_dir: [
     return resolved;
 }
 
-fn parseTomlString(val: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, val, " \t\r");
-    if (trimmed.len >= 2 and ((trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') or
-        (trimmed[0] == '\'' and trimmed[trimmed.len - 1] == '\'')))
-    {
-        return trimmed[1 .. trimmed.len - 1];
-    }
-    return trimmed;
-}
-
-fn parseTomlBool(val: []const u8) bool {
-    const s = std.mem.trim(u8, val, " \t\r");
-    return std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1");
-}
-
 fn parseStringArray(allocator: std.mem.Allocator, val: []const u8, list: *std.ArrayListUnmanaged([]const u8)) !void {
     var s = std.mem.trim(u8, val, " \t\r");
     if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') {
         s = s[1 .. s.len - 1];
     }
 
-    var it = std.mem.splitScalar(u8, s, ',');
-    while (it.next()) |item_raw| {
-        const item = parseTomlString(item_raw);
+    var idx: usize = 0;
+    while (idx < s.len) {
+        while (idx < s.len and (s[idx] == ' ' or s[idx] == '\t' or s[idx] == ',')) idx += 1;
+        if (idx >= s.len) break;
+
+        const start = idx;
+        var in_single = false;
+        var in_double = false;
+        while (idx < s.len) : (idx += 1) {
+            const c = s[idx];
+            if (c == '\'' and !in_double) {
+                in_single = !in_single;
+            } else if (c == '"' and !in_single) {
+                in_double = !in_double;
+            } else if (c == ',' and !in_single and !in_double) {
+                break;
+            }
+        }
+        const raw_item = s[start..idx];
+        const item = parseYamlString(raw_item);
         if (item.len > 0) {
             try list.append(allocator, try allocator.dupe(u8, item));
         }
+        if (idx < s.len and s[idx] == ',') idx += 1;
     }
 }
 
@@ -709,9 +1351,13 @@ fn parseCertPairs(allocator: std.mem.Allocator, val: []const u8, list: *std.Arra
 
         var it = std.mem.splitScalar(u8, inner, ',');
         while (it.next()) |part| {
-            var kv = std.mem.splitScalar(u8, part, '=');
+            var sep: u8 = '=';
+            if (std.mem.indexOfScalar(u8, part, '=') == null and std.mem.indexOfScalar(u8, part, ':') != null) {
+                sep = ':';
+            }
+            var kv = std.mem.splitScalar(u8, part, sep);
             const k = std.mem.trim(u8, kv.next() orelse continue, " \t");
-            const v = parseTomlString(kv.next() orelse continue);
+            const v = parseYamlString(kv.next() orelse continue);
             if (std.mem.eql(u8, k, "cert")) {
                 cert_str = try allocator.dupe(u8, v);
             } else if (std.mem.eql(u8, k, "key")) {
@@ -806,26 +1452,161 @@ test "config: parse full TOML configuration" {
     try std.testing.expect(cfg.verbose);
 }
 
-test "config: parse .conf configuration" {
-    const conf_content =
-        \\# Sample legacy conf
-        \\bind-addr 127.0.0.1
-        \\bind-addr 0.0.0.0
-        \\direct-dns 114.114.114.114
-        \\proxy-dns 8.8.8.8
-        \\verbose
+test "config: parse full YAML configuration" {
+    if (!build_info.enable_yaml) return;
+    const yaml_content =
+        \\workspace: "."
+        \\user_agent: "PolarDNS/1.23.0"
+        \\
+        \\listeners:
+        \\  bind_addr:
+        \\    - "127.0.0.1"
+        \\    - "::1"
+        \\  bind_port: [1053, 5353]
+        \\  udp_only: false
+        \\  listen: ["unix:/tmp/dns.sock"]
+        \\
+        \\  tls:
+        \\    enable_dot: true
+        \\    dot_port: [8530]
+        \\    enable_doh: true
+        \\    doh_port: [8443]
+        \\    cert_pairs:
+        \\      - cert: "test.crt"
+        \\        key: "test.key"
+        \\
+        \\upstreams:
+        \\  direct:
+        \\    servers:
+        \\      - "udp://114.114.114.114:53"
+        \\      - "tcp://223.5.5.5:53"
+        \\    no_ipv6: true
+        \\
+        \\  proxy:
+        \\    servers:
+        \\      - "tls://8.8.8.8:853"
+        \\
+        \\  groups:
+        \\    streaming:
+        \\      servers:
+        \\        - "https://dns.google/dns-query"
+        \\      all: true
+        \\
+        \\rules:
+        \\  - type: upstream
+        \\    tag: proxy
+        \\    domains:
+        \\      - "google.com"
+        \\      - "+.youtube.com"
+        \\
+        \\  - type: default
+        \\    tag: direct
+        \\
+        \\logging:
+        \\  verbose: true
     ;
 
     const allocator = std.testing.allocator;
-    var cfg = try ConfigFile.parse(allocator, conf_content, "/etc/polardns/chinadns-ng.conf");
+    var cfg = try ConfigFile.parse(allocator, yaml_content, "/etc/polardns/config.yaml");
     defer cfg.deinit();
 
+    try std.testing.expectEqualStrings(".", cfg.workspace.?);
+    try std.testing.expectEqualStrings("PolarDNS/1.23.0", cfg.user_agent.?);
     try std.testing.expectEqual(@as(usize, 2), cfg.bind_addr.len);
     try std.testing.expectEqualStrings("127.0.0.1", cfg.bind_addr[0]);
-    try std.testing.expectEqualStrings("0.0.0.0", cfg.bind_addr[1]);
-    try std.testing.expectEqual(@as(usize, 1), cfg.direct_servers.len);
-    try std.testing.expectEqualStrings("114.114.114.114", cfg.direct_servers[0]);
-    try std.testing.expectEqual(@as(usize, 1), cfg.proxy_servers.len);
-    try std.testing.expectEqualStrings("8.8.8.8", cfg.proxy_servers[0]);
+    try std.testing.expectEqual(@as(u16, 1053), cfg.bind_port[0]);
+    try std.testing.expect(cfg.enable_dot);
+    try std.testing.expectEqual(@as(u16, 8530), cfg.dot_port[0]);
+    try std.testing.expectEqual(@as(usize, 1), cfg.cert_pairs.len);
+    try std.testing.expectEqualStrings("./test.crt", cfg.cert_pairs[0].cert);
+
+    try std.testing.expect(cfg.direct_no_ipv6);
+    try std.testing.expectEqual(@as(usize, 2), cfg.direct_servers.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_groups.len);
+    try std.testing.expectEqualStrings("streaming", cfg.custom_groups[0].name);
+    try std.testing.expect(cfg.custom_groups[0].all);
+
+    try std.testing.expectEqual(@as(usize, 2), cfg.rules.len);
+    try std.testing.expectEqual(RuleType.Upstream, cfg.rules[0].rule_type);
+    try std.testing.expectEqualStrings("proxy", cfg.rules[0].tag);
+    try std.testing.expectEqualStrings("direct", cfg.default_tag);
     try std.testing.expect(cfg.verbose);
+}
+
+fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize) ![]u8 {
+    var path_z: [512:0]u8 = undefined;
+    if (path.len >= path_z.len) return error.NameTooLong;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+
+    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const signed_res: isize = @bitCast(res);
+    if (signed_res < 0) return error.FileNotFound;
+    const fd: i32 = @intCast(signed_res);
+    defer _ = std.os.linux.close(fd);
+
+    var list = std.ArrayListUnmanaged(u8).empty;
+    errdefer list.deinit(allocator);
+
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const rc = std.os.linux.read(fd, &chunk, chunk.len);
+        if (rc < 0) return error.ReadFailed;
+        if (rc == 0) break;
+        const n: usize = @intCast(rc);
+        if (list.items.len + n > max_size) return error.FileTooLarge;
+        try list.appendSlice(allocator, chunk[0..n]);
+    }
+
+    return list.toOwnedSlice(allocator);
+}
+
+test "config: load examples/config.toml" {
+    const allocator = std.testing.allocator;
+    const content = readFileAlloc(allocator, "examples/config.toml", 1024 * 1024) catch return;
+    defer allocator.free(content);
+    var cfg = try ConfigFile.parse(allocator, content, "examples/config.toml");
+    defer cfg.deinit();
+
+    try std.testing.expectEqualStrings("/etc/polardns", cfg.workspace.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.bind_addr.len);
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.bind_addr[0]);
+    try std.testing.expectEqualStrings("::1", cfg.bind_addr[1]);
+    try std.testing.expectEqual(@as(usize, 1), cfg.bind_port.len);
+    try std.testing.expectEqual(@as(u16, 1054), cfg.bind_port[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.direct_servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.proxy_servers.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.fallback_servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups.len);
+}
+
+test "config: load examples/config.yaml" {
+    if (!build_info.enable_yaml) return;
+    const allocator = std.testing.allocator;
+    const content = readFileAlloc(allocator, "examples/config.yaml", 1024 * 1024) catch return;
+    defer allocator.free(content);
+    var cfg = try ConfigFile.parse(allocator, content, "examples/config.yaml");
+    defer cfg.deinit();
+
+    try std.testing.expectEqualStrings("/etc/polardns", cfg.workspace.?);
+    try std.testing.expectEqual(@as(usize, 2), cfg.bind_addr.len);
+    try std.testing.expectEqualStrings("127.0.0.1", cfg.bind_addr[0]);
+    try std.testing.expectEqualStrings("::1", cfg.bind_addr[1]);
+    try std.testing.expectEqual(@as(usize, 1), cfg.bind_port.len);
+    try std.testing.expectEqual(@as(u16, 1054), cfg.bind_port[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.direct_servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.proxy_servers.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.fallback_servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups.len);
+    try std.testing.expect(cfg.rules.len >= 5);
+}
+
+test "config: reject unsupported .conf format" {
+    const conf_content =
+        \\bind-addr 127.0.0.1
+        \\direct-dns 114.114.114.114
+    ;
+    const allocator = std.testing.allocator;
+    const res = ConfigFile.parse(allocator, conf_content, "/etc/polardns/chinadns-ng.conf");
+    try std.testing.expectError(error.UnsupportedConfigFormat, res);
 }

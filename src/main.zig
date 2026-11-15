@@ -428,6 +428,10 @@ pub const PolarApp = struct {
             re.deinit();
             self.rule_engine = null;
         }
+        if (self.match_logger) |ml| {
+            ml.deinit();
+            self.match_logger = null;
+        }
 
         // Deinit hosts
         if (self.hosts_inst) |*h| {

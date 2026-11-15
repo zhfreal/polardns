@@ -581,9 +581,9 @@ fn fileCreate(path: []const u8) !i32 {
     path_z[path.len] = 0;
 
     const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-    const fd: i32 = @intCast(res);
-    if (fd < 0) return error.SystemResources;
-    return fd;
+    const signed_res: isize = @bitCast(res);
+    if (signed_res < 0) return error.SystemResources;
+    return @intCast(signed_res);
 }
 
 fn fileOpen(path: []const u8) !i32 {
@@ -593,9 +593,9 @@ fn fileOpen(path: []const u8) !i32 {
     path_z[path.len] = 0;
 
     const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
-    const fd: i32 = @intCast(res);
-    if (fd < 0) return error.FileNotFound;
-    return fd;
+    const signed_res: isize = @bitCast(res);
+    if (signed_res < 0) return error.FileNotFound;
+    return @intCast(signed_res);
 }
 
 fn fileClose(fd: i32) void {

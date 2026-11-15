@@ -5,6 +5,12 @@ pub const matcher_mod = @import("matcher.zig");
 pub const DnlMatcher = matcher_mod.DnlMatcher;
 pub const MatchResult = matcher_mod.MatchResult;
 
+const build_info = @import("build_info");
+
+pub const enable_yaml: bool = build_info.enable_yaml;
+pub const enable_file_log: bool = build_info.enable_file_log;
+
+
 pub const RwLock = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
@@ -241,7 +247,10 @@ pub const RuleEngine = struct {
             return;
         }
 
-        const is_yaml = std.mem.endsWith(u8, clean_path, ".yaml") or std.mem.endsWith(u8, clean_path, ".yml");
+        const is_yaml = if (enable_yaml)
+            (std.mem.endsWith(u8, clean_path, ".yaml") or std.mem.endsWith(u8, clean_path, ".yml"))
+        else
+            false;
 
         // Read file contents
         var path_z: [512:0]u8 = undefined;
@@ -270,7 +279,7 @@ pub const RuleEngine = struct {
     pub fn parseContent(self: *RuleEngine, matcher: *DnlMatcher, content: []const u8, default_tag: Tag, is_yaml_hint: bool, is_adblock: bool) !void {
         _ = is_adblock;
         var in_rule_array = false;
-        var is_yaml = is_yaml_hint;
+        var is_yaml = if (enable_yaml) is_yaml_hint else false;
 
         var line_it = std.mem.splitScalar(u8, content, '\n');
         while (line_it.next()) |raw_line| {
@@ -278,13 +287,13 @@ pub const RuleEngine = struct {
             line = std.mem.trim(u8, line, " \t\r\n");
             if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
 
-            if (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:")) {
+            if (enable_yaml and (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:"))) {
                 is_yaml = true;
                 in_rule_array = true;
                 continue;
             }
 
-            if (is_yaml) {
+            if (enable_yaml and is_yaml) {
                 if (in_rule_array and line[0] == '-') {
                     var item = std.mem.trim(u8, line[1..], " \t\r\n");
                     item = stripQuotes(item);
@@ -510,6 +519,7 @@ test "rule_engine Clash provider and classical rules" {
 }
 
 test "rule_engine YAML Clash format" {
+    if (!enable_yaml) return;
     const allocator = std.testing.allocator;
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();

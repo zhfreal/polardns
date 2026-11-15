@@ -4,6 +4,7 @@
 //! with --no-ipset-blacklist override, and self-learning family failure detection.
 
 const std = @import("std");
+const build_info = @import("build_info");
 const RequestId = @import("../request_id.zig").RequestId;
 const iface_watcher = @import("../iface_watcher.zig");
 const IpAddr = iface_watcher.IpAddr;
@@ -106,6 +107,7 @@ pub const SetTarget = struct {
 
     /// Parse a set target string and detect its family and backend type.
     pub fn parse(allocator: std.mem.Allocator, s_raw: []const u8) ?SetTarget {
+        if (!build_info.enable_ipset) return null;
         const s = std.mem.trim(u8, s_raw, " \t\r\n");
         if (s.len == 0 or s.len > 64) return null;
 
@@ -284,6 +286,7 @@ pub const IpsetAddCtx = struct {
     req_id: RequestId,
 
     pub fn init(targets: []const SetTarget, req_id: RequestId) ?IpsetAddCtx {
+        if (!build_info.enable_ipset) return null;
         if (targets.len == 0) return null;
         return IpsetAddCtx{
             .targets = targets,
@@ -385,6 +388,7 @@ extern "c" fn fgets(s: [*]u8, n: c_int, stream: *anyopaque) ?[*:0]u8;
 // --------------------------------------------------------------------------------
 
 test "ipset: SetTarget parse" {
+    if (!build_info.enable_ipset) return;
     const allocator = std.testing.allocator;
 
     // Legacy ipset

@@ -6,6 +6,11 @@ pub const DnlMatcher = matcher_mod.DnlMatcher;
 pub const rule_engine_mod = @import("rule_engine.zig");
 pub const RuleEngine = rule_engine_mod.RuleEngine;
 
+const build_info = @import("build_info");
+
+pub const enable_hot_reload: bool = build_info.enable_hot_reload;
+
+
 pub const RoutingRuleFile = struct {
     path: []const u8,
     tag: Tag,
@@ -42,6 +47,22 @@ pub const HotReloadWatcher = struct {
         adblock_paths: []const []const u8,
         routing_paths: []const RoutingRuleFile,
     ) !*HotReloadWatcher {
+        if (!enable_hot_reload) {
+            const self = try allocator.create(HotReloadWatcher);
+            self.* = .{
+                .allocator = allocator,
+                .engine = engine,
+                .inotify_fd = -1,
+                .stop_fd = -1,
+                .thread = null,
+                .running = std.atomic.Value(bool).init(false),
+                .watches = std.ArrayList(WatchEntry).empty,
+                .adblock_files = std.ArrayList([]const u8).empty,
+                .routing_files = std.ArrayList(RoutingRuleFile).empty,
+            };
+            return self;
+        }
+
         const ifd_res = std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK);
         const inotify_fd: i32 = @intCast(ifd_res);
         if (inotify_fd < 0) return error.InotifyInitFailed;
@@ -83,11 +104,13 @@ pub const HotReloadWatcher = struct {
     }
 
     pub fn start(self: *HotReloadWatcher) !void {
+        if (!enable_hot_reload) return;
         self.running.store(true, .release);
         self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
     }
 
     pub fn stop(self: *HotReloadWatcher) void {
+        if (!enable_hot_reload) return;
         if (!self.running.swap(false, .acq_rel)) return;
 
         const val: u64 = 1;
@@ -102,8 +125,8 @@ pub const HotReloadWatcher = struct {
     pub fn deinit(self: *HotReloadWatcher) void {
         self.stop();
 
-        _ = std.os.linux.close(self.inotify_fd);
-        _ = std.os.linux.close(self.stop_fd);
+        if (self.inotify_fd >= 0) _ = std.os.linux.close(self.inotify_fd);
+        if (self.stop_fd >= 0) _ = std.os.linux.close(self.stop_fd);
 
         for (self.adblock_files.items) |p| {
             self.allocator.free(p);
@@ -254,6 +277,7 @@ pub fn startHotReloadWatcher(
 }
 
 test "hot reload watcher detects file modification and updates rule engine" {
+    if (!enable_hot_reload) return;
     const allocator = std.testing.allocator;
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();

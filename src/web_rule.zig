@@ -4,6 +4,7 @@
 //! replacing destination files. Runs periodic background refresh timers per rule.
 
 const std = @import("std");
+const build_info = @import("build_info");
 const config = @import("config.zig");
 
 pub fn getFileMtime(path: []const u8) ?i64 {
@@ -267,6 +268,7 @@ pub const WebRuleWorker = struct {
 var global_web_rule_worker: ?*WebRuleWorker = null;
 
 pub fn initAndSpawn(allocator: std.mem.Allocator, rules: []const config.WebRule, user_agent: []const u8) !void {
+    if (!build_info.enable_web_rule) return;
     if (rules.len == 0) return;
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -293,6 +295,7 @@ pub fn deinitGlobal() void {
 }
 
 test "web_rule file utils" {
+    if (!build_info.enable_web_rule) return;
     const test_path = "/tmp/polardns_test_webrule/sub/rules.txt";
     const test_tmp = "/tmp/polardns_test_webrule/sub/rules.txt.tmp";
 
@@ -325,6 +328,7 @@ test "web_rule file utils" {
 }
 
 test "web_rule startup placeholder creation on failure" {
+    if (!build_info.enable_web_rule) return;
     const missing_path = "/tmp/polardns_test_webrule/missing/rule.txt";
     defer removeFile(missing_path);
 
@@ -350,6 +354,7 @@ test "web_rule startup placeholder creation on failure" {
 }
 
 test "web_rule fetchRule local server" {
+    if (!build_info.enable_web_rule) return;
     const sock_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
     const sock: i32 = @intCast(sock_rc);
     try std.testing.expect(sock >= 0);

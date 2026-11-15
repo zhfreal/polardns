@@ -2,14 +2,23 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
 
     // Build options
+    const lean = b.option(bool, "lean", "Ultra-lean size-reduction preset (disables ipset, hot-reload, web-rule, file-log, yaml; defaults to ReleaseSmall + strip)") orelse false;
+    const default_features = !lean;
+
     const enable_tls = b.option(bool, "enable-tls", "Enable TLS support (DoT, DoH, server-tls)") orelse false;
     const enable_quic = b.option(bool, "enable-quic", "Enable QUIC / HTTP/3 support (DoH3, server-h3)") orelse false;
-    const enable_ipset = b.option(bool, "enable-ipset", "Enable Linux ipset and nftables support") orelse false;
+    const enable_ipset = b.option(bool, "enable-ipset", "Enable Linux ipset and nftables support") orelse default_features;
+    const enable_hot_reload = b.option(bool, "enable-hot-reload", "Enable inotify-based rule hot reloading") orelse default_features;
+    const enable_web_rule = b.option(bool, "enable-web-rule", "Enable remote HTTP/HTTPS rule fetching") orelse default_features;
+    const enable_file_log = b.option(bool, "enable-file-log", "Enable file logging and match logging") orelse default_features;
+    const enable_yaml = b.option(bool, "enable-yaml", "Enable Clash/Mihomo YAML rule parsing") orelse default_features;
     const pie_opt = b.option(bool, "pie", "Build Position Independent Executable (PIE)");
     const strip_opt = b.option(bool, "strip", "Strip debug symbols");
+
+    const std_optimize = b.standardOptimizeOption(.{});
+    const optimize = if (lean and b.user_input_options.get("optimize") == null) .small else std_optimize;
 
     const pkg_version = "1.23.0";
 
@@ -17,8 +26,16 @@ pub fn build(b: *std.Build) void {
     const commit = getGitCommit(b);
 
     // Feature reflection
-    var features_buf: [3][]const u8 = undefined;
+    var features_buf: [7][]const u8 = undefined;
     var features_count: usize = 0;
+    if (enable_file_log) {
+        features_buf[features_count] = "file-log";
+        features_count += 1;
+    }
+    if (enable_hot_reload) {
+        features_buf[features_count] = "hot-reload";
+        features_count += 1;
+    }
     if (enable_ipset) {
         features_buf[features_count] = "ipset";
         features_count += 1;
@@ -29,6 +46,14 @@ pub fn build(b: *std.Build) void {
     }
     if (enable_tls) {
         features_buf[features_count] = "tls";
+        features_count += 1;
+    }
+    if (enable_web_rule) {
+        features_buf[features_count] = "web-rule";
+        features_count += 1;
+    }
+    if (enable_yaml) {
+        features_buf[features_count] = "yaml";
         features_count += 1;
     }
 
@@ -57,6 +82,12 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_tls", enable_tls);
     build_options.addOption(bool, "enable_quic", enable_quic);
     build_options.addOption(bool, "enable_ipset", enable_ipset);
+    build_options.addOption(bool, "enable_hot_reload", enable_hot_reload);
+    build_options.addOption(bool, "enable_web_rule", enable_web_rule);
+    build_options.addOption(bool, "enable_file_log", enable_file_log);
+    build_options.addOption(bool, "enable_yaml", enable_yaml);
+    build_options.addOption(bool, "lean", lean);
+    const build_options_mod = build_options.createModule();
 
     // C TOML parser (tomlc99) Translate-C module
     const toml_c = b.addTranslateC(.{
@@ -88,12 +119,12 @@ pub fn build(b: *std.Build) void {
         fn apply(
             builder: *std.Build,
             mod: *std.Build.Module,
-            opts: *std.Build.Step.Options,
+            opts_mod: *std.Build.Module,
             toml_m: *std.Build.Module,
             t_lib: *std.Build.Step.Compile,
         ) void {
             mod.link_libc = true;
-            mod.addOptions("build_options", opts);
+            mod.addImport("build_options", opts_mod);
             mod.addImport("tomlc99", toml_m);
             mod.addImport("toml", toml_m);
             mod.addImport("c", toml_m);
@@ -109,7 +140,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(b, build_info_mod, build_options, toml_mod, toml_lib);
+    configureModule(b, build_info_mod, build_options_mod, toml_mod, toml_lib);
 
     // Check if src/main.zig exists, otherwise fallback to build_info.zig temporarily
     const main_path = if (fileExists(b, "src/main.zig"))
@@ -122,7 +153,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(b, polardns_mod, build_options, toml_mod, toml_lib);
+    configureModule(b, polardns_mod, build_options_mod, toml_mod, toml_lib);
     polardns_mod.addImport("build_info", build_info_mod);
 
     // Binary artifact step: 'polardns'
@@ -132,7 +163,11 @@ pub fn build(b: *std.Build) void {
     });
 
     if (pie_opt) |p| exe.pie = p;
-    if (strip_opt) |s| exe.root_module.strip = s;
+    if (strip_opt) |s| {
+        exe.root_module.strip = s;
+    } else if (lean) {
+        exe.root_module.strip = true;
+    }
 
     b.installArtifact(exe);
 
@@ -176,7 +211,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             });
-            configureModule(b, test_mod, build_options, toml_mod, toml_lib);
+            configureModule(b, test_mod, build_options_mod, toml_mod, toml_lib);
             test_mod.addImport("build_info", build_info_mod);
 
             const unit_test = b.addTest(.{

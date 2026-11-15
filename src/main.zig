@@ -32,7 +32,10 @@ pub const unix = @import("listener/unix.zig");
 pub const event_loop = @import("event_loop.zig");
 pub const timer = @import("timer.zig");
 pub const utils = @import("utils.zig");
-pub const web_rule = @import("web_rule.zig");
+pub const web_rule = if (build_info.enable_web_rule) @import("web_rule.zig") else struct {
+    pub fn initAndSpawn(_: std.mem.Allocator, _: anytype, _: []const u8) !void {}
+    pub fn deinitGlobal() void {}
+};
 pub const RequestId = @import("request_id.zig").RequestId;
 
 const IpAddr = iface_watcher.IpAddr;
@@ -101,11 +104,13 @@ pub const PolarApp = struct {
         self.hosts_inst = h;
 
         // 3. Match logger & RuleEngine initialization
-        if (options.log_dns_match) |log_path| {
-            self.match_logger = dnl.MatchLogger.init(allocator, log_path) catch |err| blk: {
-                std.debug.print("Warning: Failed to open match log file '{s}': {}\n", .{ log_path, err });
-                break :blk null;
-            };
+        if (build_info.enable_file_log) {
+            if (options.log_dns_match) |log_path| {
+                self.match_logger = dnl.MatchLogger.init(allocator, log_path) catch |err| blk: {
+                    std.debug.print("Warning: Failed to open match log file '{s}': {}\n", .{ log_path, err });
+                    break :blk null;
+                };
+            }
         }
 
         var re = try dnl.RuleEngine.init(allocator);
@@ -141,7 +146,7 @@ pub const PolarApp = struct {
         }
         // Load rules from structured config if present
         if (options.parsed_config) |cfg| {
-            if (cfg.web_rules.len > 0) {
+            if (build_info.enable_web_rule and cfg.web_rules.len > 0) {
                 web_rule.initAndSpawn(allocator, cfg.web_rules, options.user_agent) catch |err| {
                     std.debug.print("Warning: Failed to initialize web rules: {}\n", .{err});
                 };
@@ -182,7 +187,7 @@ pub const PolarApp = struct {
         }
         self.rule_engine = re;
 
-        if (watch_adblock_list.items.len > 0 or watch_routing_list.items.len > 0) {
+        if (build_info.enable_hot_reload and (watch_adblock_list.items.len > 0 or watch_routing_list.items.len > 0)) {
             self.hot_reload_watcher = dnl.hot_reload.startHotReloadWatcher(
                 allocator,
                 &self.rule_engine.?,
@@ -213,25 +218,27 @@ pub const PolarApp = struct {
         }
 
         // 5. IPSet / NFTables initialization
-        if (options.no_ipset_blacklist) {
-            ipset.disableBlacklist();
-        }
-
-        var dir_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
-        for (options.direct_sets) |set_str| {
-            if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
-                try dir_targets.append(allocator, tgt);
+        if (build_info.enable_ipset) {
+            if (options.no_ipset_blacklist) {
+                ipset.disableBlacklist();
             }
-        }
-        self.direct_sets = try dir_targets.toOwnedSlice(allocator);
 
-        var prx_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
-        for (options.proxy_sets) |set_str| {
-            if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
-                try prx_targets.append(allocator, tgt);
+            var dir_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+            for (options.direct_sets) |set_str| {
+                if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
+                    try dir_targets.append(allocator, tgt);
+                }
             }
+            self.direct_sets = try dir_targets.toOwnedSlice(allocator);
+
+            var prx_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+            for (options.proxy_sets) |set_str| {
+                if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
+                    try prx_targets.append(allocator, tgt);
+                }
+            }
+            self.proxy_sets = try prx_targets.toOwnedSlice(allocator);
         }
-        self.proxy_sets = try prx_targets.toOwnedSlice(allocator);
 
         // 6. Upstream Pool Manager initialization
         const up_mgr = try upstream.UpstreamPoolManager.init(allocator, .{

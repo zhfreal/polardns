@@ -14,6 +14,9 @@ pub const HotReloadWatcher = hot_reload.HotReloadWatcher;
 pub const startHotReloadWatcher = hot_reload.startHotReloadWatcher;
 pub const RoutingRuleFile = hot_reload.RoutingRuleFile;
 
+pub const enable_yaml = rule_engine.enable_yaml;
+pub const enable_hot_reload = hot_reload.enable_hot_reload;
+
 pub const getGlobalEngine = rule_engine.getGlobalEngine;
 pub const deinitGlobalEngine = rule_engine.deinitGlobalEngine;
 

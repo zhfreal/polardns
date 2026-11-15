@@ -1,0 +1,418 @@
+//! High-resolution timer wheel / min-heap for query timeouts and periodic tasks.
+
+const std = @import("std");
+
+/// Identifier for a registered timer.
+pub const TimerId = u64;
+
+/// Callback function invoked upon timer expiration.
+pub const TimerCallback = *const fn (ctx: ?*anyopaque) void;
+
+/// Monotonic clock helper returning current time in milliseconds.
+pub fn nowMs() i64 {
+    var ts: std.posix.timespec = undefined;
+    _ = std.posix.system.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
+pub const SpinLock = struct {
+    state: std.atomic.Value(bool) = .init(false),
+
+    pub fn lock(self: *SpinLock) void {
+        var spin: usize = 0;
+        while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            spin +%= 1;
+            if (spin < 32) {
+                std.atomic.spinLoopHint();
+            } else {
+                _ = std.posix.system.sched_yield();
+                spin = 0;
+            }
+        }
+    }
+
+    pub fn tryLock(self: *SpinLock) bool {
+        return self.state.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
+    }
+
+    pub fn unlock(self: *SpinLock) void {
+        self.state.store(false, .release);
+    }
+};
+
+/// Internal timer entry in the min-heap.
+pub const TimerEntry = struct {
+    id: TimerId,
+    deadline_ms: i64,
+    interval_ms: u64, // 0 if one-shot; >0 for periodic
+    callback: TimerCallback,
+    ctx: ?*anyopaque,
+};
+
+/// High-resolution min-heap timer queue.
+/// Supports O(log N) addition, O(log N) arbitrary cancellation by ID,
+/// O(1) earliest deadline query, and automatic periodic rescheduling.
+pub const TimerHeap = struct {
+    allocator: std.mem.Allocator,
+    heap: std.ArrayList(TimerEntry),
+    id_to_index: std.AutoHashMap(TimerId, usize),
+    next_id: TimerId,
+
+    pub fn init(allocator: std.mem.Allocator) TimerHeap {
+        return .{
+            .allocator = allocator,
+            .heap = .empty,
+            .id_to_index = std.AutoHashMap(TimerId, usize).init(allocator),
+            .next_id = 1,
+        };
+    }
+
+    pub fn deinit(self: *TimerHeap) void {
+        self.heap.deinit(self.allocator);
+        self.id_to_index.deinit();
+    }
+
+    /// Number of active timers.
+    pub fn count(self: *const TimerHeap) usize {
+        return self.heap.items.len;
+    }
+
+    /// Schedule a one-shot timer to fire after `duration_ms`.
+    pub fn addTimer(self: *TimerHeap, duration_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
+        const deadline = nowMs() + @as(i64, @intCast(duration_ms));
+        return self.addAbsolute(deadline, 0, callback, ctx);
+    }
+
+    /// Schedule a recurring timer that fires every `interval_ms`.
+    pub fn addPeriodic(self: *TimerHeap, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
+        const deadline = nowMs() + @as(i64, @intCast(interval_ms));
+        return self.addAbsolute(deadline, interval_ms, callback, ctx);
+    }
+
+    /// Schedule a timer at an absolute monotonic deadline in milliseconds.
+    pub fn addAbsolute(self: *TimerHeap, deadline_ms: i64, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+
+        try self.addWithId(id, deadline_ms, interval_ms, callback, ctx);
+        return id;
+    }
+
+    /// Add a timer with a specific ID.
+    pub fn addWithId(self: *TimerHeap, id: TimerId, deadline_ms: i64, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !void {
+        const entry = TimerEntry{
+            .id = id,
+            .deadline_ms = deadline_ms,
+            .interval_ms = interval_ms,
+            .callback = callback,
+            .ctx = ctx,
+        };
+
+        const idx = self.heap.items.len;
+        try self.heap.append(self.allocator, entry);
+        errdefer _ = self.heap.pop();
+
+        try self.id_to_index.put(id, idx);
+        self.siftUp(idx);
+    }
+
+    /// Cancel a timer by ID. Returns true if timer was found and canceled.
+    pub fn cancel(self: *TimerHeap, id: TimerId) bool {
+        const idx = self.id_to_index.get(id) orelse return false;
+
+        const last_idx = self.heap.items.len - 1;
+        if (idx == last_idx) {
+            _ = self.id_to_index.remove(id);
+            _ = self.heap.pop();
+            return true;
+        }
+
+        self.swapNodes(idx, last_idx);
+        _ = self.id_to_index.remove(id);
+        _ = self.heap.pop();
+
+        if (idx < self.heap.items.len) {
+            self.siftDown(idx);
+            self.siftUp(idx);
+        }
+
+        return true;
+    }
+
+    /// Return milliseconds until the earliest timer expires, or null if no active timers.
+    /// Clamped to i32 for direct usage in epoll_wait(timeout).
+    pub fn nextTimeoutMs(self: *const TimerHeap, current_time_ms: i64) ?i32 {
+        if (self.heap.items.len == 0) return null;
+        const earliest = self.heap.items[0].deadline_ms;
+        if (earliest <= current_time_ms) return 0;
+        const diff = earliest - current_time_ms;
+        if (diff > std.math.maxInt(i32)) return std.math.maxInt(i32);
+        return @intCast(diff);
+    }
+
+    /// Process and fire all expired timers whose deadline is <= current_time_ms.
+    /// Recurring timers are automatically re-inserted with the next deadline.
+    /// Returns the number of fired timers.
+    pub fn fireExpired(self: *TimerHeap, current_time_ms: i64) usize {
+        var fired_count: usize = 0;
+
+        while (self.heap.items.len > 0) {
+            if (self.heap.items[0].deadline_ms > current_time_ms) {
+                break;
+            }
+
+            const top = self.popMin();
+            fired_count += 1;
+
+            // Execute callback
+            top.callback(top.ctx);
+
+            // Reschedule if periodic
+            if (top.interval_ms > 0) {
+                const next_deadline = current_time_ms + @as(i64, @intCast(top.interval_ms));
+                self.addWithId(top.id, next_deadline, top.interval_ms, top.callback, top.ctx) catch {};
+            }
+        }
+
+        return fired_count;
+    }
+
+    fn popMin(self: *TimerHeap) TimerEntry {
+        const top = self.heap.items[0];
+
+        const last_idx = self.heap.items.len - 1;
+        if (last_idx == 0) {
+            _ = self.id_to_index.remove(top.id);
+            _ = self.heap.pop();
+            return top;
+        }
+
+        self.swapNodes(0, last_idx);
+        _ = self.id_to_index.remove(top.id);
+        _ = self.heap.pop();
+        self.siftDown(0);
+        return top;
+    }
+
+    fn siftUp(self: *TimerHeap, start_idx: usize) void {
+        var idx = start_idx;
+        while (idx > 0) {
+            const parent = (idx - 1) / 2;
+            if (self.heap.items[idx].deadline_ms < self.heap.items[parent].deadline_ms) {
+                self.swapNodes(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn siftDown(self: *TimerHeap, start_idx: usize) void {
+        var idx = start_idx;
+        const len = self.heap.items.len;
+
+        while (true) {
+            var smallest = idx;
+            const left = 2 * idx + 1;
+            const right = 2 * idx + 2;
+
+            if (left < len and self.heap.items[left].deadline_ms < self.heap.items[smallest].deadline_ms) {
+                smallest = left;
+            }
+            if (right < len and self.heap.items[right].deadline_ms < self.heap.items[smallest].deadline_ms) {
+                smallest = right;
+            }
+
+            if (smallest != idx) {
+                self.swapNodes(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn swapNodes(self: *TimerHeap, i: usize, j: usize) void {
+        const temp = self.heap.items[i];
+        self.heap.items[i] = self.heap.items[j];
+        self.heap.items[j] = temp;
+
+        self.id_to_index.put(self.heap.items[i].id, i) catch {};
+        self.id_to_index.put(self.heap.items[j].id, j) catch {};
+    }
+};
+
+/// Thread-safe wrapper around TimerHeap.
+pub const ThreadSafeTimer = struct {
+    mutex: SpinLock,
+    heap: TimerHeap,
+
+    pub fn init(allocator: std.mem.Allocator) ThreadSafeTimer {
+        return .{
+            .mutex = .{},
+            .heap = TimerHeap.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *ThreadSafeTimer) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.heap.deinit();
+    }
+
+    pub fn addTimer(self: *ThreadSafeTimer, duration_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.addTimer(duration_ms, callback, ctx);
+    }
+
+    pub fn addPeriodic(self: *ThreadSafeTimer, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.addPeriodic(interval_ms, callback, ctx);
+    }
+
+    pub fn cancel(self: *ThreadSafeTimer, id: TimerId) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.cancel(id);
+    }
+
+    pub fn nextTimeoutMs(self: *ThreadSafeTimer, current_time_ms: i64) ?i32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.nextTimeoutMs(current_time_ms);
+    }
+
+    pub fn fireExpired(self: *ThreadSafeTimer, current_time_ms: i64) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.fireExpired(current_time_ms);
+    }
+
+    pub fn count(self: *ThreadSafeTimer) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.heap.count();
+    }
+};
+
+// --------------------------------------------------------------------------------
+// Unit Tests
+// --------------------------------------------------------------------------------
+
+const TestContext = struct {
+    fired_count: usize = 0,
+    last_id: TimerId = 0,
+
+    pub fn onTimeout(ctx_ptr: ?*anyopaque) void {
+        const self: *TestContext = @ptrCast(@alignCast(ctx_ptr.?));
+        self.fired_count += 1;
+    }
+};
+
+test "timer: basic add and fire" {
+    const allocator = std.testing.allocator;
+    var timer_heap = TimerHeap.init(allocator);
+    defer timer_heap.deinit();
+
+    var ctx = TestContext{};
+
+    const now = nowMs();
+    _ = try timer_heap.addAbsolute(now + 100, 0, TestContext.onTimeout, &ctx);
+    _ = try timer_heap.addAbsolute(now + 200, 0, TestContext.onTimeout, &ctx);
+    _ = try timer_heap.addAbsolute(now + 50, 0, TestContext.onTimeout, &ctx);
+
+    try std.testing.expectEqual(@as(usize, 3), timer_heap.count());
+
+    // Before any expire
+    try std.testing.expectEqual(@as(usize, 0), timer_heap.fireExpired(now));
+    try std.testing.expectEqual(@as(usize, 0), ctx.fired_count);
+
+    // Earliest timer deadline is now + 50
+    const timeout = timer_heap.nextTimeoutMs(now);
+    try std.testing.expect(timeout != null);
+    try std.testing.expect(timeout.? <= 50 and timeout.? >= 40);
+
+    // Fire after 60ms: the 50ms timer should fire
+    const fired1 = timer_heap.fireExpired(now + 60);
+    try std.testing.expectEqual(@as(usize, 1), fired1);
+    try std.testing.expectEqual(@as(usize, 1), ctx.fired_count);
+    try std.testing.expectEqual(@as(usize, 2), timer_heap.count());
+
+    // Fire after 250ms: remaining 2 timers should fire
+    const fired2 = timer_heap.fireExpired(now + 250);
+    try std.testing.expectEqual(@as(usize, 2), fired2);
+    try std.testing.expectEqual(@as(usize, 3), ctx.fired_count);
+    try std.testing.expectEqual(@as(usize, 0), timer_heap.count());
+}
+
+test "timer: cancellation" {
+    const allocator = std.testing.allocator;
+    var timer_heap = TimerHeap.init(allocator);
+    defer timer_heap.deinit();
+
+    var ctx = TestContext{};
+    const now = nowMs();
+
+    const t1 = try timer_heap.addAbsolute(now + 100, 0, TestContext.onTimeout, &ctx);
+    const t2 = try timer_heap.addAbsolute(now + 200, 0, TestContext.onTimeout, &ctx);
+    const t3 = try timer_heap.addAbsolute(now + 300, 0, TestContext.onTimeout, &ctx);
+
+    try std.testing.expectEqual(@as(usize, 3), timer_heap.count());
+
+    // Cancel middle timer
+    try std.testing.expect(timer_heap.cancel(t2));
+    try std.testing.expect(!timer_heap.cancel(t2)); // Already canceled
+    try std.testing.expectEqual(@as(usize, 2), timer_heap.count());
+
+    // Cancel first timer
+    try std.testing.expect(timer_heap.cancel(t1));
+    try std.testing.expectEqual(@as(usize, 1), timer_heap.count());
+
+    // Fire all
+    _ = timer_heap.fireExpired(now + 500);
+    try std.testing.expectEqual(@as(usize, 1), ctx.fired_count); // Only t3 fired
+    _ = t3;
+}
+
+test "timer: periodic timer" {
+    const allocator = std.testing.allocator;
+    var timer_heap = TimerHeap.init(allocator);
+    defer timer_heap.deinit();
+
+    var ctx = TestContext{};
+    const now = nowMs();
+
+    const t_periodic = try timer_heap.addPeriodic(100, TestContext.onTimeout, &ctx);
+    try std.testing.expectEqual(@as(usize, 1), timer_heap.count());
+
+    // Fire at now + 100
+    const fired1 = timer_heap.fireExpired(now + 100);
+    try std.testing.expectEqual(@as(usize, 1), fired1);
+    try std.testing.expectEqual(@as(usize, 1), ctx.fired_count);
+    // Should still have 1 active timer because it rescheduled
+    try std.testing.expectEqual(@as(usize, 1), timer_heap.count());
+
+    // Fire at now + 200
+    const fired2 = timer_heap.fireExpired(now + 200);
+    try std.testing.expectEqual(@as(usize, 1), fired2);
+    try std.testing.expectEqual(@as(usize, 2), ctx.fired_count);
+
+    // Cancel it
+    try std.testing.expect(timer_heap.cancel(t_periodic));
+    try std.testing.expectEqual(@as(usize, 0), timer_heap.count());
+}
+
+test "timer: ThreadSafeTimer" {
+    const allocator = std.testing.allocator;
+    var safe_timer = ThreadSafeTimer.init(allocator);
+    defer safe_timer.deinit();
+
+    var ctx = TestContext{};
+    const id = try safe_timer.addTimer(50, TestContext.onTimeout, &ctx);
+    try std.testing.expectEqual(@as(usize, 1), safe_timer.count());
+    try std.testing.expect(safe_timer.cancel(id));
+    try std.testing.expectEqual(@as(usize, 0), safe_timer.count());
+}

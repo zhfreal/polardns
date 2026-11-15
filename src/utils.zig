@@ -1,0 +1,520 @@
+//! General string, parsing, and socket configuration utilities for PolarDNS.
+
+const std = @import("std");
+const builtin = @import("builtin");
+pub const net = std.Io.net;
+
+/// Parse a string into a port number (1..65535).
+pub fn parsePort(s: []const u8) ?u16 {
+    return std.fmt.parseInt(u16, s, 10) catch null;
+}
+
+pub const SockAddr = extern union {
+    any: std.posix.sockaddr,
+    in: std.posix.sockaddr.in,
+    in6: std.posix.sockaddr.in6,
+    storage: std.posix.sockaddr.storage,
+};
+
+/// Convert an IpAddress to a SockAddr union and its length.
+pub fn toSockaddr(addr: net.IpAddress) struct { sa: SockAddr, len: std.posix.socklen_t } {
+    var res: SockAddr = std.mem.zeroes(SockAddr);
+    switch (addr) {
+        .ip4 => |ip4| {
+            res.in = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, ip4.port),
+                .addr = @as(u32, @bitCast(ip4.bytes)),
+            };
+            return .{
+                .sa = res,
+                .len = @sizeOf(std.posix.sockaddr.in),
+            };
+        },
+        .ip6 => |ip6| {
+            res.in6 = .{
+                .family = std.posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, ip6.port),
+                .flowinfo = ip6.flow,
+                .addr = ip6.bytes,
+                .scope_id = ip6.interface.index,
+            };
+            return .{
+                .sa = res,
+                .len = @sizeOf(std.posix.sockaddr.in6),
+            };
+        },
+    }
+}
+
+/// Convert a std.posix.sockaddr to an IpAddress if family is AF_INET or AF_INET6.
+pub fn fromSockaddr(sa: *const std.posix.sockaddr) ?net.IpAddress {
+    if (sa.family == std.posix.AF.INET) {
+        const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+        return .{
+            .ip4 = .{
+                .bytes = @as([4]u8, @bitCast(in.addr)),
+                .port = std.mem.bigToNative(u16, in.port),
+            },
+        };
+    } else if (sa.family == std.posix.AF.INET6) {
+        const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+        return .{
+            .ip6 = .{
+                .bytes = in6.addr,
+                .port = std.mem.bigToNative(u16, in6.port),
+                .flow = in6.flowinfo,
+                .interface = if (in6.scope_id > 0) .{ .index = in6.scope_id } else .none,
+            },
+        };
+    }
+    return null;
+}
+
+/// Check if a network address is loopback (127.0.0.0/8 or ::1).
+pub fn isLoopback(addr: net.IpAddress) bool {
+    switch (addr) {
+        .ip4 => |ip4| return ip4.bytes[0] == 127,
+        .ip6 => |ip6| {
+            const loopback_v6 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+            return std.mem.eql(u8, &ip6.bytes, &loopback_v6);
+        },
+    }
+}
+
+/// Check if an IPv4 address (4 bytes) is link-local (169.254.0.0/16).
+pub fn isIpv4LinkLocal(bytes: [4]u8) bool {
+    return bytes[0] == 169 and bytes[1] == 254;
+}
+
+/// Check if error is Address In Use (EADDRINUSE).
+pub fn isAddrInUse(err: anyerror) bool {
+    return err == error.AddressInUse;
+}
+
+/// Check if error is Address Not Available (EADDRNOTAVAIL).
+pub fn isAddrNotAvailable(err: anyerror) bool {
+    return err == error.AddressNotAvailable or err == error.AddressUnavailable;
+}
+
+/// Match interface name against pattern (supporting '*' wildcard and trailing '*' prefix matching).
+pub fn matchInterface(pattern: []const u8, name: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*")) {
+        return true;
+    }
+    if (std.mem.endsWith(u8, pattern, "*")) {
+        const prefix = pattern[0 .. pattern.len - 1];
+        return std.mem.startsWith(u8, name, prefix);
+    }
+    return std.mem.eql(u8, pattern, name);
+}
+
+/// Check if interface name matches any pattern in allowed list. If list is empty, matches all.
+pub fn isInterfaceAllowed(name: []const u8, allowed_list: []const []const u8) bool {
+    if (allowed_list.len == 0) return true;
+    for (allowed_list) |pat| {
+        if (matchInterface(pat, name)) return true;
+    }
+    return false;
+}
+
+/// Check if interface name matches any pattern in excluded list.
+pub fn isInterfaceExcluded(name: []const u8, except_list: []const []const u8) bool {
+    for (except_list) |pat| {
+        if (matchInterface(pat, name)) return true;
+    }
+    return false;
+}
+
+/// Resolve network interface name (e.g. "eth0") to its OS interface index (scope ID).
+pub fn resolveScopeId(iface: []const u8) ?u32 {
+    if (iface.len == 0 or iface.len >= 16) return null;
+
+    const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    if (std.posix.errno(rc) != .SUCCESS) return null;
+    const fd: std.posix.system.fd_t = @intCast(rc);
+    defer _ = std.posix.system.close(fd);
+
+    var ifr: extern struct {
+        name: [16]u8 = std.mem.zeroes([16]u8),
+        ifindex: i32 = 0,
+        padding: [20]u8 = std.mem.zeroes([20]u8),
+    } = .{};
+    @memcpy(ifr.name[0..iface.len], iface);
+    ifr.name[iface.len] = 0;
+
+    const SIOCGIFINDEX: u32 = 0x8933;
+    const io_rc = std.posix.system.ioctl(fd, SIOCGIFINDEX, @intFromPtr(&ifr));
+    if (std.posix.errno(io_rc) != .SUCCESS) return null;
+    if (ifr.ifindex > 0) return @intCast(ifr.ifindex);
+    return null;
+}
+
+/// Enable or disable SO_REUSEADDR.
+pub fn setReuseAddr(fd: std.posix.system.fd_t, enable: bool) !void {
+    const val: c_int = if (enable) 1 else 0;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&val));
+}
+
+/// Enable or disable SO_REUSEPORT.
+pub fn setReusePort(fd: std.posix.system.fd_t, enable: bool) !void {
+    const val: c_int = if (enable) 1 else 0;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&val));
+}
+
+/// Enable IPV6_V6ONLY to prevent hybrid IPv4-mapped IPv6 sockets.
+pub fn setOnlyIpv6(fd: std.posix.system.fd_t, enable: bool) !void {
+    const val: c_int = if (enable) 1 else 0;
+    try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, std.mem.asBytes(&val));
+}
+
+/// Enable IP_FREEBIND or IPV6_FREEBIND (allows binding to non-local or unassigned IP).
+pub fn setFreebind(fd: std.posix.system.fd_t, is_ipv6: bool) !void {
+    const val: c_int = 1;
+    if (!is_ipv6) {
+        try std.posix.setsockopt(fd, std.posix.IPPROTO.IP, std.posix.IP.FREEBIND, std.mem.asBytes(&val));
+    } else {
+        try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.FREEBIND, std.mem.asBytes(&val));
+    }
+}
+
+/// Bind socket to a specific network interface via SO_BINDTODEVICE.
+pub fn setBindToDevice(fd: std.posix.system.fd_t, iface: []const u8) !void {
+    if (iface.len == 0) return;
+    var buf: [16]u8 = std.mem.zeroes([16]u8);
+    const copy_len = @min(iface.len, 15);
+    @memcpy(buf[0..copy_len], iface[0..copy_len]);
+    buf[copy_len] = 0;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.BINDTODEVICE, buf[0 .. copy_len + 1]);
+}
+
+/// Set socket firewall mark via SO_MARK (Linux only).
+pub fn setSocketMark(fd: std.posix.system.fd_t, mark: u32) !void {
+    const val: c_uint = mark;
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.MARK, std.mem.asBytes(&val));
+}
+
+/// Enable packet info receipt (IP_PKTINFO for IPv4, IPV6_RECVPKTINFO for IPv6).
+pub fn setPktInfo(fd: std.posix.system.fd_t, is_ipv6: bool) !void {
+    const val: c_int = 1;
+    if (!is_ipv6) {
+        try std.posix.setsockopt(fd, std.posix.IPPROTO.IP, std.posix.IP.PKTINFO, std.mem.asBytes(&val));
+    } else {
+        try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.RECVPKTINFO, std.mem.asBytes(&val));
+    }
+}
+
+/// Set non-blocking mode on a file descriptor.
+pub fn setNonBlocking(fd: std.posix.system.fd_t, enable: bool) !void {
+    const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(rc) != .SUCCESS) return error.FcntlFailed;
+    var flags: u32 = @intCast(rc);
+    const nonblock = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
+    if (enable) {
+        flags |= nonblock;
+    } else {
+        flags &= ~nonblock;
+    }
+    const set_rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, flags);
+    if (std.posix.errno(set_rc) != .SUCCESS) return error.FcntlFailed;
+}
+
+/// Set socket send and receive buffer sizes.
+pub fn setBufferSize(fd: std.posix.system.fd_t, recv_size: usize, send_size: usize) !void {
+    if (recv_size > 0) {
+        const val: c_int = @intCast(recv_size);
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&val)) catch {};
+    }
+    if (send_size > 0) {
+        const val: c_int = @intCast(send_size);
+        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&val)) catch {};
+    }
+}
+
+/// Configure listener socket with PolarDNS cross-platform options and interface constraints.
+pub fn configureListenerSocket(
+    fd: std.posix.system.fd_t,
+    addr: net.IpAddress,
+    iface: ?[]const u8,
+    is_udp: bool,
+    bind_interfaces: bool,
+) !void {
+    // 1. Always set REUSEADDR
+    try setReuseAddr(fd, true);
+
+    // 2. Set REUSEPORT
+    setReusePort(fd, true) catch {};
+
+    // 3. Configure IPV6_V6ONLY for IPv6 sockets
+    const is_v6 = (addr == .ip6);
+    if (is_v6) {
+        setOnlyIpv6(fd, true) catch {};
+    }
+
+    // 4. Linux IP_FREEBIND / IPV6_FREEBIND optimization
+    setFreebind(fd, is_v6) catch {};
+
+    // 5. Interface binding constraint
+    if (bind_interfaces and iface != null and iface.?.len > 0) {
+        setBindToDevice(fd, iface.?) catch |err| {
+            // EPERM / EACCES means process lacks CAP_NET_RAW; log and continue
+            if (err != error.PermissionDenied and err != error.AccessDenied) {
+                return err;
+            }
+        };
+    }
+
+    // 6. Packet info for wildcard UDP listeners
+    if (is_udp) {
+        const is_unspec = switch (addr) {
+            .ip4 => |ip4| ip4.bytes[0] == 0 and ip4.bytes[1] == 0 and ip4.bytes[2] == 0 and ip4.bytes[3] == 0,
+            .ip6 => |ip6| std.mem.allEqual(u8, &ip6.bytes, 0),
+        };
+        if (is_unspec) {
+            setPktInfo(fd, is_v6) catch {};
+        }
+    }
+}
+
+/// Configure outbound socket (used for sending queries to upstreams).
+pub fn configureOutboundSocket(
+    fd: std.posix.system.fd_t,
+    is_ipv6: bool,
+    mark: ?u32,
+    iface: ?[]const u8,
+) !void {
+    if (is_ipv6) {
+        setOnlyIpv6(fd, true) catch {};
+    }
+    if (mark) |m| {
+        setSocketMark(fd, m) catch {};
+    }
+    if (iface) |dev| {
+        if (dev.len > 0) {
+            setBindToDevice(fd, dev) catch {};
+        }
+    }
+    try setNonBlocking(fd, true);
+}
+
+/// Interface entry describing an active interface address.
+pub const InterfaceEntry = struct {
+    name: []const u8,
+    addr: net.IpAddress,
+    scope_id: ?u32,
+};
+
+pub const ifaddrs = extern struct {
+    ifa_next: ?*ifaddrs,
+    ifa_name: ?[*:0]const u8,
+    ifa_flags: c_uint,
+    ifa_addr: ?*std.posix.sockaddr,
+    ifa_netmask: ?*std.posix.sockaddr,
+    ifa_ifu: extern union {
+        ifu_broadaddr: ?*std.posix.sockaddr,
+        ifu_dstaddr: ?*std.posix.sockaddr,
+    },
+    ifa_data: ?*anyopaque,
+};
+
+pub extern "c" fn getifaddrs(ifap: *?*ifaddrs) c_int;
+pub extern "c" fn freeifaddrs(ifa: ?*ifaddrs) void;
+
+/// Get all active network interfaces and their bound IP addresses.
+/// Link-local IPv4 addresses (169.254.x.x) are filtered out.
+pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
+    var list: std.ArrayList(InterfaceEntry) = .empty;
+    errdefer {
+        for (list.items) |item| {
+            allocator.free(item.name);
+        }
+        list.deinit(allocator);
+    }
+
+    var ifap: ?*ifaddrs = null;
+    if (getifaddrs(&ifap) != 0) return list.toOwnedSlice(allocator);
+    defer freeifaddrs(ifap);
+
+    var cur = ifap;
+    while (cur) |ifa| : (cur = ifa.ifa_next) {
+        if (ifa.ifa_name == null or ifa.ifa_addr == null) continue;
+        const sa = ifa.ifa_addr.?;
+        const raw_name = std.mem.span(ifa.ifa_name.?);
+
+        if (sa.family == std.posix.AF.INET) {
+            const in = @as(*const std.posix.sockaddr.in, @ptrCast(@alignCast(sa)));
+            const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
+            if (isIpv4LinkLocal(bytes)) continue;
+
+            const name_copy = try allocator.dupe(u8, raw_name);
+            errdefer allocator.free(name_copy);
+            const net_addr = net.IpAddress{
+                .ip4 = .{
+                    .bytes = bytes,
+                    .port = std.mem.bigToNative(u16, in.port),
+                },
+            };
+            try list.append(allocator, .{
+                .name = name_copy,
+                .addr = net_addr,
+                .scope_id = null,
+            });
+        } else if (sa.family == std.posix.AF.INET6) {
+            const in6 = @as(*const std.posix.sockaddr.in6, @ptrCast(@alignCast(sa)));
+            const scope_id = if (in6.scope_id != 0)
+                in6.scope_id
+            else
+                resolveScopeId(raw_name);
+
+            const name_copy = try allocator.dupe(u8, raw_name);
+            errdefer allocator.free(name_copy);
+            const net_addr = net.IpAddress{
+                .ip6 = .{
+                    .bytes = in6.addr,
+                    .port = std.mem.bigToNative(u16, in6.port),
+                    .flow = in6.flowinfo,
+                    .interface = if (scope_id != null and scope_id.? > 0) .{ .index = scope_id.? } else .none,
+                },
+            };
+            try list.append(allocator, .{
+                .name = name_copy,
+                .addr = net_addr,
+                .scope_id = scope_id,
+            });
+        }
+    }
+
+    return list.toOwnedSlice(allocator);
+}
+
+/// Get all IP addresses for a given interface name.
+pub fn getInterfaceAddrs(allocator: std.mem.Allocator, iface: []const u8) ![]net.IpAddress {
+    const all = try getAllInterfaces(allocator);
+    defer {
+        for (all) |entry| {
+            allocator.free(entry.name);
+        }
+        allocator.free(all);
+    }
+
+    var result: std.ArrayList(net.IpAddress) = .empty;
+    errdefer result.deinit(allocator);
+
+    for (all) |entry| {
+        if (std.mem.eql(u8, entry.name, iface)) {
+            try result.append(allocator, entry.addr);
+        }
+    }
+    return result.toOwnedSlice(allocator);
+}
+
+// --------------------------------------------------------------------------------
+// Unit Tests
+// --------------------------------------------------------------------------------
+
+test "utils: parsePort" {
+    try std.testing.expectEqual(@as(?u16, 53), parsePort("53"));
+    try std.testing.expectEqual(@as(?u16, 853), parsePort("853"));
+    try std.testing.expectEqual(@as(?u16, 65535), parsePort("65535"));
+    try std.testing.expect(parsePort("65536") == null);
+    try std.testing.expect(parsePort("invalid") == null);
+    try std.testing.expect(parsePort("") == null);
+}
+
+test "utils: isLoopback" {
+    const v4_lo = try net.IpAddress.parse("127.0.0.1", 53);
+    const v4_other = try net.IpAddress.parse("192.168.1.1", 53);
+    try std.testing.expect(isLoopback(v4_lo));
+    try std.testing.expect(!isLoopback(v4_other));
+
+    const v6_lo = try net.IpAddress.parse("::1", 53);
+    const v6_other = try net.IpAddress.parse("2001:db8::1", 53);
+    try std.testing.expect(isLoopback(v6_lo));
+    try std.testing.expect(!isLoopback(v6_other));
+}
+
+test "utils: matchInterface" {
+    try std.testing.expect(matchInterface("*", "eth0"));
+    try std.testing.expect(matchInterface("*", "wlan0"));
+    try std.testing.expect(matchInterface("eth*", "eth0"));
+    try std.testing.expect(matchInterface("eth*", "eth1"));
+    try std.testing.expect(!matchInterface("eth*", "wlan0"));
+    try std.testing.expect(matchInterface("wlan0", "wlan0"));
+    try std.testing.expect(!matchInterface("wlan0", "wlan1"));
+}
+
+test "utils: isInterfaceAllowed and isInterfaceExcluded" {
+    const allowed = [_][]const u8{ "eth*", "lo" };
+    try std.testing.expect(isInterfaceAllowed("eth0", &allowed));
+    try std.testing.expect(isInterfaceAllowed("lo", &allowed));
+    try std.testing.expect(!isInterfaceAllowed("wlan0", &allowed));
+    try std.testing.expect(isInterfaceAllowed("anything", &[_][]const u8{})); // empty list allows all
+
+    const excluded = [_][]const u8{ "docker*", "veth*" };
+    try std.testing.expect(isInterfaceExcluded("docker0", &excluded));
+    try std.testing.expect(isInterfaceExcluded("veth1234", &excluded));
+    try std.testing.expect(!isInterfaceExcluded("eth0", &excluded));
+}
+
+test "utils: resolveScopeId" {
+    const lo_id = resolveScopeId("lo");
+    try std.testing.expect(lo_id != null);
+    try std.testing.expect(lo_id.? > 0);
+    try std.testing.expect(resolveScopeId("non_existent_99") == null);
+}
+
+test "utils: socket options" {
+    const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(std.posix.errno(rc) == .SUCCESS);
+    const fd: std.posix.system.fd_t = @intCast(rc);
+    defer _ = std.posix.system.close(fd);
+
+    try setReuseAddr(fd, true);
+    try setReusePort(fd, true);
+    try setFreebind(fd, false);
+    try setNonBlocking(fd, true);
+    setBufferSize(fd, 65536, 65536) catch {};
+
+    const addr = try net.IpAddress.parse("127.0.0.1", 0);
+    try configureListenerSocket(fd, addr, null, true, false);
+}
+
+test "utils: getAllInterfaces and getInterfaceAddrs" {
+    const gpa = std.testing.allocator;
+    const ifaces = try getAllInterfaces(gpa);
+    defer {
+        for (ifaces) |item| {
+            gpa.free(item.name);
+        }
+        gpa.free(ifaces);
+    }
+    // "lo" should exist on Linux
+    var found_lo = false;
+    for (ifaces) |item| {
+        if (std.mem.eql(u8, item.name, "lo")) {
+            found_lo = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_lo);
+
+    const lo_addrs = try getInterfaceAddrs(gpa, "lo");
+    defer gpa.free(lo_addrs);
+    try std.testing.expect(lo_addrs.len > 0);
+}
+
+test "utils: toSockaddr and fromSockaddr" {
+    const ip4 = try net.IpAddress.parse("1.2.3.4", 8080);
+    const sa_res4 = toSockaddr(ip4);
+    try std.testing.expectEqual(@as(u32, @sizeOf(std.posix.sockaddr.in)), sa_res4.len);
+    const back4 = fromSockaddr(&sa_res4.sa.any).?;
+    try std.testing.expectEqual(ip4.ip4.port, back4.ip4.port);
+    try std.testing.expectEqualSlices(u8, &ip4.ip4.bytes, &back4.ip4.bytes);
+
+    const ip6 = try net.IpAddress.parse("2001:db8::1", 9090);
+    const sa_res6 = toSockaddr(ip6);
+    try std.testing.expectEqual(@as(u32, @sizeOf(std.posix.sockaddr.in6)), sa_res6.len);
+    const back6 = fromSockaddr(&sa_res6.sa.any).?;
+    try std.testing.expectEqual(ip6.ip6.port, back6.ip6.port);
+    try std.testing.expectEqualSlices(u8, &ip6.ip6.bytes, &back6.ip6.bytes);
+}

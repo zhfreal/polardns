@@ -1,0 +1,237 @@
+const std = @import("std");
+
+pub const TAG_DIRECT: u8 = 0;
+pub const TAG_PROXY: u8 = 1;
+pub const TAG_USER: u8 = 2;
+pub const TAG_MAX: u8 = 251;
+pub const TAG_HOSTS: u8 = 252;
+pub const TAG_ADBLOCK: u8 = 255;
+
+pub const MAX_CUSTOM_TAGS = TAG_MAX - TAG_USER + 1; // 250
+pub const MAX_TAG_NAME_LEN = 64;
+
+const CustomTagEntry = struct {
+    len: u8,
+    buf: [MAX_TAG_NAME_LEN]u8,
+
+    pub fn slice(self: *const CustomTagEntry) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+var custom_tags: [MAX_CUSTOM_TAGS]CustomTagEntry = undefined;
+var custom_tags_count: usize = 0;
+var tag_mutex: std.atomic.Mutex = .unlocked;
+
+threadlocal var user_fmt_buf: [16]u8 = undefined;
+
+fn lockTagMutex() void {
+    while (!tag_mutex.tryLock()) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+pub const Tag = union(enum) {
+    direct,
+    proxy,
+    hosts,
+    adblock,
+    custom: u8,
+
+    pub const Direct: Tag = .direct;
+    pub const Proxy: Tag = .proxy;
+    pub const Hosts: Tag = .hosts;
+    pub const Adblock: Tag = .adblock;
+
+    pub fn Custom(v: u8) Tag {
+        return .{ .custom = v };
+    }
+
+    pub inline fn int(self: Tag) u8 {
+        return switch (self) {
+            .direct => TAG_DIRECT,
+            .proxy => TAG_PROXY,
+            .hosts => TAG_HOSTS,
+            .adblock => TAG_ADBLOCK,
+            .custom => |v| v,
+        };
+    }
+
+    pub fn name(self: Tag) []const u8 {
+        return switch (self) {
+            .direct => "direct",
+            .proxy => "proxy",
+            .hosts => "hosts",
+            .adblock => "adblock",
+            .custom => |v| {
+                lockTagMutex();
+                defer tag_mutex.unlock();
+                if (v >= TAG_USER and v <= TAG_MAX) {
+                    const idx = v - TAG_USER;
+                    if (idx < custom_tags_count) {
+                        return custom_tags[idx].slice();
+                    }
+                }
+                const formatted = std.fmt.bufPrint(&user_fmt_buf, "<user-{d}>", .{v}) catch "<unknown>";
+                return formatted;
+            },
+        };
+    }
+
+    pub inline fn fromInt(v: u8) Tag {
+        return switch (v) {
+            TAG_DIRECT => .direct,
+            TAG_PROXY => .proxy,
+            TAG_HOSTS => .hosts,
+            TAG_ADBLOCK => .adblock,
+            TAG_USER...TAG_MAX => .{ .custom = v },
+            else => .direct,
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?Tag {
+        if (std.mem.eql(u8, s, "direct") or std.mem.eql(u8, s, "polar") or std.mem.eql(u8, s, "chn")) {
+            return .direct;
+        }
+        if (std.mem.eql(u8, s, "proxy") or std.mem.eql(u8, s, "gfw")) {
+            return .proxy;
+        }
+        if (std.mem.eql(u8, s, "hosts")) {
+            return .hosts;
+        }
+        if (std.mem.eql(u8, s, "adblock") or std.mem.eql(u8, s, "block")) {
+            return .adblock;
+        }
+
+        lockTagMutex();
+        defer tag_mutex.unlock();
+        var i: usize = 0;
+        while (i < custom_tags_count) : (i += 1) {
+            if (std.mem.eql(u8, custom_tags[i].slice(), s)) {
+                return Tag{ .custom = @intCast(TAG_USER + i) };
+            }
+        }
+        return null;
+    }
+
+    /// Register a user-defined tag.
+    /// If already registered or matches a static alias, the same Tag is returned.
+    /// Returns error.OutOfTags if tag space (2..251) is full, or error.NameTooLong if > 64 chars.
+    pub fn register(s: []const u8) !Tag {
+        if (fromName(s)) |t| {
+            return t;
+        }
+
+        if (s.len > MAX_TAG_NAME_LEN) {
+            return error.NameTooLong;
+        }
+
+        lockTagMutex();
+        defer tag_mutex.unlock();
+
+        // Double check under lock
+        var i: usize = 0;
+        while (i < custom_tags_count) : (i += 1) {
+            if (std.mem.eql(u8, custom_tags[i].slice(), s)) {
+                return Tag{ .custom = @intCast(TAG_USER + i) };
+            }
+        }
+
+        if (custom_tags_count >= MAX_CUSTOM_TAGS) {
+            return error.OutOfTags;
+        }
+
+        const new_id: u8 = @intCast(TAG_USER + custom_tags_count);
+        var entry = &custom_tags[custom_tags_count];
+        entry.len = @intCast(s.len);
+        @memcpy(entry.buf[0..s.len], s);
+        custom_tags_count += 1;
+
+        return Tag{ .custom = new_id };
+    }
+
+    pub inline fn eql(self: Tag, other: Tag) bool {
+        return self.int() == other.int();
+    }
+};
+
+pub fn resetCustomTags() void {
+    lockTagMutex();
+    defer tag_mutex.unlock();
+    custom_tags_count = 0;
+}
+
+test "tag to_name" {
+    try std.testing.expectEqualStrings("direct", Tag.Direct.name());
+    try std.testing.expectEqualStrings("proxy", Tag.Proxy.name());
+    try std.testing.expectEqualStrings("hosts", Tag.Hosts.name());
+    try std.testing.expectEqualStrings("adblock", Tag.Adblock.name());
+}
+
+test "tag from_name aliases" {
+    try std.testing.expect(Tag.fromName("direct").?.eql(Tag.Direct));
+    try std.testing.expect(Tag.fromName("polar").?.eql(Tag.Direct));
+    try std.testing.expect(Tag.fromName("chn").?.eql(Tag.Direct));
+
+    try std.testing.expect(Tag.fromName("proxy").?.eql(Tag.Proxy));
+    try std.testing.expect(Tag.fromName("gfw").?.eql(Tag.Proxy));
+
+    try std.testing.expect(Tag.fromName("hosts").?.eql(Tag.Hosts));
+
+    try std.testing.expect(Tag.fromName("adblock").?.eql(Tag.Adblock));
+    try std.testing.expect(Tag.fromName("block").?.eql(Tag.Adblock));
+
+    try std.testing.expect(Tag.fromName("nonexistent") == null);
+}
+
+test "tag from_int and int" {
+    try std.testing.expect(Tag.fromInt(0).eql(Tag.Direct));
+    try std.testing.expect(Tag.fromInt(1).eql(Tag.Proxy));
+    try std.testing.expect(Tag.fromInt(252).eql(Tag.Hosts));
+    try std.testing.expect(Tag.fromInt(255).eql(Tag.Adblock));
+    try std.testing.expectEqual(@as(u8, 0), Tag.Direct.int());
+    try std.testing.expectEqual(@as(u8, 1), Tag.Proxy.int());
+    try std.testing.expectEqual(@as(u8, 252), Tag.Hosts.int());
+    try std.testing.expectEqual(@as(u8, 255), Tag.Adblock.int());
+}
+
+test "tag custom registration and lookup" {
+    resetCustomTags();
+    defer resetCustomTags();
+
+    const c1 = try Tag.register("custom1");
+    try std.testing.expect(c1.int() >= TAG_USER and c1.int() <= TAG_MAX);
+    try std.testing.expectEqualStrings("custom1", c1.name());
+
+    const c1_lookup = Tag.fromName("custom1");
+    try std.testing.expect(c1_lookup != null);
+    try std.testing.expect(c1_lookup.?.eql(c1));
+
+    // Registering again returns same tag
+    const c1_again = try Tag.register("custom1");
+    try std.testing.expect(c1_again.eql(c1));
+
+    const c2 = try Tag.register("netflix");
+    try std.testing.expect(!c2.eql(c1));
+    try std.testing.expectEqualStrings("netflix", c2.name());
+}
+
+test "tag custom overflow and reset" {
+    resetCustomTags();
+    defer resetCustomTags();
+
+    var i: usize = 0;
+    var name_buf: [32]u8 = undefined;
+    while (i < MAX_CUSTOM_TAGS) : (i += 1) {
+        const s = try std.fmt.bufPrint(&name_buf, "tag_{d}", .{i});
+        _ = try Tag.register(s);
+    }
+
+    // Next registration should fail
+    try std.testing.expectError(error.OutOfTags, Tag.register("overflow_tag"));
+
+    // After reset, can register again
+    resetCustomTags();
+    const c = try Tag.register("fresh_tag");
+    try std.testing.expectEqual(@as(u8, TAG_USER), c.int());
+}

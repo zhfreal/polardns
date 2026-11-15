@@ -2,6 +2,8 @@
 /target/
 /dist/
 /bench_test/
+/.zig-cache/
+/zig-out/
 
 # Local Cargo configuration
 /.cargo/*

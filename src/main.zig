@@ -68,6 +68,8 @@ pub const PolarApp = struct {
     watcher: ?*iface_watcher.IfaceWatcher = null,
     direct_sets: []ipset.SetTarget = &.{},
     proxy_sets: []ipset.SetTarget = &.{},
+    custom_group_sets: [256][]ipset.SetTarget = @splat(&.{}),
+    cache_ignore: [][]const u8 = &.{},
     workers: std.ArrayListUnmanaged(*event_loop.WorkerThread) = .empty,
     default_tag: Tag = Tag.Direct,
     hot_reload_watcher: ?*dnl.hot_reload.HotReloadWatcher = null,
@@ -144,6 +146,21 @@ pub const PolarApp = struct {
             };
             try watch_routing_list.append(allocator, .{ .path = f, .tag = Tag.Proxy });
         }
+        // Load custom group dnl files from CLI
+        for (options.group_dnl) |entry| {
+            if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                const tag_name = entry[0..eq];
+                const file_path = entry[eq + 1 ..];
+                const group_tag = tag.Tag.register(tag_name) catch |err| {
+                    std.debug.print("Warning: Failed to register custom group tag '{s}': {}\n", .{ tag_name, err });
+                    continue;
+                };
+                re.loadRoutingFile(file_path, group_tag) catch |err| {
+                    std.debug.print("Warning: Failed to load group-dnl file '{s}' for tag '{s}': {}\n", .{ file_path, tag_name, err });
+                };
+                try watch_routing_list.append(allocator, .{ .path = file_path, .tag = group_tag });
+            }
+        }
         // Load rules from structured config if present
         if (options.parsed_config) |cfg| {
             if (build_info.enable_web_rule and cfg.web_rules.len > 0) {
@@ -162,12 +179,14 @@ pub const PolarApp = struct {
                 const is_adblock = rule_t.eql(Tag.Adblock);
                 const target_matcher = if (is_adblock) &re.adblock else &re.routing;
                 if (r.path) |p| {
-                    if (is_adblock) {
-                        re.loadAdblockFile(p) catch {};
-                        try watch_adblock_list.append(allocator, p);
-                    } else {
-                        re.loadRoutingFile(p, rule_t) catch {};
-                        try watch_routing_list.append(allocator, .{ .path = p, .tag = rule_t });
+                    if (r.url == null) {
+                        if (is_adblock) {
+                            re.loadAdblockFile(p) catch {};
+                            try watch_adblock_list.append(allocator, p);
+                        } else {
+                            re.loadRoutingFile(p, rule_t) catch {};
+                            try watch_routing_list.append(allocator, .{ .path = p, .tag = rule_t });
+                        }
                     }
                 }
                 for (r.domains) |d| {
@@ -216,6 +235,7 @@ pub const PolarApp = struct {
             }
             self.dns_cache = dc;
         }
+        self.cache_ignore = options.cache_ignore;
 
         // 5. IPSet / NFTables initialization
         if (build_info.enable_ipset) {
@@ -243,7 +263,8 @@ pub const PolarApp = struct {
         // 6. Upstream Pool Manager initialization
         const up_mgr = try upstream.UpstreamPoolManager.init(allocator, .{
             .timeout_ms = options.timeout_ms,
-            .max_conns_per_upstream = 16,
+            .out_mark = options.out_mark,
+            .max_conns_per_upstream = options.max_upstream_conns,
             .idle_timeout_ms = options.tcp_idle_timeout_ms,
         });
 
@@ -302,6 +323,78 @@ pub const PolarApp = struct {
             for (cfg.fallback_servers) |srv| {
                 if (upstream.transport.parseUpstream(srv)) |up| {
                     try up_mgr.addFallbackUpstream(up);
+                }
+            }
+        }
+
+        // Add Custom Groups upstreams and ipsets from parsed config
+        if (options.parsed_config) |cfg| {
+            for (cfg.custom_groups) |g| {
+                const group_tag = tag.Tag.register(g.name) catch |err| {
+                    std.debug.print("Warning: Failed to register custom group tag '{s}': {}\n", .{ g.name, err });
+                    continue;
+                };
+                for (g.servers) |srv| {
+                    if (upstream.transport.parseUpstream(srv)) |up| {
+                        try up_mgr.addGroupUpstream(group_tag, up);
+                    }
+                }
+                up_mgr.setGroupAllMode(group_tag, g.all or options.group_upstream_all);
+
+                if (build_info.enable_ipset and g.sets.len > 0) {
+                    var grp_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+                    for (g.sets) |set_str| {
+                        if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
+                            try grp_targets.append(allocator, tgt);
+                        }
+                    }
+                    if (grp_targets.items.len > 0) {
+                        self.custom_group_sets[group_tag.int()] = try grp_targets.toOwnedSlice(allocator);
+                    }
+                }
+            }
+        }
+
+        // Add Custom Groups upstreams and ipsets from CLI options
+        for (options.group_upstream) |entry| {
+            if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                const tag_name = entry[0..eq];
+                const srv = entry[eq + 1 ..];
+                const group_tag = tag.Tag.register(tag_name) catch |err| {
+                    std.debug.print("Warning: Failed to register custom group tag '{s}': {}\n", .{ tag_name, err });
+                    continue;
+                };
+                if (upstream.transport.parseUpstream(srv)) |up| {
+                    try up_mgr.addGroupUpstream(group_tag, up);
+                }
+                if (options.group_upstream_all) {
+                    up_mgr.setGroupAllMode(group_tag, true);
+                }
+            }
+        }
+
+        if (build_info.enable_ipset) {
+            for (options.group_sets) |entry| {
+                if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                    const tag_name = entry[0..eq];
+                    const sets_str = entry[eq + 1 ..];
+                    const group_tag = tag.Tag.register(tag_name) catch |err| {
+                        std.debug.print("Warning: Failed to register custom group tag '{s}': {}\n", .{ tag_name, err });
+                        continue;
+                    };
+                    var grp_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+                    var it = std.mem.splitScalar(u8, sets_str, ',');
+                    while (it.next()) |s| {
+                        const trimmed = std.mem.trim(u8, s, " \t");
+                        if (trimmed.len > 0) {
+                            if (ipset.SetTarget.parse(allocator, trimmed)) |tgt| {
+                                try grp_targets.append(allocator, tgt);
+                            }
+                        }
+                    }
+                    if (grp_targets.items.len > 0) {
+                        self.custom_group_sets[group_tag.int()] = try grp_targets.toOwnedSlice(allocator);
+                    }
                 }
             }
         }
@@ -450,10 +543,95 @@ pub const PolarApp = struct {
         }
         if (self.proxy_sets.len > 0) self.allocator.free(self.proxy_sets);
 
+        for (&self.custom_group_sets) |*targets| {
+            for (targets.*) |tgt| {
+                self.allocator.destroy(tgt.fail_state);
+            }
+            if (targets.len > 0) {
+                self.allocator.free(targets.*);
+                targets.* = &.{};
+            }
+        }
+
         web_rule.deinitGlobal();
 
         const alloc = self.allocator;
         alloc.destroy(self);
+    }
+
+    fn isCacheIgnored(domain: []const u8, ignore_list: []const []const u8) bool {
+        for (ignore_list) |ign| {
+            if (std.mem.eql(u8, domain, ign)) return true;
+            if (domain.len > ign.len and std.mem.endsWith(u8, domain, ign) and domain[domain.len - ign.len - 1] == '.') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn shouldFilterQuery(self: *PolarApp, qtype: u16, target_tag: Tag) bool {
+        // 1. IPv6 Filtering (qtype == 28: AAAA)
+        if (qtype == 28) {
+            if (self.options.no_ipv6) |no_ip6| {
+                if (std.mem.eql(u8, no_ip6, "all") or std.mem.eql(u8, no_ip6, "true") or std.mem.eql(u8, no_ip6, "yes")) {
+                    return true;
+                }
+                const tname = target_tag.name();
+                var it = std.mem.splitScalar(u8, no_ip6, ',');
+                while (it.next()) |item| {
+                    const trimmed = std.mem.trim(u8, item, " \t");
+                    if (std.mem.eql(u8, trimmed, tname)) return true;
+                }
+            }
+
+            if (self.options.parsed_config) |cfg| {
+                switch (target_tag) {
+                    .direct => if (cfg.direct_no_ipv6) return true,
+                    .proxy => if (cfg.proxy_no_ipv6) return true,
+                    .custom => {
+                        const tname = target_tag.name();
+                        for (cfg.custom_groups) |g| {
+                            if (std.mem.eql(u8, g.name, tname) and g.no_ipv6) return true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        // 2. Global Query Type Filtering
+        for (self.options.filter_qtype) |qt| {
+            if (qt == qtype) return true;
+        }
+
+        // 3. Per-Group Query Type Filtering
+        if (self.options.parsed_config) |cfg| {
+            switch (target_tag) {
+                .direct => {
+                    for (cfg.direct_filter_qtype) |qt| {
+                        if (qt == qtype) return true;
+                    }
+                },
+                .proxy => {
+                    for (cfg.proxy_filter_qtype) |qt| {
+                        if (qt == qtype) return true;
+                    }
+                },
+                .custom => {
+                    const tname = target_tag.name();
+                    for (cfg.custom_groups) |g| {
+                        if (std.mem.eql(u8, g.name, tname)) {
+                            for (g.filter_qtype) |qt| {
+                                if (qt == qtype) return true;
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        return false;
     }
 
     fn queryHandlerCallback(ctx: *anyopaque, query_bytes: []const u8, client_addr: SocketAddr, reply_buf: []u8) ?usize {
@@ -486,7 +664,9 @@ pub const PolarApp = struct {
         }
 
         // 2. Cache lookup
-        if (self.dns_cache) |c| {
+        const skip_cache = isCacheIgnored(qname, self.cache_ignore);
+        if (!skip_cache and self.dns_cache != null) {
+            const c = self.dns_cache.?;
             var key_buf: [260]u8 = undefined;
             const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
             const status = c.get(key);
@@ -540,6 +720,18 @@ pub const PolarApp = struct {
             std.debug.print("[REQ #{s}] Tag for {s}: {s}\n", .{ req_id.asSlice(), qname, target_tag.name() });
         }
 
+        // Filter queries based on no-ipv6 / filter-qtype configuration
+        if (self.shouldFilterQuery(qtype, target_tag)) {
+            if (self.options.verbose) {
+                const req_id = RequestId.new();
+                std.debug.print("[REQ #{s}] Filtered query for {s} (type {d}, tag {s})\n", .{ req_id.asSlice(), qname, qtype, target_tag.name() });
+            }
+            if (dns.builder.buildEmptyReply(query_bytes, reply_buf)) |empty| {
+                return empty.len;
+            }
+            return null;
+        }
+
         // 4. Upstream Resolution
         if (self.upstream_pool) |ups| {
             if (ups.resolve(query_bytes, target_tag, true) catch null) |upstream_resp| {
@@ -550,7 +742,8 @@ pub const PolarApp = struct {
                 dns.builder.setIdInPlace(reply_buf[0..n], qid);
 
                 // Insert into cache
-                if (self.dns_cache) |c| {
+                if (!skip_cache and self.dns_cache != null) {
+                    const c = self.dns_cache.?;
                     var key_buf: [260]u8 = undefined;
                     const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
                     var min_ttl = dns.parser.getMinTtl(reply_buf[0..n]);
@@ -567,7 +760,8 @@ pub const PolarApp = struct {
                 const target_sets = switch (target_tag) {
                     .direct => self.direct_sets,
                     .proxy => self.proxy_sets,
-                    else => self.direct_sets,
+                    .custom => |v| self.custom_group_sets[v],
+                    else => &.{},
                 };
                 if (target_sets.len > 0) {
                     const req_id = RequestId.new();

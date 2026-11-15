@@ -33,6 +33,7 @@ pub const RuleConfig = struct {
 pub const UpstreamGroupConfig = struct {
     name: []const u8,
     servers: [][]const u8 = &.{},
+    sets: [][]const u8 = &.{},
     no_ipv6: bool = false,
     filter_qtype: []u16 = &.{},
     all: bool = false,
@@ -48,6 +49,10 @@ pub const WebRule = struct {
 pub const ConfigFile = struct {
     workspace: ?[]const u8 = null,
     user_agent: ?[]const u8 = null,
+
+    // Global settings
+    no_ipv6: bool = false,
+    filter_qtype: []u16 = &.{},
 
     // Listeners
     bind_addr: [][]const u8 = &.{},
@@ -78,13 +83,18 @@ pub const ConfigFile = struct {
     // Upstreams
     direct_servers: [][]const u8 = &.{},
     direct_no_ipv6: bool = false,
+    direct_filter_qtype: []u16 = &.{},
     direct_all: bool = false,
     proxy_servers: [][]const u8 = &.{},
     proxy_no_ipv6: bool = false,
+    proxy_filter_qtype: []u16 = &.{},
     proxy_all: bool = false,
     fallback_servers: [][]const u8 = &.{},
     fallback_all: bool = false,
     custom_groups: []UpstreamGroupConfig = &.{},
+    out_mark: ?u32 = null,
+    repeat_times: u8 = 1,
+    group_upstream_all: bool = false,
 
     // Rules
     rules: []RuleConfig = &.{},
@@ -103,6 +113,7 @@ pub const ConfigFile = struct {
     cache_min_ttl: ?u32 = null,
     cache_max_ttl: ?u32 = null,
     cache_db: ?[]const u8 = null,
+    cache_ignore: [][]const u8 = &.{},
 
     // IPSet
     direct_sets: [][]const u8 = &.{},
@@ -117,6 +128,14 @@ pub const ConfigFile = struct {
     max_concurrent_queries: usize = 1000,
     max_client_connections: usize = 1024,
     worker_threads: ?usize = null,
+    reuse_port: bool = false,
+    max_upstream_conns: usize = 16,
+    max_background_refreshes: usize = 256,
+    socket_buffer_size: usize = 1048576,
+
+    // SSL
+    cert_verify: bool = false,
+    ca_certs: ?[]const u8 = null,
 
     // Logging
     verbose: bool = false,
@@ -208,9 +227,15 @@ pub const ConfigFile = struct {
             self.allocator.free(g.name);
             for (g.servers) |s| self.allocator.free(s);
             if (g.servers.len > 0) self.allocator.free(g.servers);
+            for (g.sets) |s| self.allocator.free(s);
+            if (g.sets.len > 0) self.allocator.free(g.sets);
             if (g.filter_qtype.len > 0) self.allocator.free(g.filter_qtype);
         }
         if (self.custom_groups.len > 0) self.allocator.free(self.custom_groups);
+
+        if (self.direct_filter_qtype.len > 0) self.allocator.free(self.direct_filter_qtype);
+        if (self.proxy_filter_qtype.len > 0) self.allocator.free(self.proxy_filter_qtype);
+        if (self.ca_certs) |cc| self.allocator.free(cc);
 
         for (self.rules) |r| {
             self.allocator.free(r.tag);
@@ -228,6 +253,8 @@ pub const ConfigFile = struct {
         if (self.dns_rr_ip.len > 0) self.allocator.free(self.dns_rr_ip);
 
         if (self.cache_db) |cd| self.allocator.free(cd);
+        for (self.cache_ignore) |s| self.allocator.free(s);
+        if (self.cache_ignore.len > 0) self.allocator.free(self.cache_ignore);
 
         for (self.direct_sets) |s| self.allocator.free(s);
         if (self.direct_sets.len > 0) self.allocator.free(self.direct_sets);
@@ -239,6 +266,8 @@ pub const ConfigFile = struct {
         if (self.log_level) |ll| self.allocator.free(ll);
         if (self.log_dns_match) |ldm| self.allocator.free(ldm);
         if (self.log_dns_result) |ldr| self.allocator.free(ldr);
+
+        if (self.filter_qtype.len > 0) self.allocator.free(self.filter_qtype);
 
         for (self.web_rules) |w| {
             self.allocator.free(w.tag);
@@ -259,12 +288,17 @@ pub const ConfigFile = struct {
         if (self.log_dns_match) |ldm| self.log_dns_match = resolveSinglePath(self.allocator, ldm, root);
         if (self.log_dns_result) |ldr| self.log_dns_result = resolveSinglePath(self.allocator, ldr, root);
 
+        if (self.ca_certs) |cc| self.ca_certs = resolveSinglePath(self.allocator, cc, root);
+
         for (self.rules) |*r| {
             if (r.path) |p| r.path = resolveSinglePath(self.allocator, p, root);
         }
         for (self.cert_pairs) |*cp| {
             cp.cert = resolveSinglePath(self.allocator, cp.cert, root);
             cp.key = resolveSinglePath(self.allocator, cp.key, root);
+        }
+        for (self.web_rules) |*w| {
+            w.path = resolveSinglePath(self.allocator, w.path, root);
         }
     }
 
@@ -292,6 +326,14 @@ pub const ConfigFile = struct {
         var proxy_sets_list = std.ArrayListUnmanaged([]const u8).empty;
         var adblock_list = std.ArrayListUnmanaged([]const u8).empty;
         defer adblock_list.deinit(self.allocator);
+        var dns_rr_ip_toml_list = std.ArrayListUnmanaged([]const u8).empty;
+        var filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer filter_qtype_list.deinit(self.allocator);
+        var direct_filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer direct_filter_qtype_list.deinit(self.allocator);
+        var proxy_filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer proxy_filter_qtype_list.deinit(self.allocator);
+        var cache_ignore_list = std.ArrayListUnmanaged([]const u8).empty;
 
         var current_rule_type: RuleType = .Upstream;
         var current_rule_tag: ?[]const u8 = null;
@@ -412,6 +454,10 @@ pub const ConfigFile = struct {
                     self.user_agent = try self.allocator.dupe(u8, parseTomlString(val));
                 } else if (std.mem.eql(u8, key, "adblock")) {
                     try parseStringArray(self.allocator, val, &adblock_list);
+                } else if (std.mem.eql(u8, key, "no_ipv6")) {
+                    self.no_ipv6 = parseTomlBool(val);
+                } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                    try parseU16Array(self.allocator, val, &filter_qtype_list);
                 }
             } else if (std.mem.eql(u8, current_section, "listeners")) {
                 if (std.mem.eql(u8, key, "bind_addr")) {
@@ -466,6 +512,10 @@ pub const ConfigFile = struct {
             } else if (std.mem.eql(u8, current_section, "upstreams.direct")) {
                 if (std.mem.eql(u8, key, "servers")) {
                     try parseStringArray(self.allocator, val, &direct_srv);
+                } else if (std.mem.eql(u8, key, "sets")) {
+                    try parseStringArray(self.allocator, val, &direct_sets_list);
+                } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                    try parseU16Array(self.allocator, val, &direct_filter_qtype_list);
                 } else if (std.mem.eql(u8, key, "no_ipv6")) {
                     self.direct_no_ipv6 = parseTomlBool(val);
                 } else if (std.mem.eql(u8, key, "all")) {
@@ -474,6 +524,10 @@ pub const ConfigFile = struct {
             } else if (std.mem.eql(u8, current_section, "upstreams.proxy")) {
                 if (std.mem.eql(u8, key, "servers")) {
                     try parseStringArray(self.allocator, val, &proxy_srv);
+                } else if (std.mem.eql(u8, key, "sets")) {
+                    try parseStringArray(self.allocator, val, &proxy_sets_list);
+                } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                    try parseU16Array(self.allocator, val, &proxy_filter_qtype_list);
                 } else if (std.mem.eql(u8, key, "no_ipv6")) {
                     self.proxy_no_ipv6 = parseTomlBool(val);
                 } else if (std.mem.eql(u8, key, "all")) {
@@ -485,6 +539,14 @@ pub const ConfigFile = struct {
                 } else if (std.mem.eql(u8, key, "all")) {
                     self.fallback_all = parseTomlBool(val);
                 }
+            } else if (std.mem.eql(u8, current_section, "upstreams.tuning")) {
+                if (std.mem.eql(u8, key, "repeat_times")) {
+                    self.repeat_times = std.fmt.parseInt(u8, val, 10) catch 1;
+                } else if (std.mem.eql(u8, key, "out_mark")) {
+                    self.out_mark = std.fmt.parseInt(u32, val, 10) catch null;
+                } else if (std.mem.eql(u8, key, "group_upstream_all")) {
+                    self.group_upstream_all = parseTomlBool(val);
+                }
             } else if (std.mem.startsWith(u8, current_section, "upstreams.groups.")) {
                 const group_name = current_section["upstreams.groups.".len..];
                 var found = false;
@@ -495,6 +557,14 @@ pub const ConfigFile = struct {
                             var s_arr = std.ArrayListUnmanaged([]const u8).empty;
                             try parseStringArray(self.allocator, val, &s_arr);
                             g.servers = try s_arr.toOwnedSlice(self.allocator);
+                        } else if (std.mem.eql(u8, key, "sets")) {
+                            var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                            try parseStringArray(self.allocator, val, &s_arr);
+                            g.sets = try s_arr.toOwnedSlice(self.allocator);
+                        } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                            var q_arr = std.ArrayListUnmanaged(u16).empty;
+                            try parseU16Array(self.allocator, val, &q_arr);
+                            g.filter_qtype = try q_arr.toOwnedSlice(self.allocator);
                         } else if (std.mem.eql(u8, key, "no_ipv6")) {
                             g.no_ipv6 = parseTomlBool(val);
                         } else if (std.mem.eql(u8, key, "all")) {
@@ -511,6 +581,14 @@ pub const ConfigFile = struct {
                         var s_arr = std.ArrayListUnmanaged([]const u8).empty;
                         try parseStringArray(self.allocator, val, &s_arr);
                         new_g.servers = try s_arr.toOwnedSlice(self.allocator);
+                    } else if (std.mem.eql(u8, key, "sets")) {
+                        var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                        try parseStringArray(self.allocator, val, &s_arr);
+                        new_g.sets = try s_arr.toOwnedSlice(self.allocator);
+                    } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                        var q_arr = std.ArrayListUnmanaged(u16).empty;
+                        try parseU16Array(self.allocator, val, &q_arr);
+                        new_g.filter_qtype = try q_arr.toOwnedSlice(self.allocator);
                     } else if (std.mem.eql(u8, key, "no_ipv6")) {
                         new_g.no_ipv6 = parseTomlBool(val);
                     } else if (std.mem.eql(u8, key, "all")) {
@@ -523,6 +601,17 @@ pub const ConfigFile = struct {
                     if (self.hosts_file) |hf| self.allocator.free(hf);
                     self.hosts_file = try self.allocator.dupe(u8, parseTomlString(val));
                 }
+            } else if (std.mem.eql(u8, current_section, "hosts.rr_records")) {
+                // key = "example.com", val = ["1.2.3.4"] or "1.2.3.4"
+                var ip_s = parseTomlString(val);
+                if (ip_s.len >= 2 and ip_s[0] == '[' and ip_s[ip_s.len - 1] == ']') {
+                    ip_s = parseTomlString(std.mem.trim(u8, ip_s[1 .. ip_s.len - 1], " \t,\""));
+                }
+                const domain = parseTomlString(key);
+                if (ip_s.len > 0 and domain.len > 0) {
+                    const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ domain, ip_s });
+                    try dns_rr_ip_toml_list.append(self.allocator, entry);
+                }
             } else if (std.mem.eql(u8, current_section, "cache")) {
                 if (std.mem.eql(u8, key, "size")) {
                     self.cache_size = std.fmt.parseInt(usize, val, 10) catch 0;
@@ -530,9 +619,17 @@ pub const ConfigFile = struct {
                     self.cache_stale = std.fmt.parseInt(i32, val, 10) catch 0;
                 } else if (std.mem.eql(u8, key, "refresh")) {
                     self.cache_refresh = std.fmt.parseInt(u8, val, 10) catch null;
-                } else if (std.mem.eql(u8, key, "db")) {
+                } else if (std.mem.eql(u8, key, "db") or std.mem.eql(u8, key, "db_path")) {
                     if (self.cache_db) |cd| self.allocator.free(cd);
                     self.cache_db = try self.allocator.dupe(u8, parseTomlString(val));
+                } else if (std.mem.eql(u8, key, "nodata_ttl")) {
+                    self.cache_nodata_ttl = std.fmt.parseInt(u32, val, 10) catch 60;
+                } else if (std.mem.eql(u8, key, "min_ttl")) {
+                    self.cache_min_ttl = std.fmt.parseInt(u32, val, 10) catch null;
+                } else if (std.mem.eql(u8, key, "max_ttl")) {
+                    self.cache_max_ttl = std.fmt.parseInt(u32, val, 10) catch null;
+                } else if (std.mem.eql(u8, key, "cache_ignore")) {
+                    try parseStringArray(self.allocator, val, &cache_ignore_list);
                 }
             } else if (std.mem.eql(u8, current_section, "ipset")) {
                 if (std.mem.eql(u8, key, "direct_sets") or std.mem.eql(u8, key, "polar_sets")) {
@@ -547,12 +644,38 @@ pub const ConfigFile = struct {
                     self.timeout_ms = std.fmt.parseInt(u32, val, 10) catch 1000;
                 } else if (std.mem.eql(u8, key, "tcp_idle_timeout_ms")) {
                     self.tcp_idle_timeout_ms = std.fmt.parseInt(u32, val, 10) catch 10000;
+                } else if (std.mem.eql(u8, key, "quic_idle_timeout_ms")) {
+                    self.quic_idle_timeout_ms = std.fmt.parseInt(u32, val, 10) catch 30000;
+                } else if (std.mem.eql(u8, key, "queue_timeout_ms")) {
+                    self.queue_timeout_ms = std.fmt.parseInt(u32, val, 10) catch 2000;
                 } else if (std.mem.eql(u8, key, "max_concurrent_queries")) {
                     self.max_concurrent_queries = std.fmt.parseInt(usize, val, 10) catch 1000;
+                } else if (std.mem.eql(u8, key, "max_client_connections")) {
+                    self.max_client_connections = std.fmt.parseInt(usize, val, 10) catch 1024;
+                } else if (std.mem.eql(u8, key, "worker_threads")) {
+                    self.worker_threads = std.fmt.parseInt(usize, val, 10) catch null;
+                } else if (std.mem.eql(u8, key, "reuse_port")) {
+                    self.reuse_port = parseTomlBool(val);
+                } else if (std.mem.eql(u8, key, "max_upstream_conns")) {
+                    self.max_upstream_conns = std.fmt.parseInt(usize, val, 10) catch 16;
+                } else if (std.mem.eql(u8, key, "max_background_refreshes")) {
+                    self.max_background_refreshes = std.fmt.parseInt(usize, val, 10) catch 256;
+                } else if (std.mem.eql(u8, key, "socket_buffer_size")) {
+                    self.socket_buffer_size = std.fmt.parseInt(usize, val, 10) catch 1048576;
+                }
+            } else if (std.mem.eql(u8, current_section, "ssl")) {
+                if (std.mem.eql(u8, key, "cert_verify")) {
+                    self.cert_verify = parseTomlBool(val);
+                } else if (std.mem.eql(u8, key, "ca_certs")) {
+                    if (self.ca_certs) |cc| self.allocator.free(cc);
+                    self.ca_certs = try self.allocator.dupe(u8, parseTomlString(val));
                 }
             } else if (std.mem.eql(u8, current_section, "logging")) {
                 if (std.mem.eql(u8, key, "verbose")) {
                     self.verbose = parseTomlBool(val);
+                } else if (std.mem.eql(u8, key, "log_level")) {
+                    if (self.log_level) |ll| self.allocator.free(ll);
+                    self.log_level = try self.allocator.dupe(u8, parseTomlString(val));
                 } else if (std.mem.eql(u8, key, "log_file")) {
                     if (self.log_file) |lf| self.allocator.free(lf);
                     self.log_file = try self.allocator.dupe(u8, parseTomlString(val));
@@ -596,6 +719,11 @@ pub const ConfigFile = struct {
         self.direct_sets = try direct_sets_list.toOwnedSlice(self.allocator);
         self.proxy_sets = try proxy_sets_list.toOwnedSlice(self.allocator);
         if (adblock_list.items.len > 0) self.adblock = try adblock_list.toOwnedSlice(self.allocator);
+        if (dns_rr_ip_toml_list.items.len > 0) self.dns_rr_ip = try dns_rr_ip_toml_list.toOwnedSlice(self.allocator);
+        if (filter_qtype_list.items.len > 0) self.filter_qtype = try filter_qtype_list.toOwnedSlice(self.allocator);
+        if (direct_filter_qtype_list.items.len > 0) self.direct_filter_qtype = try direct_filter_qtype_list.toOwnedSlice(self.allocator);
+        if (proxy_filter_qtype_list.items.len > 0) self.proxy_filter_qtype = try proxy_filter_qtype_list.toOwnedSlice(self.allocator);
+        if (cache_ignore_list.items.len > 0) self.cache_ignore = try cache_ignore_list.toOwnedSlice(self.allocator);
 
         // Find default rule tag if specified
         for (self.rules) |r| {
@@ -603,6 +731,22 @@ pub const ConfigFile = struct {
                 self.default_tag = r.tag;
                 break;
             }
+        }
+
+        // Populate web_rules from rules
+        var web_rules_list = std.ArrayListUnmanaged(WebRule).empty;
+        for (self.rules) |r| {
+            if (r.url != null and r.path != null) {
+                try web_rules_list.append(self.allocator, .{
+                    .tag = try self.allocator.dupe(u8, r.tag),
+                    .url = try self.allocator.dupe(u8, r.url.?),
+                    .path = try self.allocator.dupe(u8, r.path.?),
+                    .refresh = r.refresh orelse 86400,
+                });
+            }
+        }
+        if (web_rules_list.items.len > 0) {
+            self.web_rules = try web_rules_list.toOwnedSlice(self.allocator);
         }
     }
 
@@ -629,6 +773,14 @@ pub const ConfigFile = struct {
         var proxy_sets_list = std.ArrayListUnmanaged([]const u8).empty;
         var adblock_list = std.ArrayListUnmanaged([]const u8).empty;
         defer adblock_list.deinit(self.allocator);
+        var dns_rr_ip_toml_list = std.ArrayListUnmanaged([]const u8).empty;
+        var filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer filter_qtype_list.deinit(self.allocator);
+        var direct_filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer direct_filter_qtype_list.deinit(self.allocator);
+        var proxy_filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
+        defer proxy_filter_qtype_list.deinit(self.allocator);
+        var cache_ignore_list = std.ArrayListUnmanaged([]const u8).empty;
         var dns_rr_ip_list = std.ArrayListUnmanaged([]const u8).empty;
 
         // Pending rule tracking
@@ -739,8 +891,14 @@ pub const ConfigFile = struct {
                 const val_item = parseYamlString(item_raw);
                 if (val_item.len == 0) continue;
 
-                if (std.mem.eql(u8, current_section, "") and active_list_key != null and std.mem.eql(u8, active_list_key.?, "adblock")) {
-                    try adblock_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                if (std.mem.eql(u8, current_section, "") and active_list_key != null) {
+                    if (std.mem.eql(u8, active_list_key.?, "adblock")) {
+                        try adblock_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                    } else if (std.mem.eql(u8, active_list_key.?, "filter_qtype")) {
+                        if (std.fmt.parseInt(u16, std.mem.trim(u8, val_item, " \t\r\""), 10)) |qt| {
+                            try filter_qtype_list.append(self.allocator, qt);
+                        } else |_| {}
+                    }
                 } else if (std.mem.eql(u8, current_section, "listeners")) {
                     if (active_list_key) |k| {
                         if (std.mem.eql(u8, k, "bind_addr")) {
@@ -773,6 +931,10 @@ pub const ConfigFile = struct {
                             try direct_srv.append(self.allocator, try self.allocator.dupe(u8, val_item));
                         } else if (std.mem.eql(u8, k, "sets")) {
                             try direct_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "filter_qtype")) {
+                            if (std.fmt.parseInt(u16, std.mem.trim(u8, val_item, " \t\r\""), 10)) |qt| {
+                                try direct_filter_qtype_list.append(self.allocator, qt);
+                            } else |_| {}
                         }
                     }
                 } else if (std.mem.eql(u8, current_section, "upstreams.proxy")) {
@@ -781,6 +943,10 @@ pub const ConfigFile = struct {
                             try proxy_srv.append(self.allocator, try self.allocator.dupe(u8, val_item));
                         } else if (std.mem.eql(u8, k, "sets")) {
                             try proxy_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        } else if (std.mem.eql(u8, k, "filter_qtype")) {
+                            if (std.fmt.parseInt(u16, std.mem.trim(u8, val_item, " \t\r\""), 10)) |qt| {
+                                try proxy_filter_qtype_list.append(self.allocator, qt);
+                            } else |_| {}
                         }
                     }
                 } else if (std.mem.eql(u8, current_section, "upstreams.fallback")) {
@@ -795,6 +961,10 @@ pub const ConfigFile = struct {
                         if (active_list_key) |k| {
                             if (std.mem.eql(u8, k, "servers")) {
                                 try appendStringToGroupServers(self.allocator, g, val_item);
+                            } else if (std.mem.eql(u8, k, "sets")) {
+                                try appendStringToGroupSets(self.allocator, g, val_item);
+                            } else if (std.mem.eql(u8, k, "filter_qtype")) {
+                                try appendU16ToGroupFilterQtype(self.allocator, g, val_item);
                             }
                         }
                     } else |_| {}
@@ -804,6 +974,12 @@ pub const ConfigFile = struct {
                             try direct_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
                         } else if (std.mem.eql(u8, k, "proxy_sets") or std.mem.eql(u8, k, "gfw_sets")) {
                             try proxy_sets_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
+                        }
+                    }
+                } else if (std.mem.eql(u8, current_section, "cache")) {
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "cache_ignore")) {
+                            try cache_ignore_list.append(self.allocator, try self.allocator.dupe(u8, val_item));
                         }
                     }
                 }
@@ -875,6 +1051,8 @@ pub const ConfigFile = struct {
                         pushSection(&stack, &stack_len, line_indent, "upstreams.fallback");
                     } else if (std.mem.eql(u8, key, "groups")) {
                         pushSection(&stack, &stack_len, line_indent, "upstreams.groups");
+                    } else if (std.mem.eql(u8, key, "tuning")) {
+                        pushSection(&stack, &stack_len, line_indent, "upstreams.tuning");
                     } else {
                         active_list_key = key;
                         active_list_indent = line_indent;
@@ -898,6 +1076,10 @@ pub const ConfigFile = struct {
                         self.user_agent = try self.allocator.dupe(u8, parseYamlString(val));
                     } else if (std.mem.eql(u8, key, "adblock")) {
                         try parseStringArray(self.allocator, val, &adblock_list);
+                    } else if (std.mem.eql(u8, key, "no_ipv6")) {
+                        self.no_ipv6 = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                        try parseU16Array(self.allocator, val, &filter_qtype_list);
                     }
                 } else if (std.mem.eql(u8, current_section, "listeners")) {
                     if (std.mem.eql(u8, key, "bind_addr")) {
@@ -960,6 +1142,8 @@ pub const ConfigFile = struct {
                         self.direct_all = parseYamlBool(val);
                     } else if (std.mem.eql(u8, key, "sets")) {
                         try parseStringArray(self.allocator, val, &direct_sets_list);
+                    } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                        try parseU16Array(self.allocator, val, &direct_filter_qtype_list);
                     }
                 } else if (std.mem.eql(u8, current_section, "upstreams.proxy")) {
                     if (std.mem.eql(u8, key, "servers")) {
@@ -970,6 +1154,8 @@ pub const ConfigFile = struct {
                         self.proxy_all = parseYamlBool(val);
                     } else if (std.mem.eql(u8, key, "sets")) {
                         try parseStringArray(self.allocator, val, &proxy_sets_list);
+                    } else if (std.mem.eql(u8, key, "filter_qtype")) {
+                        try parseU16Array(self.allocator, val, &proxy_filter_qtype_list);
                     }
                 } else if (std.mem.eql(u8, current_section, "upstreams.fallback")) {
                     if (std.mem.eql(u8, key, "servers")) {
@@ -984,6 +1170,10 @@ pub const ConfigFile = struct {
                             var s_arr = std.ArrayListUnmanaged([]const u8).empty;
                             try parseStringArray(self.allocator, val, &s_arr);
                             g.servers = try s_arr.toOwnedSlice(self.allocator);
+                        } else if (std.mem.eql(u8, key, "sets")) {
+                            var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                            try parseStringArray(self.allocator, val, &s_arr);
+                            g.sets = try s_arr.toOwnedSlice(self.allocator);
                         } else if (std.mem.eql(u8, key, "no_ipv6")) {
                             g.no_ipv6 = parseYamlBool(val);
                         } else if (std.mem.eql(u8, key, "all")) {
@@ -994,7 +1184,15 @@ pub const ConfigFile = struct {
                             g.filter_qtype = try q_arr.toOwnedSlice(self.allocator);
                         }
                     } else |_| {}
-                } else if (std.mem.eql(u8, current_section, "hosts")) {
+                } else if (std.mem.eql(u8, current_section, "upstreams.tuning")) {
+                    if (std.mem.eql(u8, key, "repeat_times")) {
+                        self.repeat_times = std.fmt.parseInt(u8, parseYamlString(val), 10) catch 1;
+                    } else if (std.mem.eql(u8, key, "out_mark")) {
+                        self.out_mark = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "group_upstream_all")) {
+                        self.group_upstream_all = parseYamlBool(val);
+                    }
+                } else if (std.mem.eql(u8, current_section, "hosts") or std.mem.eql(u8, current_section, "hosts.rr_records")) {
                     if (std.mem.eql(u8, key, "hosts_file")) {
                         if (self.hosts_file) |hf| self.allocator.free(hf);
                         self.hosts_file = try self.allocator.dupe(u8, parseYamlString(val));
@@ -1021,6 +1219,8 @@ pub const ConfigFile = struct {
                         self.cache_min_ttl = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
                     } else if (std.mem.eql(u8, key, "max_ttl")) {
                         self.cache_max_ttl = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "cache_ignore")) {
+                        try parseStringArray(self.allocator, val, &cache_ignore_list);
                     } else if (std.mem.eql(u8, key, "db_path") or std.mem.eql(u8, key, "db")) {
                         if (self.cache_db) |cd| self.allocator.free(cd);
                         self.cache_db = try self.allocator.dupe(u8, parseYamlString(val));
@@ -1048,6 +1248,21 @@ pub const ConfigFile = struct {
                         self.max_client_connections = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 1024;
                     } else if (std.mem.eql(u8, key, "worker_threads")) {
                         self.worker_threads = std.fmt.parseInt(usize, parseYamlString(val), 10) catch null;
+                    } else if (std.mem.eql(u8, key, "reuse_port")) {
+                        self.reuse_port = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "max_upstream_conns")) {
+                        self.max_upstream_conns = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 16;
+                    } else if (std.mem.eql(u8, key, "max_background_refreshes")) {
+                        self.max_background_refreshes = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 256;
+                    } else if (std.mem.eql(u8, key, "socket_buffer_size")) {
+                        self.socket_buffer_size = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 1048576;
+                    }
+                } else if (std.mem.eql(u8, current_section, "ssl")) {
+                    if (std.mem.eql(u8, key, "cert_verify")) {
+                        self.cert_verify = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "ca_certs")) {
+                        if (self.ca_certs) |cc| self.allocator.free(cc);
+                        self.ca_certs = try self.allocator.dupe(u8, parseYamlString(val));
                     }
                 } else if (std.mem.eql(u8, current_section, "logging")) {
                     if (std.mem.eql(u8, key, "verbose")) {
@@ -1091,6 +1306,11 @@ pub const ConfigFile = struct {
         self.direct_sets = try direct_sets_list.toOwnedSlice(self.allocator);
         self.proxy_sets = try proxy_sets_list.toOwnedSlice(self.allocator);
         if (adblock_list.items.len > 0) self.adblock = try adblock_list.toOwnedSlice(self.allocator);
+        if (dns_rr_ip_toml_list.items.len > 0) self.dns_rr_ip = try dns_rr_ip_toml_list.toOwnedSlice(self.allocator);
+        if (filter_qtype_list.items.len > 0) self.filter_qtype = try filter_qtype_list.toOwnedSlice(self.allocator);
+        if (direct_filter_qtype_list.items.len > 0) self.direct_filter_qtype = try direct_filter_qtype_list.toOwnedSlice(self.allocator);
+        if (proxy_filter_qtype_list.items.len > 0) self.proxy_filter_qtype = try proxy_filter_qtype_list.toOwnedSlice(self.allocator);
+        if (cache_ignore_list.items.len > 0) self.cache_ignore = try cache_ignore_list.toOwnedSlice(self.allocator);
         if (dns_rr_ip_list.items.len > 0) self.dns_rr_ip = try dns_rr_ip_list.toOwnedSlice(self.allocator);
 
         for (self.rules) |r| {
@@ -1098,6 +1318,22 @@ pub const ConfigFile = struct {
                 self.default_tag = r.tag;
                 break;
             }
+        }
+
+        // Populate web_rules from rules
+        var web_rules_list = std.ArrayListUnmanaged(WebRule).empty;
+        for (self.rules) |r| {
+            if (r.url != null and r.path != null) {
+                try web_rules_list.append(self.allocator, .{
+                    .tag = try self.allocator.dupe(u8, r.tag),
+                    .url = try self.allocator.dupe(u8, r.url.?),
+                    .path = try self.allocator.dupe(u8, r.path.?),
+                    .refresh = r.refresh orelse 86400,
+                });
+            }
+        }
+        if (web_rules_list.items.len > 0) {
+            self.web_rules = try web_rules_list.toOwnedSlice(self.allocator);
         }
     }
 };
@@ -1269,6 +1505,27 @@ fn appendStringToGroupServers(allocator: std.mem.Allocator, group: *UpstreamGrou
     if (group.servers.len > 0) allocator.free(group.servers);
     try s_arr.append(allocator, try allocator.dupe(u8, server));
     group.servers = try s_arr.toOwnedSlice(allocator);
+}
+
+fn appendStringToGroupSets(allocator: std.mem.Allocator, group: *UpstreamGroupConfig, set_name: []const u8) !void {
+    var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+    for (group.sets) |s| {
+        try s_arr.append(allocator, s);
+    }
+    if (group.sets.len > 0) allocator.free(group.sets);
+    try s_arr.append(allocator, try allocator.dupe(u8, set_name));
+    group.sets = try s_arr.toOwnedSlice(allocator);
+}
+
+fn appendU16ToGroupFilterQtype(allocator: std.mem.Allocator, group: *UpstreamGroupConfig, qtype_str: []const u8) !void {
+    const q = std.fmt.parseInt(u16, std.mem.trim(u8, qtype_str, " \t\r\""), 10) catch return;
+    var q_arr = std.ArrayListUnmanaged(u16).empty;
+    for (group.filter_qtype) |item| {
+        try q_arr.append(allocator, item);
+    }
+    if (group.filter_qtype.len > 0) allocator.free(group.filter_qtype);
+    try q_arr.append(allocator, q);
+    group.filter_qtype = try q_arr.toOwnedSlice(allocator);
 }
 
 const parseTomlString = parseYamlString;
@@ -1574,10 +1831,81 @@ test "config: load examples/config.toml" {
     try std.testing.expectEqualStrings("::1", cfg.bind_addr[1]);
     try std.testing.expectEqual(@as(usize, 1), cfg.bind_port.len);
     try std.testing.expectEqual(@as(u16, 1054), cfg.bind_port[0]);
+
+    // Upstreams
     try std.testing.expectEqual(@as(usize, 2), cfg.direct_servers.len);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=50", cfg.direct_servers[0]);
+    try std.testing.expectEqualStrings("119.29.29.29", cfg.direct_servers[1]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.direct_sets.len);
+    try std.testing.expectEqualStrings("direct", cfg.direct_sets[0]);
+    try std.testing.expectEqualStrings("directv6", cfg.direct_sets[1]);
+
     try std.testing.expectEqual(@as(usize, 2), cfg.proxy_servers.len);
+    try std.testing.expect(cfg.proxy_no_ipv6);
+    try std.testing.expectEqual(@as(usize, 1), cfg.proxy_filter_qtype.len);
+    try std.testing.expectEqual(@as(u16, 28), cfg.proxy_filter_qtype[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.proxy_sets.len);
+    try std.testing.expectEqualStrings("proxy", cfg.proxy_sets[0]);
+    try std.testing.expectEqualStrings("proxyv6", cfg.proxy_sets[1]);
+
     try std.testing.expectEqual(@as(usize, 1), cfg.fallback_servers.len);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=150", cfg.fallback_servers[0]);
+
+    // Custom Groups
     try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups.len);
+    try std.testing.expectEqualStrings("streaming", cfg.custom_groups[0].name);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_groups[0].servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups[0].sets.len);
+    try std.testing.expectEqualStrings("streaming_set4", cfg.custom_groups[0].sets[0]);
+    try std.testing.expectEqualStrings("streaming_set6", cfg.custom_groups[0].sets[1]);
+    try std.testing.expect(!cfg.custom_groups[0].all);
+
+    try std.testing.expectEqualStrings("work", cfg.custom_groups[1].name);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups[1].servers.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_groups[1].sets.len);
+    try std.testing.expectEqualStrings("work_set", cfg.custom_groups[1].sets[0]);
+    try std.testing.expect(cfg.custom_groups[1].all);
+
+    // Hosts
+    try std.testing.expect(cfg.hosts_file != null);
+    try std.testing.expectEqual(@as(usize, 2), cfg.dns_rr_ip.len);
+
+    // Cache
+    try std.testing.expectEqual(@as(usize, 4096), cfg.cache_size);
+    try std.testing.expectEqual(@as(i32, 86400), cfg.cache_stale);
+    try std.testing.expectEqual(@as(u8, 20), cfg.cache_refresh.?);
+    try std.testing.expectEqual(@as(u32, 60), cfg.cache_nodata_ttl);
+    try std.testing.expectEqual(@as(usize, 1), cfg.cache_ignore.len);
+    try std.testing.expectEqualStrings("apple.com", cfg.cache_ignore[0]);
+    try std.testing.expect(cfg.cache_db != null);
+
+    // Limits
+    try std.testing.expectEqual(@as(u32, 1000), cfg.timeout_ms);
+    try std.testing.expectEqual(@as(u32, 10000), cfg.tcp_idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.queue_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 1000), cfg.max_concurrent_queries);
+    try std.testing.expectEqual(@as(usize, 1024), cfg.max_client_connections);
+    try std.testing.expectEqual(@as(usize, 16), cfg.max_upstream_conns);
+    try std.testing.expectEqual(@as(usize, 256), cfg.max_background_refreshes);
+    try std.testing.expectEqual(@as(usize, 1048576), cfg.socket_buffer_size);
+    try std.testing.expect(!cfg.reuse_port);
+
+    // Tuning
+    try std.testing.expectEqual(@as(u8, 1), cfg.repeat_times);
+    try std.testing.expectEqual(@as(?u32, 100), cfg.out_mark);
+    try std.testing.expect(!cfg.group_upstream_all);
+
+    // SSL
+    try std.testing.expect(!cfg.cert_verify);
+    try std.testing.expect(cfg.ca_certs != null);
+
+    // Logging
+    try std.testing.expectEqualStrings("info", cfg.log_level.?);
+    try std.testing.expect(cfg.log_dns_match != null);
+
+    // Rules
+    try std.testing.expect(cfg.rules.len >= 5);
+    try std.testing.expectEqualStrings("direct", cfg.default_tag);
 }
 
 test "config: load examples/config.yaml" {
@@ -1594,11 +1922,81 @@ test "config: load examples/config.yaml" {
     try std.testing.expectEqualStrings("::1", cfg.bind_addr[1]);
     try std.testing.expectEqual(@as(usize, 1), cfg.bind_port.len);
     try std.testing.expectEqual(@as(u16, 1054), cfg.bind_port[0]);
+
+    // Upstreams
     try std.testing.expectEqual(@as(usize, 2), cfg.direct_servers.len);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=50", cfg.direct_servers[0]);
+    try std.testing.expectEqualStrings("119.29.29.29", cfg.direct_servers[1]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.direct_sets.len);
+    try std.testing.expectEqualStrings("direct", cfg.direct_sets[0]);
+    try std.testing.expectEqualStrings("directv6", cfg.direct_sets[1]);
+
     try std.testing.expectEqual(@as(usize, 2), cfg.proxy_servers.len);
+    try std.testing.expect(cfg.proxy_no_ipv6);
+    try std.testing.expectEqual(@as(usize, 1), cfg.proxy_filter_qtype.len);
+    try std.testing.expectEqual(@as(u16, 28), cfg.proxy_filter_qtype[0]);
+    try std.testing.expectEqual(@as(usize, 2), cfg.proxy_sets.len);
+    try std.testing.expectEqualStrings("proxy", cfg.proxy_sets[0]);
+    try std.testing.expectEqualStrings("proxyv6", cfg.proxy_sets[1]);
+
     try std.testing.expectEqual(@as(usize, 1), cfg.fallback_servers.len);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=150", cfg.fallback_servers[0]);
+
+    // Custom Groups
     try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups.len);
+    try std.testing.expectEqualStrings("streaming", cfg.custom_groups[0].name);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_groups[0].servers.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups[0].sets.len);
+    try std.testing.expectEqualStrings("streaming_set4", cfg.custom_groups[0].sets[0]);
+    try std.testing.expectEqualStrings("streaming_set6", cfg.custom_groups[0].sets[1]);
+    try std.testing.expect(!cfg.custom_groups[0].all);
+
+    try std.testing.expectEqualStrings("work", cfg.custom_groups[1].name);
+    try std.testing.expectEqual(@as(usize, 2), cfg.custom_groups[1].servers.len);
+    try std.testing.expectEqual(@as(usize, 1), cfg.custom_groups[1].sets.len);
+    try std.testing.expectEqualStrings("work_set", cfg.custom_groups[1].sets[0]);
+    try std.testing.expect(cfg.custom_groups[1].all);
+
+    // Hosts
+    try std.testing.expect(cfg.hosts_file != null);
+    try std.testing.expectEqual(@as(usize, 2), cfg.dns_rr_ip.len);
+
+    // Cache
+    try std.testing.expectEqual(@as(usize, 4096), cfg.cache_size);
+    try std.testing.expectEqual(@as(i32, 86400), cfg.cache_stale);
+    try std.testing.expectEqual(@as(u8, 20), cfg.cache_refresh.?);
+    try std.testing.expectEqual(@as(u32, 60), cfg.cache_nodata_ttl);
+    try std.testing.expectEqual(@as(usize, 1), cfg.cache_ignore.len);
+    try std.testing.expectEqualStrings("apple.com", cfg.cache_ignore[0]);
+    try std.testing.expect(cfg.cache_db != null);
+
+    // Limits
+    try std.testing.expectEqual(@as(u32, 1000), cfg.timeout_ms);
+    try std.testing.expectEqual(@as(u32, 10000), cfg.tcp_idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.queue_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 1000), cfg.max_concurrent_queries);
+    try std.testing.expectEqual(@as(usize, 1024), cfg.max_client_connections);
+    try std.testing.expectEqual(@as(usize, 16), cfg.max_upstream_conns);
+    try std.testing.expectEqual(@as(usize, 256), cfg.max_background_refreshes);
+    try std.testing.expectEqual(@as(usize, 1048576), cfg.socket_buffer_size);
+    try std.testing.expect(!cfg.reuse_port);
+
+    // Tuning
+    try std.testing.expectEqual(@as(u8, 1), cfg.repeat_times);
+    try std.testing.expectEqual(@as(?u32, 100), cfg.out_mark);
+    try std.testing.expect(!cfg.group_upstream_all);
+
+    // SSL
+    try std.testing.expect(!cfg.cert_verify);
+    try std.testing.expect(cfg.ca_certs != null);
+
+    // Logging
+    try std.testing.expectEqualStrings("info", cfg.log_level.?);
+    try std.testing.expect(cfg.log_dns_match != null);
+
+    // Rules
     try std.testing.expect(cfg.rules.len >= 5);
+    try std.testing.expectEqualStrings("direct", cfg.default_tag);
 }
 
 test "config: reject unsupported .conf format" {

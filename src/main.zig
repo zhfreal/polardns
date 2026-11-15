@@ -32,6 +32,7 @@ pub const unix = @import("listener/unix.zig");
 pub const event_loop = @import("event_loop.zig");
 pub const timer = @import("timer.zig");
 pub const utils = @import("utils.zig");
+pub const web_rule = @import("web_rule.zig");
 pub const RequestId = @import("request_id.zig").RequestId;
 
 const IpAddr = iface_watcher.IpAddr;
@@ -66,6 +67,7 @@ pub const PolarApp = struct {
     proxy_sets: []ipset.SetTarget = &.{},
     workers: std.ArrayListUnmanaged(*event_loop.WorkerThread) = .empty,
     default_tag: Tag = Tag.Direct,
+    hot_reload_watcher: ?*dnl.hot_reload.HotReloadWatcher = null,
 
     pub fn init(allocator: std.mem.Allocator, options: opt.Opt) !*PolarApp {
         const self = try allocator.create(PolarApp);
@@ -111,30 +113,44 @@ pub const PolarApp = struct {
             re.setLogger(ml);
         }
 
+        var watch_adblock_list = std.ArrayListUnmanaged([]const u8).empty;
+        defer watch_adblock_list.deinit(allocator);
+        var watch_routing_list = std.ArrayListUnmanaged(dnl.hot_reload.RoutingRuleFile).empty;
+        defer watch_routing_list.deinit(allocator);
+
         // Load adblock lists
         for (options.adblock_file) |f| {
             re.loadAdblockFile(f) catch |err| {
                 std.debug.print("Warning: Failed to load adblock file '{s}': {}\n", .{ f, err });
             };
+            try watch_adblock_list.append(allocator, f);
         }
         // Load direct / chnlist
         for (options.chnlist_file) |f| {
             re.loadRoutingFile(f, Tag.Direct) catch |err| {
                 std.debug.print("Warning: Failed to load chnlist file '{s}': {}\n", .{ f, err });
             };
+            try watch_routing_list.append(allocator, .{ .path = f, .tag = Tag.Direct });
         }
         // Load proxy / gfwlist
         for (options.gfwlist_file) |f| {
             re.loadRoutingFile(f, Tag.Proxy) catch |err| {
                 std.debug.print("Warning: Failed to load gfwlist file '{s}': {}\n", .{ f, err });
             };
+            try watch_routing_list.append(allocator, .{ .path = f, .tag = Tag.Proxy });
         }
         // Load rules from structured config if present
         if (options.parsed_config) |cfg| {
+            if (cfg.web_rules.len > 0) {
+                web_rule.initAndSpawn(allocator, cfg.web_rules, options.user_agent) catch |err| {
+                    std.debug.print("Warning: Failed to initialize web rules: {}\n", .{err});
+                };
+            }
             for (cfg.adblock) |f| {
                 re.loadAdblockFile(f) catch |err| {
                     std.debug.print("Warning: Failed to load adblock file from config '{s}': {}\n", .{ f, err });
                 };
+                try watch_adblock_list.append(allocator, f);
             }
             for (cfg.rules) |r| {
                 const rule_t = tag.Tag.fromName(r.tag) orelse Tag.Direct;
@@ -143,16 +159,40 @@ pub const PolarApp = struct {
                 if (r.path) |p| {
                     if (is_adblock) {
                         re.loadAdblockFile(p) catch {};
+                        try watch_adblock_list.append(allocator, p);
                     } else {
                         re.loadRoutingFile(p, rule_t) catch {};
+                        try watch_routing_list.append(allocator, .{ .path = p, .tag = rule_t });
                     }
                 }
                 for (r.domains) |d| {
                     re.parseContent(target_matcher, d, rule_t, false, is_adblock) catch {};
                 }
             }
+            for (cfg.web_rules) |w| {
+                const rule_t = tag.Tag.fromName(w.tag) orelse Tag.Direct;
+                if (rule_t.eql(Tag.Adblock)) {
+                    re.loadAdblockFile(w.path) catch {};
+                    try watch_adblock_list.append(allocator, w.path);
+                } else {
+                    re.loadRoutingFile(w.path, rule_t) catch {};
+                    try watch_routing_list.append(allocator, .{ .path = w.path, .tag = rule_t });
+                }
+            }
         }
         self.rule_engine = re;
+
+        if (watch_adblock_list.items.len > 0 or watch_routing_list.items.len > 0) {
+            self.hot_reload_watcher = dnl.hot_reload.startHotReloadWatcher(
+                allocator,
+                &self.rule_engine.?,
+                watch_adblock_list.items,
+                watch_routing_list.items,
+            ) catch |err| blk: {
+                std.debug.print("Warning: Failed to start hot reload watcher: {}\n", .{err});
+                break :blk null;
+            };
+        }
 
         // 4. DNS Cache initialization
         if (options.cache_size > 0) {
@@ -373,6 +413,10 @@ pub const PolarApp = struct {
         }
 
         // Deinit rules & match logger
+        if (self.hot_reload_watcher) |hr| {
+            hr.deinit();
+            self.hot_reload_watcher = null;
+        }
         if (self.rule_engine) |*re| {
             re.deinit();
             self.rule_engine = null;
@@ -394,6 +438,8 @@ pub const PolarApp = struct {
             self.allocator.destroy(tgt.fail_state);
         }
         if (self.proxy_sets.len > 0) self.allocator.free(self.proxy_sets);
+
+        web_rule.deinitGlobal();
 
         const alloc = self.allocator;
         alloc.destroy(self);

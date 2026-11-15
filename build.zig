@@ -165,6 +165,7 @@ pub fn build(b: *std.Build) void {
         "src/ipset.zig",
         "src/config.zig",
         "src/opt.zig",
+        "src/web_rule.zig",
         "src/main.zig",
     };
 

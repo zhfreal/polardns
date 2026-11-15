@@ -26,13 +26,13 @@ PolarDNS runs efficiently on everything from low-resource embedded home routers 
 
 ### 1. Download or Build
 
-Build a release binary with the Rust toolchain:
+Build a release binary with Zig 0.17+:
 
 ```bash
-cargo build --release
+zig build -Doptimize=ReleaseFast
 ```
 
-The compiled binary will be located at `target/release/polardns`.
+The compiled binary will be located at `zig-out/bin/polardns`.
 
 ### 2. Basic Command Line Usage
 
@@ -269,21 +269,43 @@ polardns \
 ## 🛠️ Building & Installation
 
 ### Build Requirements
-* Modern Rust toolchain (Rust 1.85+, Edition 2024).
+* Zig toolchain (Zig 0.17+).
 
 ```bash
 # Build standard release
-cargo build --release
+zig build -Doptimize=ReleaseFast
 ```
 
-### Router / Low-Memory Build (`quiche` Engine)
-For resource-constrained devices like OpenWrt routers with 32MB–64MB RAM, build with the `quiche` engine for a tiny ~14 MB RAM footprint:
+### Build Options & Features
+PolarDNS supports granular build options configured at compile time:
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `-Doptimize=ReleaseFast` / `ReleaseSmall` / `ReleaseSafe` | enum | `Debug` | Optimization mode |
+| `-Denable-tls` | bool | `false` | Enable TLS support (DoT, DoH, server-tls) |
+| `-Denable-quic` | bool | `false` | Enable QUIC / HTTP/3 support (DoH3, server-h3) |
+| `-Denable-ipset` | bool | `false` | Enable Linux ipset and nftables support |
+| `-Dpie` | bool | `false` | Build Position Independent Executable (PIE) |
+| `-Dstrip` | bool | `false` | Strip debug symbols for smaller binary size |
+
+Example building a fully featured production binary:
+```bash
+zig build -Doptimize=ReleaseFast -Denable-tls -Denable-quic -Denable-ipset -Dstrip=true -Dpie=true
+```
+
+### Router / Low-Memory Build
+For resource-constrained devices like OpenWrt routers with 32MB–64MB RAM, build with `ReleaseSmall`, stripped debug symbols, and PIE:
 
 ```bash
-cargo build --release --no-default-features --features jemalloc,quiche,tls12
+zig build -Doptimize=ReleaseSmall -Dstrip=true -Dpie=true
 ```
 
-Use `--h3-low-memory` or `--h3-profile low` at runtime for ultra-low memory operation.
+### Running Tests
+Execute the full test suite across all subsystems:
+
+```bash
+zig build test
+```
 
 ---
 
@@ -295,7 +317,7 @@ A sample systemd service file is provided at [`examples/polardns.service`](examp
 
 ```bash
 # 1. Install binary
-sudo install -Dm755 target/release/polardns /usr/local/bin/polardns
+sudo install -Dm755 zig-out/bin/polardns /usr/local/bin/polardns
 
 # 2. Setup configuration directory
 sudo install -d /etc/polardns /var/cache/polardns /var/log/polardns

@@ -215,7 +215,7 @@ pub const RuleEngine = struct {
         try self.loadFileIntoMatcher(&self.routing, path_or_spec, default_tag, false);
     }
 
-    fn loadFileIntoMatcher(self: *RuleEngine, matcher: *DnlMatcher, path_or_spec: []const u8, default_tag: Tag, is_adblock: bool) !void {
+    pub fn loadFileIntoMatcher(self: *RuleEngine, matcher: *DnlMatcher, path_or_spec: []const u8, default_tag: Tag, is_adblock: bool) !void {
         var target_tag = default_tag;
         var clean_path = path_or_spec;
 

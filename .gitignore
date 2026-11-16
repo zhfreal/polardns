@@ -1,8 +1,16 @@
 # Zig build output and cache
 .zig-cache/
 zig-out/
-/.zig-cache/
-/zig-out/
+.zls-cache/
+
+# Binary artifacts and compiled libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
 
 # Build output
 /target/
@@ -10,7 +18,10 @@ zig-out/
 /bench_test/
 
 # Local config and secrets
-**/*.conf
+*.local.toml
+*.local.yaml
+*.local.conf
+*.conf
 *.pem
 *.key
 *.crt
@@ -28,10 +39,11 @@ server.pid
 log.txt
 monitor.*
 
-# Test and benchmark scratch files
-benchmark*
-test_*.*
-flood.py
+# Scratch and temporary testing files (anchored to root)
+/benchmark*
+/flood.py
+/scratch/
+/tmp/
 
 # Coverage and profiling output
 *.profraw
@@ -45,4 +57,5 @@ perf.data*
 .idea/
 *.swp
 *.swo
+*~
 .DS_Store

@@ -419,9 +419,10 @@ pub const IfaceWatcher = struct {
     thread: ?std.Thread = null,
     queue: *EventQueue,
     filters: [][]const u8,
+    except_filters: [][]const u8 = &.{},
     allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator, queue: *EventQueue, filters: []const []const u8) !*IfaceWatcher {
+    pub fn init(allocator: std.mem.Allocator, queue: *EventQueue, filters: []const []const u8, except_filters: []const []const u8) !*IfaceWatcher {
         const self = try allocator.create(IfaceWatcher);
         errdefer allocator.destroy(self);
 
@@ -431,11 +432,21 @@ pub const IfaceWatcher = struct {
             filter_copies[i] = try allocator.dupe(u8, f);
         }
 
+        const except_copies = try allocator.alloc([]const u8, except_filters.len);
+        errdefer {
+            for (except_copies[0..except_filters.len]) |ef| allocator.free(ef);
+            allocator.free(except_copies);
+        }
+        for (except_filters, 0..) |ef, i| {
+            except_copies[i] = try allocator.dupe(u8, ef);
+        }
+
         self.* = .{
             .running = std.atomic.Value(bool).init(true),
             .thread = null,
             .queue = queue,
             .filters = filter_copies,
+            .except_filters = except_copies,
             .allocator = allocator,
         };
 
@@ -452,17 +463,31 @@ pub const IfaceWatcher = struct {
             self.allocator.free(f);
         }
         self.allocator.free(self.filters);
+        for (self.except_filters) |ef| {
+            self.allocator.free(ef);
+        }
+        self.allocator.free(self.except_filters);
         self.allocator.destroy(self);
     }
 
+    fn matchesPattern(pat: []const u8, ifname: []const u8) bool {
+        if (std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, ifname)) return true;
+        if (std.mem.endsWith(u8, pat, "*")) {
+            const prefix = pat[0 .. pat.len - 1];
+            if (std.mem.startsWith(u8, ifname, prefix)) return true;
+        }
+        return false;
+    }
+
     fn isWatched(self: *IfaceWatcher, ifname: []const u8) bool {
+        // Excluded interfaces check
+        for (self.except_filters) |pat| {
+            if (matchesPattern(pat, ifname)) return false;
+        }
+
         if (self.filters.len == 0) return true;
         for (self.filters) |pat| {
-            if (std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, ifname)) return true;
-            if (std.mem.endsWith(u8, pat, "*")) {
-                const prefix = pat[0 .. pat.len - 1];
-                if (std.mem.startsWith(u8, ifname, prefix)) return true;
-            }
+            if (matchesPattern(pat, ifname)) return true;
         }
         return false;
     }

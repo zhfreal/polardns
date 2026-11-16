@@ -76,12 +76,12 @@ listeners:
     # Disable binding to IPv6 Link-Local (fe80::/10) addresses for TLS listeners
     # no_ipv6_link_local: false
 
-    # Enable DNS-over-TLS (DoT) listener
-    enable_dot: false
+    # Enable DNS-over-TLS (DoT) listener (Experimental / In-development)
+    # enable_dot: false
     dot_port: [853]
     
-    # Enable DNS-over-HTTPS (DoH) listener
-    enable_doh: false
+    # Enable DNS-over-HTTPS (DoH) listener (Experimental / In-development)
+    # enable_doh: false
     doh_port: [443]
     doh_path: "/dns-query"
     
@@ -106,7 +106,6 @@ listeners:
       # - cert: "/etc/polardns/tls/combined.pem"
     
     strict_sni: false
-    enable_tls12: false
 
 # ==============================================================================
 # 3. UPSTREAM DNS CONFIGURATION & ROUTING TARGET SETS

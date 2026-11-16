@@ -58,6 +58,9 @@ pub const Opt = struct {
     // Tuning
     out_mark: ?u32 = null,
     repeat_times: u8 = 1,
+    cleanup_interval: u32 = 600,
+    cleanup_interval_explicit: bool = false,
+    socket_buffer_size_explicit: bool = false,
 
     // Cache
     cache_size: usize = 0,
@@ -191,7 +194,7 @@ pub const Opt = struct {
 
         for (self.cert_pairs) |cp| {
             self.allocator.free(cp.cert);
-            self.allocator.free(cp.key);
+            if (cp.key) |k| self.allocator.free(k);
         }
         if (self.cert_pairs.len > 0) self.allocator.free(self.cert_pairs);
 
@@ -203,6 +206,33 @@ pub const Opt = struct {
         if (self.group_sets.len > 0) self.allocator.free(self.group_sets);
     }
 
+    fn resolveCliPath(allocator: std.mem.Allocator, path: []const u8, workspace: []const u8) ![]const u8 {
+        if (path.len == 0 or path[0] == '/' or std.mem.startsWith(u8, path, "inline:")) return path;
+        const resolved = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ workspace, path });
+        allocator.free(path);
+        return resolved;
+    }
+
+    fn resolveCliPathSlice(allocator: std.mem.Allocator, paths: [][]const u8, workspace: []const u8) !void {
+        for (paths, 0..) |p, i| {
+            paths[i] = try resolveCliPath(allocator, p, workspace);
+        }
+    }
+
+    fn resolveCliGroupDnl(allocator: std.mem.Allocator, entries: [][]const u8, workspace: []const u8) !void {
+        for (entries, 0..) |entry, i| {
+            if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                const tag_name = entry[0..eq];
+                const file_path = entry[eq + 1 ..];
+                if (file_path.len > 0 and file_path[0] != '/') {
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s}={s}/{s}", .{ tag_name, workspace, file_path });
+                    allocator.free(entry);
+                    entries[i] = new_entry;
+                }
+            }
+        }
+    }
+
     pub fn validate(self: *Opt) !void {
         if (self.bind_interfaces and self.bind_dynamic) {
             return error.MutuallyExclusiveOptions;
@@ -210,9 +240,31 @@ pub const Opt = struct {
 
         // Tag aliases
         if (std.mem.eql(u8, self.default_tag, "chn") or std.mem.eql(u8, self.default_tag, "polar")) {
+            if (!std.mem.eql(u8, self.default_tag, "direct") and !std.mem.eql(u8, self.default_tag, "proxy")) {
+                self.allocator.free(self.default_tag);
+            }
             self.default_tag = "direct";
         } else if (std.mem.eql(u8, self.default_tag, "gfw") or std.mem.eql(u8, self.default_tag, "trust")) {
+            if (!std.mem.eql(u8, self.default_tag, "direct") and !std.mem.eql(u8, self.default_tag, "proxy")) {
+                self.allocator.free(self.default_tag);
+            }
             self.default_tag = "proxy";
+        }
+
+        // Resolve CLI paths against workspace if configured
+        if (self.workspace) |ws| {
+            try resolveCliPathSlice(self.allocator, self.chnlist_file, ws);
+            try resolveCliPathSlice(self.allocator, self.gfwlist_file, ws);
+            try resolveCliPathSlice(self.allocator, self.adblock_file, ws);
+            if (self.hosts) |h| self.hosts = try resolveCliPath(self.allocator, h, ws);
+            if (self.cache_db) |cd| self.cache_db = try resolveCliPath(self.allocator, cd, ws);
+            if (self.cert_file) |cf| self.cert_file = try resolveCliPath(self.allocator, cf, ws);
+            if (self.key_file) |kf| self.key_file = try resolveCliPath(self.allocator, kf, ws);
+            if (self.ca_certs) |cc| self.ca_certs = try resolveCliPath(self.allocator, cc, ws);
+            if (self.log_file) |lf| self.log_file = try resolveCliPath(self.allocator, lf, ws);
+            if (self.log_dns_match) |ldm| self.log_dns_match = try resolveCliPath(self.allocator, ldm, ws);
+            if (self.log_dns_result) |ldr| self.log_dns_result = try resolveCliPath(self.allocator, ldr, ws);
+            try resolveCliGroupDnl(self.allocator, self.group_dnl, ws);
         }
 
         // Apply defaults if still empty
@@ -469,10 +521,11 @@ pub const Opt = struct {
                     }
                 }
             } else if (std.mem.eql(u8, key, "-N") or std.mem.eql(u8, key, "--no-ipv6")) {
-                const v = val orelse if (i + 1 < args.len and args[i + 1][0] != '-') blk: {
+                const v = val orelse if (i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-') blk: {
                     i += 1;
                     break :blk args[i];
                 } else null;
+                if (opt.no_ipv6) |old| allocator.free(old);
                 opt.no_ipv6 = if (v) |s| try allocator.dupe(u8, s) else try allocator.dupe(u8, "all");
             } else if (std.mem.eql(u8, key, "--filter-qtype")) {
                 const v = val orelse if (i + 1 < args.len) blk: {
@@ -727,7 +780,7 @@ pub const Opt = struct {
                     } else {
                         try cert_pairs_list.append(allocator, .{
                             .cert = try allocator.dupe(u8, cp_str),
-                            .key = try allocator.dupe(u8, cp_str),
+                            .key = null,
                         });
                     }
                 }
@@ -771,6 +824,15 @@ pub const Opt = struct {
                     break :blk args[i];
                 } else null;
                 if (v) |s| opt.repeat_times = std.fmt.parseInt(u8, s, 10) catch 1;
+            } else if (std.mem.eql(u8, key, "--cleanup-interval")) {
+                const v = val orelse if (i + 1 < args.len) blk: {
+                    i += 1;
+                    break :blk args[i];
+                } else null;
+                if (v) |s| {
+                    opt.cleanup_interval = std.fmt.parseInt(u32, s, 10) catch 600;
+                    opt.cleanup_interval_explicit = true;
+                }
             } else if (std.mem.eql(u8, key, "--max-upstream-conns")) {
                 const v = val orelse if (i + 1 < args.len) blk: {
                     i += 1;
@@ -788,7 +850,10 @@ pub const Opt = struct {
                     i += 1;
                     break :blk args[i];
                 } else null;
-                if (v) |s| opt.socket_buffer_size = std.fmt.parseInt(usize, s, 10) catch 1048576;
+                if (v) |s| {
+                    opt.socket_buffer_size = std.fmt.parseInt(usize, s, 10) catch 1048576;
+                    opt.socket_buffer_size_explicit = true;
+                }
             }
         }
 
@@ -839,7 +904,7 @@ pub const Opt = struct {
         };
         defer self.allocator.free(content);
 
-        var cfg = try config.ConfigFile.parse(self.allocator, content, config_path);
+        var cfg = try config.ConfigFile.parseWithWorkspace(self.allocator, content, config_path, self.workspace);
         try self.mergeConfig(&cfg);
         self.parsed_config = cfg;
     }
@@ -924,8 +989,8 @@ pub const Opt = struct {
         }
 
         if (!self.no_ipset_blacklist and cfg.no_ipset_blacklist) self.no_ipset_blacklist = true;
-        if (self.no_ipv6 == null and cfg.no_ipv6) {
-            self.no_ipv6 = try self.allocator.dupe(u8, "all");
+        if (self.no_ipv6 == null and cfg.no_ipv6 != null) {
+            self.no_ipv6 = try self.allocator.dupe(u8, cfg.no_ipv6.?);
         }
         if (self.filter_qtype.len == 0 and cfg.filter_qtype.len > 0) {
             const arr = try self.allocator.alloc(u16, cfg.filter_qtype.len);
@@ -963,7 +1028,8 @@ pub const Opt = struct {
         if (!self.reuse_port and cfg.reuse_port) self.reuse_port = true;
         if (self.max_upstream_conns == 16 and cfg.max_upstream_conns != 16) self.max_upstream_conns = cfg.max_upstream_conns;
         if (self.max_background_refreshes == 256 and cfg.max_background_refreshes != 256) self.max_background_refreshes = cfg.max_background_refreshes;
-        if (self.socket_buffer_size == 1048576 and cfg.socket_buffer_size != 1048576) self.socket_buffer_size = cfg.socket_buffer_size;
+        if (!self.socket_buffer_size_explicit and cfg.socket_buffer_size != 1048576) self.socket_buffer_size = cfg.socket_buffer_size;
+        if (!self.cleanup_interval_explicit and cfg.cleanup_interval != 600) self.cleanup_interval = cfg.cleanup_interval;
 
         if (self.out_mark == null and cfg.out_mark != null) self.out_mark = cfg.out_mark;
         if (self.repeat_times == 1 and cfg.repeat_times != 1) self.repeat_times = cfg.repeat_times;
@@ -1012,7 +1078,7 @@ pub const Opt = struct {
             for (cfg.cert_pairs, 0..) |cp, idx| {
                 arr[idx] = .{
                     .cert = try self.allocator.dupe(u8, cp.cert),
-                    .key = try self.allocator.dupe(u8, cp.key),
+                    .key = if (cp.key) |k| try self.allocator.dupe(u8, k) else null,
                 };
             }
             self.cert_pairs = arr;
@@ -1046,21 +1112,29 @@ pub const Opt = struct {
             \\  -t, --proxy-dns <SERVER>      Proxy / trusted DNS server(s)
             \\      --proxy-dns-all           Query all proxy DNS servers simultaneously
             \\      --fallback-dns <SERVER>   Bootstrap DNS server(s) for resolving DoT/DoH hostnames
+            \\      --fallback-dns-all        Query all fallback DNS servers simultaneously
             \\  -B, --adblock <FILE>          Adblock domain list file(s)
             \\  -m, --chnlist-file <FILE>     Direct domain list file(s)
             \\  -g, --gfwlist-file <FILE>     Proxy domain list file(s)
             \\  -d, --default-tag <TAG>       Default routing tag for unmatched domains [default: direct]
+            \\      --group-upstream <G=SRV>  Upstream server for custom routing group
+            \\      --group-dnl <G=FILE>      Rule list file for custom routing group
+            \\      --group-sets <G=SETS>     Firewall sets for custom routing group
+            \\      --group-upstream-all      Query all upstreams for all custom groups simultaneously
             \\      --direct-sets <SETS>      Direct ipset / nftables sets (e.g. chnroute, nft:inet:fw:chn)
             \\  -A, --proxy-sets <SETS>       Proxy ipset / nftables sets (e.g. gfwlist, nft:inet:fw:gfw)
             \\  -N, --no-ipv6 [RULE]          Filter IPv6 queries/responses (e.g. all, direct, proxy)
+            \\      --filter-qtype <TYPES>    Drop queries for specific DNS record types
             \\      --cache <SIZE>            DNS cache size (0 to disable)
             \\      --cache-stale <SECS>      Serve stale cache entries for this many seconds
             \\      --cache-refresh <PCT>     Proactive prefetch threshold percentage
+            \\      --cleanup-interval <SEC>  Periodic cache cleanup interval in seconds [default: 600]
             \\      --cache-db <FILE>         Binary cache database persistence file
             \\      --hosts <FILE>            Load /etc/hosts file
             \\      --dns-rr-ip <RECORDS>     Custom local resource records (name1,name2=ip1,ip2)
             \\      --no-ipset-blacklist      Disable built-in bogon/RFC1918 blacklist for ipset
             \\      --timeout-ms <MS>         Upstream query timeout in milliseconds [default: 1000]
+            \\      --socket-buffer-size <N>  OS socket buffer size in bytes [default: 1048576]
             \\      --worker-threads <N>      Worker threads count
             \\  -v, --verbose                 Enable verbose logging
             \\      --log-file <FILE>         Write log output to file
@@ -1241,7 +1315,7 @@ test "opt: parse advanced CLI flags" {
 
     try std.testing.expectEqual(@as(usize, 1), opt.cert_pairs.len);
     try std.testing.expectEqualStrings("cert.pem", opt.cert_pairs[0].cert);
-    try std.testing.expectEqualStrings("key.pem", opt.cert_pairs[0].key);
+    try std.testing.expectEqualStrings("key.pem", opt.cert_pairs[0].key.?);
 
     try std.testing.expectEqual(@as(usize, 1), opt.group_upstream.len);
     try std.testing.expectEqual(@as(usize, 1), opt.group_dnl.len);
@@ -1280,6 +1354,7 @@ test "opt: load and merge examples/config.toml" {
     try std.testing.expectEqual(@as(i32, 86400), opt.cache_stale);
     try std.testing.expectEqual(@as(u8, 20), opt.cache_refresh.?);
     try std.testing.expectEqual(@as(u32, 60), opt.cache_nodata_ttl);
+    try std.testing.expectEqual(@as(u32, 600), opt.cleanup_interval);
     try std.testing.expectEqual(@as(usize, 1), opt.cache_ignore.len);
     try std.testing.expectEqualStrings("apple.com", opt.cache_ignore[0]);
 
@@ -1341,6 +1416,7 @@ test "opt: load and merge examples/config.yaml" {
     try std.testing.expectEqual(@as(i32, 86400), opt.cache_stale);
     try std.testing.expectEqual(@as(u8, 20), opt.cache_refresh.?);
     try std.testing.expectEqual(@as(u32, 60), opt.cache_nodata_ttl);
+    try std.testing.expectEqual(@as(u32, 600), opt.cleanup_interval);
     try std.testing.expectEqual(@as(usize, 1), opt.cache_ignore.len);
     try std.testing.expectEqualStrings("apple.com", opt.cache_ignore[0]);
 
@@ -1370,4 +1446,57 @@ test "opt: load and merge examples/config.yaml" {
     try std.testing.expectEqual(@as(usize, 2), opt.parsed_config.?.custom_groups.len);
     try std.testing.expectEqualStrings("streaming", opt.parsed_config.?.custom_groups[0].name);
     try std.testing.expectEqualStrings("work", opt.parsed_config.?.custom_groups[1].name);
+}
+
+test "opt: resolve CLI paths against workspace" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{
+        "-w",
+        "/etc/polardns",
+        "-m",
+        "rules/chn.txt",
+        "-g",
+        "rules/gfw.txt",
+        "-B",
+        "rules/adblock.txt",
+        "--hosts",
+        "hosts.txt",
+        "--cache-db",
+        "cache.db",
+        "--group-dnl",
+        "media=rules/media.txt",
+        "-N",
+        "direct,proxy",
+        "--cleanup-interval",
+        "300",
+        "--socket-buffer-size",
+        "2097152",
+    };
+
+    var opt = try Opt.parseArgs(allocator, &args);
+    defer opt.deinit();
+
+    try std.testing.expectEqualStrings("/etc/polardns/rules/chn.txt", opt.chnlist_file[0]);
+    try std.testing.expectEqualStrings("/etc/polardns/rules/gfw.txt", opt.gfwlist_file[0]);
+    try std.testing.expectEqualStrings("/etc/polardns/rules/adblock.txt", opt.adblock_file[0]);
+    try std.testing.expectEqualStrings("/etc/polardns/hosts.txt", opt.hosts.?);
+    try std.testing.expectEqualStrings("/etc/polardns/cache.db", opt.cache_db.?);
+    try std.testing.expectEqualStrings("media=/etc/polardns/rules/media.txt", opt.group_dnl[0]);
+
+    try std.testing.expectEqualStrings("direct,proxy", opt.no_ipv6.?);
+    try std.testing.expectEqual(@as(u32, 300), opt.cleanup_interval);
+    try std.testing.expectEqual(@as(usize, 2097152), opt.socket_buffer_size);
+}
+
+test "opt: no-ipv6 empty string does not panic" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{
+        "-N",
+        "",
+    };
+
+    var opt = try Opt.parseArgs(allocator, &args);
+    defer opt.deinit();
+
+    try std.testing.expectEqualStrings("all", opt.no_ipv6.?);
 }

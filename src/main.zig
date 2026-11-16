@@ -55,6 +55,17 @@ fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
+fn isIfaceExcluded(ifname: []const u8, except_list: []const []const u8) bool {
+    for (except_list) |pat| {
+        if (std.mem.eql(u8, pat, "*") or std.mem.eql(u8, pat, ifname)) return true;
+        if (std.mem.endsWith(u8, pat, "*")) {
+            const prefix = pat[0 .. pat.len - 1];
+            if (std.mem.startsWith(u8, ifname, prefix)) return true;
+        }
+    }
+    return false;
+}
+
 pub const PolarApp = struct {
     allocator: std.mem.Allocator,
     options: opt.Opt,
@@ -81,6 +92,11 @@ pub const PolarApp = struct {
             .options = options,
         };
 
+        // Warn if local TLS/QUIC listeners are configured (not yet implemented)
+        if (options.enable_dot or options.enable_doh or options.enable_doh3 or options.enable_doq) {
+            std.debug.print("Notice: Local TLS/QUIC listeners (DoT/DoH/DoH3/DoQ) are experimental/unimplemented in this build.\n", .{});
+        }
+
         // 1. Resolve default tag
         if (tag.Tag.fromName(options.default_tag)) |t| {
             self.default_tag = t;
@@ -90,8 +106,10 @@ pub const PolarApp = struct {
 
         // 2. Hosts initialization
         var h = hosts.Hosts.init(allocator);
-        if (options.no_ipv6 != null) {
-            h.no_ipv6 = true;
+        if (options.no_ipv6) |no_ip6| {
+            if (std.mem.eql(u8, no_ip6, "all") or std.mem.eql(u8, no_ip6, "true") or std.mem.eql(u8, no_ip6, "yes")) {
+                h.no_ipv6 = true;
+            }
         }
         if (options.hosts) |hosts_file| {
             h.loadFromFile(hosts_file) catch |err| {
@@ -146,15 +164,31 @@ pub const PolarApp = struct {
             };
             try watch_routing_list.append(allocator, .{ .path = f, .tag = Tag.Proxy });
         }
+        // Pre-register custom groups from CLI and config so all rule tag lookups succeed
+        for (options.group_dnl) |entry| {
+            if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                const tag_name = entry[0..eq];
+                _ = tag.Tag.register(tag_name) catch {};
+            }
+        }
+        for (options.group_upstream) |entry| {
+            if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+                const tag_name = entry[0..eq];
+                _ = tag.Tag.register(tag_name) catch {};
+            }
+        }
+        if (options.parsed_config) |cfg| {
+            for (cfg.custom_groups) |g| {
+                _ = tag.Tag.register(g.name) catch {};
+            }
+        }
+
         // Load custom group dnl files from CLI
         for (options.group_dnl) |entry| {
             if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
                 const tag_name = entry[0..eq];
                 const file_path = entry[eq + 1 ..];
-                const group_tag = tag.Tag.register(tag_name) catch |err| {
-                    std.debug.print("Warning: Failed to register custom group tag '{s}': {}\n", .{ tag_name, err });
-                    continue;
-                };
+                const group_tag = tag.Tag.fromName(tag_name) orelse continue;
                 re.loadRoutingFile(file_path, group_tag) catch |err| {
                     std.debug.print("Warning: Failed to load group-dnl file '{s}' for tag '{s}': {}\n", .{ file_path, tag_name, err });
                 };
@@ -168,12 +202,7 @@ pub const PolarApp = struct {
                     std.debug.print("Warning: Failed to initialize web rules: {}\n", .{err});
                 };
             }
-            for (cfg.adblock) |f| {
-                re.loadAdblockFile(f) catch |err| {
-                    std.debug.print("Warning: Failed to load adblock file from config '{s}': {}\n", .{ f, err });
-                };
-                try watch_adblock_list.append(allocator, f);
-            }
+            // (Note: cfg.adblock is already merged into options.adblock_file and loaded above)
             for (cfg.rules) |r| {
                 const rule_t = tag.Tag.fromName(r.tag) orelse Tag.Direct;
                 const is_adblock = rule_t.eql(Tag.Adblock);
@@ -326,6 +355,7 @@ pub const PolarApp = struct {
                 }
             }
         }
+        up_mgr.setFallbackAllMode(options.fallback_dns_all);
 
         // Add Custom Groups upstreams and ipsets from parsed config
         if (options.parsed_config) |cfg| {
@@ -429,10 +459,19 @@ pub const PolarApp = struct {
             } else if (IpAddr.parse(addr_str)) |ip| {
                 for (options.bind_port) |p| {
                     const sa = SocketAddr{ .ip = ip, .port = p };
-                    const iface_opt = if (options.bind_interfaces and options.interface.len > 0) options.interface[0] else null;
-                    try targets.append(allocator, SocketKey.initIp(sa, .PlainUdp, iface_opt));
-                    if (!options.udp_only) {
-                        try targets.append(allocator, SocketKey.initIp(sa, .PlainTcp, iface_opt));
+                    if (options.bind_interfaces and options.interface.len > 0) {
+                        for (options.interface) |dev| {
+                            if (isIfaceExcluded(dev, options.except_interface)) continue;
+                            try targets.append(allocator, SocketKey.initIp(sa, .PlainUdp, dev));
+                            if (!options.udp_only) {
+                                try targets.append(allocator, SocketKey.initIp(sa, .PlainTcp, dev));
+                            }
+                        }
+                    } else {
+                        try targets.append(allocator, SocketKey.initIp(sa, .PlainUdp, null));
+                        if (!options.udp_only) {
+                            try targets.append(allocator, SocketKey.initIp(sa, .PlainTcp, null));
+                        }
                     }
                 }
             }
@@ -444,7 +483,7 @@ pub const PolarApp = struct {
             targets.items,
             &self.event_queue,
             options.reuse_port,
-            65536,
+            options.socket_buffer_size,
             options.tcp_idle_timeout_ms,
             queryHandlerCallback,
             @ptrCast(self),
@@ -457,6 +496,7 @@ pub const PolarApp = struct {
                 allocator,
                 &self.event_queue,
                 options.interface,
+                options.except_interface,
             ) catch |err| blk: {
                 std.debug.print("Warning: Failed to initialize dynamic interface watcher: {}\n", .{err});
                 break :blk null;
@@ -581,6 +621,8 @@ pub const PolarApp = struct {
                 while (it.next()) |item| {
                     const trimmed = std.mem.trim(u8, item, " \t");
                     if (std.mem.eql(u8, trimmed, tname)) return true;
+                    if (std.mem.eql(u8, trimmed, "chn") and target_tag.eql(Tag.Direct)) return true;
+                    if (std.mem.eql(u8, trimmed, "gfw") and target_tag.eql(Tag.Proxy)) return true;
                 }
             }
 
@@ -798,12 +840,24 @@ pub const PolarApp = struct {
             lm.evaluateAllTargets();
         }
 
+        const cleanup_interval_ms: i64 = @as(i64, @intCast(self.options.cleanup_interval)) * 1000;
+        var last_cleanup_ms: i64 = timer.nowMs();
+
         // Main event supervision loop
         while (global_running.load(.acquire)) {
             // Check SIGHUP log rotation
             if (global_hup_received.swap(false, .acq_rel)) {
                 if (self.match_logger) |ml| {
                     ml.reopen() catch {};
+                }
+            }
+
+            // Periodic cache cleanup
+            if (cleanup_interval_ms > 0 and self.dns_cache != null) {
+                const now_ms = timer.nowMs();
+                if (now_ms >= last_cleanup_ms + cleanup_interval_ms) {
+                    last_cleanup_ms = now_ms;
+                    _ = self.dns_cache.?.cleanup();
                 }
             }
 
@@ -931,5 +985,56 @@ test "PolarApp: init, query pipeline resolution, and deinit" {
     try std.testing.expectEqual(@as(u8, 0x34), reply_buf[1]);
     // QR bit set (response)
     try std.testing.expect((reply_buf[2] & 0x80) != 0);
+}
+
+test "isIfaceExcluded: pattern matching" {
+    const except_list = [_][]const u8{ "lo", "wlan*", "eth2" };
+    try std.testing.expect(isIfaceExcluded("lo", &except_list));
+    try std.testing.expect(isIfaceExcluded("wlan0", &except_list));
+    try std.testing.expect(isIfaceExcluded("wlan_mesh", &except_list));
+    try std.testing.expect(isIfaceExcluded("eth2", &except_list));
+    try std.testing.expect(!isIfaceExcluded("eth0", &except_list));
+    try std.testing.expect(!isIfaceExcluded("eth1", &except_list));
+}
+
+test "PolarApp: custom group rule routing and fallback all mode" {
+    const allocator = std.testing.allocator;
+
+    const toml_content =
+        \\[upstreams.direct]
+        \\servers = ["114.114.114.114"]
+        \\
+        \\[upstreams.groups.streaming]
+        \\servers = ["8.8.8.8"]
+        \\
+        \\[[rules]]
+        \\type = "upstream"
+        \\tag = "streaming"
+        \\domains = ["netflix.com"]
+        \\
+        \\[upstreams.fallback]
+        \\servers = ["1.1.1.1"]
+        \\all = true
+    ;
+
+    var cfg = try config.ConfigFile.parse(allocator, toml_content, null);
+    var options = try opt.Opt.parseArgsRaw(allocator, &.{});
+    try options.mergeConfig(&cfg);
+    options.parsed_config = cfg;
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    // Verify custom group was registered and tagged properly
+    const tag_opt = tag.Tag.fromName("streaming");
+    try std.testing.expect(tag_opt != null);
+
+    // Verify rule engine routes netflix.com to custom tag (not Direct!)
+    const matched_tag = app.rule_engine.?.getTag("netflix.com", Tag.Direct);
+    try std.testing.expect(matched_tag.eql(tag_opt.?));
+
+    // Verify fallback all mode is true
+    try std.testing.expect(app.upstream_pool.?.fallback_all_mode);
 }
 

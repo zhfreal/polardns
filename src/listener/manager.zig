@@ -351,8 +351,12 @@ pub const ListenerManager = struct {
         }
     }
 
-    /// Periodic tick to handle expired debounces and retries.
+    /// Periodic tick to handle incoming iface events, expired debounces and retries.
     pub fn tick(self: *ListenerManager) void {
+        while (self.queue.pop()) |evt| {
+            self.dispatchEvent(evt);
+        }
+
         const now = getNowMs();
 
         for (self.targets.items) |*t| {
@@ -398,6 +402,14 @@ pub const ListenerManager = struct {
             }
         }
 
+        var has_tcp = false;
+        for (self.targets.items) |t| {
+            if (t.key.protocol == .PlainTcp) {
+                has_tcp = true;
+                break;
+            }
+        }
+
         for (ports_buf[0..ports_count]) |port| {
             const sa = SocketAddr{ .ip = addr, .port = port };
             const k_udp = SocketKey.initIp(sa, .PlainUdp, ifname);
@@ -411,7 +423,7 @@ pub const ListenerManager = struct {
                 }) catch return;
                 self.attemptBind(&self.targets.items[self.targets.items.len - 1]);
             }
-            if (!self.hasTarget(k_tcp)) {
+            if (has_tcp and !self.hasTarget(k_tcp)) {
                 self.targets.append(self.allocator, .{
                     .key = k_tcp,
                     .state = .Unbound,

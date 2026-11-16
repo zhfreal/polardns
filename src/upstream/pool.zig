@@ -164,6 +164,14 @@ pub const UpstreamPoolManager = struct {
         }
     }
 
+    /// Set whether all-mode (racing) is enabled for fallback upstreams.
+    pub fn setFallbackAllMode(self: *UpstreamPoolManager, all_mode: bool) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        self.fallback_all_mode = all_mode;
+    }
+
     /// Resolve a DNS query through the upstreams assigned to `group_tag`.
     pub fn resolve(
         self: *UpstreamPoolManager,

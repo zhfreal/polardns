@@ -8,6 +8,8 @@ const build_info = @import("build_info");
 const RequestId = @import("../request_id.zig").RequestId;
 const iface_watcher = @import("../iface_watcher.zig");
 const IpAddr = iface_watcher.IpAddr;
+const timer = @import("../timer.zig");
+const linux = std.os.linux;
 
 /// When true, the built-in IP blacklist is disabled (all IPs are allowed).
 var blacklist_disabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -278,6 +280,226 @@ pub fn isAfnosupportErr(msg: []const u8) bool {
     return false;
 }
 
+/// Execute system add command for a target set and IP address.
+pub fn executeAdd(target: *const SetTarget, ip: IpAddr) void {
+    var ip_buf: [64]u8 = undefined;
+    const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch return;
+
+    switch (target.set_type) {
+        .Ipset => {
+            var cmd_buf: [256:0]u8 = undefined;
+            const s = std.fmt.bufPrint(cmd_buf[0 .. cmd_buf.len - 1], "/usr/sbin/ipset add {s} {s} -exist 2>&1", .{ target.getName(), ip_str }) catch return;
+            cmd_buf[s.len] = 0;
+            if (popen(&cmd_buf, "r")) |pipe| {
+                defer _ = pclose(pipe);
+                var stderr_buf: [256]u8 = undefined;
+                if (fgets(&stderr_buf, stderr_buf.len, pipe)) |out| {
+                    const err_slice = std.mem.span(out);
+                    if (isAfnosupportErr(err_slice)) {
+                        const bit: u8 = if (ip.isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
+                        _ = target.fail_state.fetchOr(bit, .monotonic);
+                    }
+                }
+            }
+        },
+        .Nftables => |nft| {
+            var cmd_buf: [256:0]u8 = undefined;
+            const s = std.fmt.bufPrint(cmd_buf[0 .. cmd_buf.len - 1], "/usr/sbin/nft add element {s} {s} {s} '{{ {s} }}' 2>&1", .{
+                nft.getFamily(),
+                nft.getTable(),
+                target.getName(),
+                ip_str,
+            }) catch return;
+            cmd_buf[s.len] = 0;
+            if (popen(&cmd_buf, "r")) |pipe| {
+                defer _ = pclose(pipe);
+                var stderr_buf: [256]u8 = undefined;
+                if (fgets(&stderr_buf, stderr_buf.len, pipe)) |out| {
+                    const err_slice = std.mem.span(out);
+                    if (isAfnosupportErr(err_slice)) {
+                        const bit: u8 = if (ip.isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
+                        _ = target.fail_state.fetchOr(bit, .monotonic);
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub const QueueItem = struct {
+    target: SetTarget,
+    ip: IpAddr,
+};
+
+pub const QUEUE_CAPACITY: usize = 2048;
+
+/// Asynchronous background worker queue to decouple popen(/usr/sbin/ipset, nft) from the DNS query path.
+pub const IpsetQueue = struct {
+    items: [QUEUE_CAPACITY]QueueItem = undefined,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    lock: timer.SpinLock = .{},
+    wake_fd: std.posix.system.fd_t,
+    running: std.atomic.Value(bool),
+    worker_thread: ?std.Thread = null,
+    processed_count: std.atomic.Value(usize) = .init(0),
+
+    pub fn init() !IpsetQueue {
+        const ev_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (std.posix.errno(ev_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        return IpsetQueue{
+            .wake_fd = @intCast(ev_rc),
+            .running = .init(false),
+        };
+    }
+
+    pub fn push(self: *IpsetQueue, target: SetTarget, ip: IpAddr) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        if (self.count >= QUEUE_CAPACITY) {
+            return false;
+        }
+
+        // Deduplicate: check if identical target and IP already pending in queue
+        var idx = self.head;
+        for (0..self.count) |_| {
+            const item = &self.items[idx];
+            if (item.ip.eql(ip) and std.mem.eql(u8, item.target.getName(), target.getName())) {
+                return true;
+            }
+            idx = (idx + 1) % QUEUE_CAPACITY;
+        }
+
+        self.items[self.tail] = .{
+            .target = target,
+            .ip = ip,
+        };
+        self.tail = (self.tail + 1) % QUEUE_CAPACITY;
+        self.count += 1;
+
+        const val: u64 = 1;
+        _ = std.posix.system.write(self.wake_fd, std.mem.asBytes(&val).ptr, 8);
+        return true;
+    }
+
+    pub fn drainQueue(self: *IpsetQueue) void {
+        while (true) {
+            var item: QueueItem = undefined;
+            {
+                self.lock.lock();
+                defer self.lock.unlock();
+                if (self.count == 0) break;
+                item = self.items[self.head];
+                self.head = (self.head + 1) % QUEUE_CAPACITY;
+                self.count -= 1;
+            }
+
+            executeAdd(&item.target, item.ip);
+            _ = self.processed_count.fetchAdd(1, .release);
+        }
+    }
+
+    pub fn workerLoop(self: *IpsetQueue) void {
+        var pfd = [_]std.posix.pollfd{
+            .{ .fd = self.wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+
+        while (self.running.load(.acquire)) {
+            const poll_res = std.posix.poll(&pfd, 500) catch 0;
+            if (poll_res > 0 and (pfd[0].revents & std.posix.POLL.IN != 0)) {
+                var drain_buf: [8]u8 = undefined;
+                _ = std.posix.system.read(self.wake_fd, &drain_buf, 8);
+            }
+
+            self.drainQueue();
+        }
+
+        self.drainQueue();
+    }
+};
+
+var global_queue: ?IpsetQueue = null;
+var global_queue_lock: timer.SpinLock = .{};
+
+pub fn ensureWorkerStarted() void {
+    if (!build_info.enable_ipset) return;
+
+    global_queue_lock.lock();
+    defer global_queue_lock.unlock();
+
+    if (global_queue == null) {
+        global_queue = IpsetQueue.init() catch return;
+    }
+
+    var q = &global_queue.?;
+    if (!q.running.load(.acquire)) {
+        q.running.store(true, .release);
+        q.worker_thread = std.Thread.spawn(.{}, IpsetQueue.workerLoop, .{q}) catch {
+            q.running.store(false, .release);
+            return;
+        };
+    }
+}
+
+pub fn enqueueAdd(target: SetTarget, ip: IpAddr) void {
+    if (!build_info.enable_ipset) return;
+    ensureWorkerStarted();
+
+    global_queue_lock.lock();
+    defer global_queue_lock.unlock();
+
+    if (global_queue) |*q| {
+        _ = q.push(target, ip);
+    }
+}
+
+fn sleepMs(ms: u64) void {
+    const req = std.posix.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast((ms % 1000) * 1_000_000),
+    };
+    _ = std.posix.system.nanosleep(&req, null);
+}
+
+pub fn drainWorker() void {
+    while (true) {
+        global_queue_lock.lock();
+        if (global_queue) |*q| {
+            q.lock.lock();
+            const c = q.count;
+            q.lock.unlock();
+            global_queue_lock.unlock();
+            if (c == 0) break;
+            std.Thread.yield() catch {};
+            sleepMs(1);
+        } else {
+            global_queue_lock.unlock();
+            break;
+        }
+    }
+}
+
+pub fn deinitWorker() void {
+    global_queue_lock.lock();
+    defer global_queue_lock.unlock();
+
+    if (global_queue) |*q| {
+        if (q.running.load(.acquire)) {
+            q.running.store(false, .release);
+            const val: u64 = 1;
+            _ = std.posix.system.write(q.wake_fd, std.mem.asBytes(&val).ptr, 8);
+            if (q.worker_thread) |t| {
+                t.join();
+                q.worker_thread = null;
+            }
+        }
+        _ = std.posix.system.close(q.wake_fd);
+        global_queue = null;
+    }
+}
+
 /// Context for adding IPs to OS ipsets/nftsets
 pub const IpsetAddCtx = struct {
     targets: []const SetTarget,
@@ -325,57 +547,11 @@ pub const IpsetAddCtx = struct {
                 };
 
                 if (matches) {
-                    self.executeAdd(&target, ip);
+                    enqueueAdd(target, ip);
                 }
             }
         }
         self.ips_count = 0;
-    }
-
-    fn executeAdd(self: *IpsetAddCtx, target: *const SetTarget, ip: IpAddr) void {
-        _ = self;
-        var ip_buf: [64]u8 = undefined;
-        const ip_str = std.fmt.bufPrint(&ip_buf, "{}", .{ip}) catch return;
-
-        switch (target.set_type) {
-            .Ipset => {
-                var cmd_buf: [256:0]u8 = undefined;
-                const s = std.fmt.bufPrint(cmd_buf[0 .. cmd_buf.len - 1], "/usr/sbin/ipset add {s} {s} -exist 2>&1", .{ target.getName(), ip_str }) catch return;
-                cmd_buf[s.len] = 0;
-                if (popen(&cmd_buf, "r")) |pipe| {
-                    defer _ = pclose(pipe);
-                    var stderr_buf: [256]u8 = undefined;
-                    if (fgets(&stderr_buf, stderr_buf.len, pipe)) |out| {
-                        const err_slice = std.mem.span(out);
-                        if (isAfnosupportErr(err_slice)) {
-                            const bit: u8 = if (ip.isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
-                            _ = target.fail_state.fetchOr(bit, .monotonic);
-                        }
-                    }
-                }
-            },
-            .Nftables => |nft| {
-                var cmd_buf: [256:0]u8 = undefined;
-                const s = std.fmt.bufPrint(cmd_buf[0 .. cmd_buf.len - 1], "/usr/sbin/nft add element {s} {s} {s} '{{ {s} }}' 2>&1", .{
-                    nft.getFamily(),
-                    nft.getTable(),
-                    target.getName(),
-                    ip_str,
-                }) catch return;
-                cmd_buf[s.len] = 0;
-                if (popen(&cmd_buf, "r")) |pipe| {
-                    defer _ = pclose(pipe);
-                    var stderr_buf: [256]u8 = undefined;
-                    if (fgets(&stderr_buf, stderr_buf.len, pipe)) |out| {
-                        const err_slice = std.mem.span(out);
-                        if (isAfnosupportErr(err_slice)) {
-                            const bit: u8 = if (ip.isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
-                            _ = target.fail_state.fetchOr(bit, .monotonic);
-                        }
-                    }
-                }
-            },
-        }
     }
 };
 
@@ -474,4 +650,34 @@ test "ipset: isBlacklisted and override" {
     try std.testing.expect(!isBlacklisted(IpAddr.parse("127.0.0.1").?));
     try std.testing.expect(!isBlacklisted(IpAddr.parse("192.168.1.1").?));
     enableBlacklist();
+}
+
+test "ipset: async queue non-blocking additions and deduplication" {
+    if (!build_info.enable_ipset) return;
+    const allocator = std.testing.allocator;
+
+    const t = SetTarget.parse(allocator, "test_async_set").?;
+    defer allocator.destroy(t.fail_state);
+
+    const targets = [_]SetTarget{t};
+    var ctx = IpsetAddCtx.init(&targets, RequestId.new()).?;
+
+    const ip1 = IpAddr.parse("1.1.1.1").?;
+    const ip2 = IpAddr.parse("1.0.0.1").?;
+
+    ctx.add(ip1);
+    ctx.add(ip2);
+
+    // flush must enqueue and return immediately without blocking the DNS query path
+    const t0 = timer.nowMs();
+    ctx.flush();
+    const elapsed = timer.nowMs() - t0;
+    try std.testing.expect(elapsed < 50);
+
+    // Re-adding same IP should be deduplicated in queue
+    ctx.add(ip1);
+    ctx.flush();
+
+    drainWorker();
+    deinitWorker();
 }

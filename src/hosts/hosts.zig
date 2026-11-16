@@ -362,7 +362,6 @@ pub fn deinitGlobalHosts() void {
     }
 }
 
-
 pub fn parseIp(str: []const u8) ?IpAddr {
     if (std.Io.net.Ip4Address.parse(str, 0)) |ip4| {
         return .{ .v4 = ip4.bytes };
@@ -675,4 +674,3 @@ test "hosts file loading and case insensitivity" {
     defer allocator.free(resp);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp[6..8], .big));
 }
-

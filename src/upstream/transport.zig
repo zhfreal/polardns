@@ -15,6 +15,7 @@ pub const DEFAULT_DOH_PORT: u16 = 443;
 pub const UpstreamOptions = struct {
     ca_certs: ?[]const u8 = null,
     mark: ?u32 = null,
+    bootstrap: ?[]const u8 = null,
 };
 
 pub const UpstreamProtocol = union(enum) {
@@ -78,15 +79,24 @@ pub const UpstreamProtocol = union(enum) {
     }
 };
 
-/// Parse options appended after '#' in upstream string (e.g. "#mark=100,ca=/path/to/ca.pem").
+/// Parse options appended after '#' or '|' in upstream string (e.g. "#mark=100,ca=/path/to/ca.pem" or "|mark=50;ca=/foo").
 pub fn parseUpstreamOptions(raw_opts: []const u8) UpstreamOptions {
     var opts = UpstreamOptions{};
-    var it = std.mem.splitScalar(u8, raw_opts, ',');
+    var it = std.mem.tokenizeAny(u8, raw_opts, ",;|#");
     while (it.next()) |item| {
-        if (std.mem.startsWith(u8, item, "mark=")) {
-            opts.mark = std.fmt.parseInt(u32, item[5..], 10) catch null;
-        } else if (std.mem.startsWith(u8, item, "ca=")) {
-            opts.ca_certs = item[3..];
+        const trimmed = std.mem.trim(u8, item, " \t\r\n");
+        if (trimmed.len == 0) continue;
+
+        if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq_pos| {
+            const key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
+            const val = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
+            if (std.mem.eql(u8, key, "mark")) {
+                opts.mark = std.fmt.parseInt(u32, val, 10) catch null;
+            } else if (std.mem.eql(u8, key, "ca") or std.mem.eql(u8, key, "ca_certs")) {
+                if (val.len > 0) opts.ca_certs = val;
+            } else if (std.mem.eql(u8, key, "bootstrap")) {
+                if (val.len > 0) opts.bootstrap = val;
+            }
         }
     }
     return opts;
@@ -99,10 +109,12 @@ pub fn parseUpstream(input: []const u8) ?UpstreamProtocol {
     var s = input;
     var opts = UpstreamOptions{};
 
-    if (std.mem.indexOfScalar(u8, input, '#')) |hash_pos| {
-        opts = parseUpstreamOptions(input[hash_pos + 1 ..]);
-        s = input[0..hash_pos];
+    if (std.mem.indexOfAny(u8, input, "#|")) |delim_pos| {
+        opts = parseUpstreamOptions(input[delim_pos + 1 ..]);
+        s = input[0..delim_pos];
     }
+    s = std.mem.trim(u8, s, " \t\r\n");
+    if (s.len == 0) return null;
 
     // DoH URL
     if (std.mem.startsWith(u8, s, "https://")) {
@@ -212,7 +224,7 @@ pub fn parseUpstream(input: []const u8) ?UpstreamProtocol {
 fn parseHostPort(s: []const u8, default_port: u16) ?net.IpAddress {
     if (s.len == 0) return null;
 
-    // IPv6 bracket notation [::1]:53
+    // IPv6 bracket notation [::1]:53 or [::1]
     if (s[0] == '[') {
         const close = std.mem.indexOfScalar(u8, s, ']') orelse return null;
         const host = s[1..close];
@@ -221,6 +233,11 @@ fn parseHostPort(s: []const u8, default_port: u16) ?net.IpAddress {
             port = utils.parsePort(s[close + 2 ..]) orelse return null;
         }
         return net.IpAddress.parse(host, port) catch null;
+    }
+
+    // Plain IPv6 without brackets (e.g. ::1, 2001:db8::1)
+    if (std.mem.indexOfScalar(u8, s, ':') != std.mem.lastIndexOfScalar(u8, s, ':')) {
+        return net.IpAddress.parse(s, default_port) catch null;
     }
 
     // IPv4 with port or plain IPv4
@@ -459,4 +476,59 @@ test "transport: isTruncated and isGoodResponse" {
     // Server failure (RCODE=2)
     var resp_servfail = [_]u8{ 0, 1, 0x81, 0x82, 0, 1, 0, 0, 0, 0, 0, 0 };
     try std.testing.expect(!UpstreamProtocol.isGoodResponse(&resp_servfail));
+}
+
+test "transport: parseUpstream pipe and compound options" {
+    // Pipe delimiter with mark
+    const up_pipe_mark = parseUpstream("223.5.5.5|mark=50").?;
+    try std.testing.expect(up_pipe_mark == .udp);
+    try std.testing.expectEqual(@as(u16, 53), up_pipe_mark.udp.addr.ip4.port);
+    try std.testing.expectEqual(@as(?u32, 50), up_pipe_mark.udp.opts.mark);
+
+    // Pipe delimiter with ca
+    const up_pipe_ca = parseUpstream("1.1.1.1|ca=/path/to/ca.crt").?;
+    try std.testing.expect(up_pipe_ca == .udp);
+    try std.testing.expectEqualStrings("/path/to/ca.crt", up_pipe_ca.udp.opts.ca_certs.?);
+
+    // Pipe delimiter with multiple attributes
+    const up_doh_pipe = parseUpstream("https://dns.example/dns-query|ca=/etc/ssl/certs/ca-certificates.crt|mark=200").?;
+    try std.testing.expect(up_doh_pipe == .doh);
+    try std.testing.expectEqualStrings("https://dns.example/dns-query", up_doh_pipe.doh.url);
+    try std.testing.expectEqualStrings("/etc/ssl/certs/ca-certificates.crt", up_doh_pipe.doh.opts.ca_certs.?);
+    try std.testing.expectEqual(@as(?u32, 200), up_doh_pipe.doh.opts.mark);
+
+    // Hash delimiter with compound comma-separated options including bootstrap
+    const up_compound_comma = parseUpstream("8.8.8.8#mark=100,ca=/path/to/ca.crt,bootstrap=1.1.1.1").?;
+    try std.testing.expect(up_compound_comma == .udp);
+    try std.testing.expectEqual(@as(?u32, 100), up_compound_comma.udp.opts.mark);
+    try std.testing.expectEqualStrings("/path/to/ca.crt", up_compound_comma.udp.opts.ca_certs.?);
+    try std.testing.expectEqualStrings("1.1.1.1", up_compound_comma.udp.opts.bootstrap.?);
+
+    // Pipe delimiter with compound semicolon-separated options
+    const up_compound_semi = parseUpstream("tls://1.1.1.1:853|mark=100;ca=/path/to/ca.crt;bootstrap=223.5.5.5:53").?;
+    try std.testing.expect(up_compound_semi == .dot);
+    try std.testing.expectEqualStrings("1.1.1.1", up_compound_semi.dot.hostname);
+    try std.testing.expectEqual(@as(u16, 853), up_compound_semi.dot.port);
+    try std.testing.expectEqual(@as(?u32, 100), up_compound_semi.dot.opts.mark);
+    try std.testing.expectEqualStrings("/path/to/ca.crt", up_compound_semi.dot.opts.ca_certs.?);
+    try std.testing.expectEqualStrings("223.5.5.5:53", up_compound_semi.dot.opts.bootstrap.?);
+
+    // Mixed delimiters and whitespace tolerance
+    const up_mixed = parseUpstream("tcp://127.0.0.1:5353#mark=77; ca=/foo.pem , bootstrap=8.8.8.8").?;
+    try std.testing.expect(up_mixed == .tcp);
+    try std.testing.expectEqual(@as(?u32, 77), up_mixed.tcp.opts.mark);
+    try std.testing.expectEqualStrings("/foo.pem", up_mixed.tcp.opts.ca_certs.?);
+    try std.testing.expectEqualStrings("8.8.8.8", up_mixed.tcp.opts.bootstrap.?);
+
+    // IPv6 bracket notation with pipe mark
+    const up_v6 = parseUpstream("[::1]:8053|mark=99").?;
+    try std.testing.expect(up_v6 == .udp);
+    try std.testing.expectEqual(@as(u16, 8053), up_v6.udp.addr.ip6.port);
+    try std.testing.expectEqual(@as(?u32, 99), up_v6.udp.opts.mark);
+
+    // parseUpstreamOptions directly with ca_certs= alias
+    const parsed_opts = parseUpstreamOptions("mark=123,ca_certs=/ca.crt;bootstrap=127.0.0.1");
+    try std.testing.expectEqual(@as(?u32, 123), parsed_opts.mark);
+    try std.testing.expectEqualStrings("/ca.crt", parsed_opts.ca_certs.?);
+    try std.testing.expectEqualStrings("127.0.0.1", parsed_opts.bootstrap.?);
 }

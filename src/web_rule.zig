@@ -259,7 +259,7 @@ pub const WebRuleWorker = struct {
                         std.debug.print("Error: Failed to refresh rules from '{s}': {}\n", .{ r.url, err });
                         continue;
                     };
-                    std.debug.print("Successfully refreshed rules from '{s}'\n", .{ r.url });
+                    std.debug.print("Successfully refreshed rules from '{s}'\n", .{r.url});
                 }
             }
         }

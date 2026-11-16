@@ -10,7 +10,6 @@ const build_info = @import("build_info");
 pub const enable_yaml: bool = build_info.enable_yaml;
 pub const enable_file_log: bool = build_info.enable_file_log;
 
-
 pub const RwLock = struct {
     state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
@@ -415,10 +414,10 @@ fn stripComment(line: []const u8) []const u8 {
 
 fn isNonDomainRuleType(rule_type: []const u8) bool {
     const non_domain = [_][]const u8{
-        "IP-CIDR",      "IP-CIDR6",   "SRC-IP-CIDR", "GEOIP",    "IP-ASN",
-        "PROCESS-NAME", "PROCESS-PATH", "DST-PORT",  "SRC-PORT", "IN-PORT",
-        "IN-TYPE",      "IN-NAME",    "NETWORK",     "RULE-SET", "AND",
-        "OR",           "NOT",        "SUB-RULE",    "MATCH",    "PAYLOAD",
+        "IP-CIDR",      "IP-CIDR6",     "SRC-IP-CIDR", "GEOIP",    "IP-ASN",
+        "PROCESS-NAME", "PROCESS-PATH", "DST-PORT",    "SRC-PORT", "IN-PORT",
+        "IN-TYPE",      "IN-NAME",      "NETWORK",     "RULE-SET", "AND",
+        "OR",           "NOT",          "SUB-RULE",    "MATCH",    "PAYLOAD",
     };
     for (non_domain) |nd| {
         if (std.mem.eql(u8, rule_type, nd)) return true;

@@ -1884,7 +1884,7 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize
 
 test "config: load examples/config.toml" {
     const allocator = std.testing.allocator;
-    const content = readFileAlloc(allocator, "examples/config.toml", 1024 * 1024) catch return;
+    const content = try readFileAlloc(allocator, "examples/config.toml", 1024 * 1024);
     defer allocator.free(content);
     var cfg = try ConfigFile.parse(allocator, content, "examples/config.toml");
     defer cfg.deinit();
@@ -1981,7 +1981,7 @@ test "config: load examples/config.toml" {
 test "config: load examples/config.yaml" {
     if (!build_info.enable_yaml) return;
     const allocator = std.testing.allocator;
-    const content = readFileAlloc(allocator, "examples/config.yaml", 1024 * 1024) catch return;
+    const content = try readFileAlloc(allocator, "examples/config.yaml", 1024 * 1024);
     defer allocator.free(content);
     var cfg = try ConfigFile.parse(allocator, content, "examples/config.yaml");
     defer cfg.deinit();

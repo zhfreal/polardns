@@ -356,11 +356,11 @@ pub fn forEachIp(
 test "decompressQname basic and pointer" {
     // Uncompressed: www.google.com
     const uncompressed = [_]u8{
-        3, 'w', 'w', 'w',
-        6, 'g', 'o', 'o', 'g', 'l', 'e',
-        3, 'c', 'o', 'm',
-        0,
-        0, 1, 0, 1,
+        3,   'w', 'w', 'w',
+        6,   'g', 'o', 'o',
+        'g', 'l', 'e', 3,
+        'c', 'o', 'm', 0,
+        0,   1,   0,   1,
     };
     var name_buf: [256]u8 = undefined;
     const res1 = decompressQname(&uncompressed, 0, &name_buf).?;
@@ -371,8 +371,9 @@ test "decompressQname basic and pointer" {
     // At offset 0: 3, 'w', 'w', 'w', 0xC0, 10
     // At offset 10: 6, 'g', 'o', 'o', 'g', 'l', 'e', 3, 'c', 'o', 'm', 0
     const compressed = [_]u8{
-        3, 'w', 'w', 'w', 0xC0, 10, 0, 1, 0, 1,
-        6, 'g', 'o', 'o', 'g', 'l', 'e', 3, 'c', 'o', 'm', 0,
+        3,   'w', 'w', 'w', 0xC0, 10,  0,   1, 0,   1,
+        6,   'g', 'o', 'o', 'g',  'l', 'e', 3, 'c', 'o',
+        'm', 0,
     };
     const res2 = decompressQname(&compressed, 0, &name_buf).?;
     try std.testing.expectEqualStrings("www.google.com", res2.name);
@@ -392,9 +393,17 @@ test "parseQuestion" {
     const query = [_]u8{
         0, 1, // ID
         0x01, 0x00, // RD=1
-        0, 1, // QDCOUNT=1
-        0, 0, 0, 0, 0, 0,
-        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+        0,   1, // QDCOUNT=1
+        0,   0,
+        0,   0,
+        0,   0,
+        7,   'e',
+        'x', 'a',
+        'm', 'p',
+        'l', 'e',
+        3,   'c',
+        'o', 'm',
+        0,
         0, 28, // AAAA (28)
         0, 1, // IN (1)
     };
@@ -444,14 +453,23 @@ test "parseOpt and ECS option" {
 test "forEachIp A and AAAA" {
     // Response with 1 question and 2 answers (A and AAAA)
     const resp = [_]u8{
-        0, 1, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0, // Header QD=1, AN=2
-        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
-        0, 1, 0, 1, // Question A IN
+        0, 1,   0x81, 0x80, 0,   1,   0,   2,   0, 0,   0,   0, // Header QD=1, AN=2
+        7, 'e', 'x',  'a',  'm', 'p', 'l', 'e', 3, 'c', 'o', 'm',
+        0,
+        0,    1,    0,    1, // Question A IN
         // Answer 1: pointer to offset 12
-        0xC0, 12, 0, 1, 0, 1, 0, 0, 0x0E, 0x10, 0, 4, 1, 2, 3, 4,
+        0xC0, 12,   0,    1,
+        0,    1,    0,    0,
+        0x0E, 0x10, 0,    4,
+        1,    2,    3,    4,
         // Answer 2: pointer to offset 12
-        0xC0, 12, 0, 28, 0, 1, 0, 0, 0x0E, 0x10, 0, 16,
-        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        0xC0, 12,   0,    28,
+        0,    1,    0,    0,
+        0x0E, 0x10, 0,    16,
+        0x20, 0x01, 0x0d, 0xb8,
+        0,    0,    0,    0,
+        0,    0,    0,    0,
+        0,    0,    0,    1,
     };
 
     const Ctx = struct {

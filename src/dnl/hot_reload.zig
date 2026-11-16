@@ -10,7 +10,6 @@ const build_info = @import("build_info");
 
 pub const enable_hot_reload: bool = build_info.enable_hot_reload;
 
-
 pub const RoutingRuleFile = struct {
     path: []const u8,
     tag: Tag,

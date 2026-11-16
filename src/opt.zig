@@ -6,6 +6,77 @@
 const std = @import("std");
 const config = @import("config.zig");
 
+/// Joins a list of upstream server strings into a comma-separated string,
+/// converting any commas within upstream options (after '#' or '|') to semicolons (';')
+/// so that splitting the joined string on comma does not break compound options.
+pub fn joinUpstreamServers(allocator: std.mem.Allocator, servers: []const []const u8) ![]u8 {
+    var list = std.ArrayListUnmanaged(u8).empty;
+    errdefer list.deinit(allocator);
+
+    for (servers, 0..) |srv, idx| {
+        if (idx > 0) {
+            try list.append(allocator, ',');
+        }
+        if (std.mem.indexOfAny(u8, srv, "#|")) |delim_pos| {
+            try list.appendSlice(allocator, srv[0 .. delim_pos + 1]);
+            const opts = srv[delim_pos + 1 ..];
+            for (opts) |c| {
+                if (c == ',') {
+                    try list.append(allocator, ';');
+                } else {
+                    try list.append(allocator, c);
+                }
+            }
+        } else {
+            try list.appendSlice(allocator, srv);
+        }
+    }
+
+    return try list.toOwnedSlice(allocator);
+}
+
+/// Normalizes an upstream server string (e.g. from CLI arguments) by converting
+/// option-delimiting commas (after '#' or '|') into semicolons (';'),
+/// preserving comma separation between distinct upstream server entries.
+pub fn sanitizeServerString(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var list = std.ArrayListUnmanaged(u8).empty;
+    errdefer list.deinit(allocator);
+
+    var in_options = false;
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c == '#' or c == '|') {
+            in_options = true;
+            try list.append(allocator, c);
+            i += 1;
+        } else if (c == ',' and in_options) {
+            // Check if what follows is an option attribute key (e.g. mark=, ca=, ca_certs=, bootstrap=)
+            const rest = input[i + 1 ..];
+            const trimmed_rest = std.mem.trimStart(u8, rest, " \t");
+            if (std.mem.startsWith(u8, trimmed_rest, "mark=") or
+                std.mem.startsWith(u8, trimmed_rest, "ca=") or
+                std.mem.startsWith(u8, trimmed_rest, "ca_certs=") or
+                std.mem.startsWith(u8, trimmed_rest, "bootstrap="))
+            {
+                // Delimiter between options within the same server: convert to ';'
+                try list.append(allocator, ';');
+                i += 1;
+            } else {
+                // Delimiter between different servers: reset in_options and keep ','
+                in_options = false;
+                try list.append(allocator, ',');
+                i += 1;
+            }
+        } else {
+            try list.append(allocator, c);
+            i += 1;
+        }
+    }
+
+    return try list.toOwnedSlice(allocator);
+}
+
 pub const Opt = struct {
     config_file: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
@@ -453,7 +524,7 @@ pub const Opt = struct {
                     i += 1;
                     break :blk args[i];
                 } else null;
-                if (v) |s| opt.direct_dns = try allocator.dupe(u8, s);
+                if (v) |s| opt.direct_dns = try sanitizeServerString(allocator, s);
             } else if (std.mem.eql(u8, key, "--direct-dns-all") or std.mem.eql(u8, key, "--china-dns-all")) {
                 opt.direct_dns_all = true;
             } else if (std.mem.eql(u8, key, "-t") or std.mem.eql(u8, key, "--proxy-dns") or std.mem.eql(u8, key, "--trust-dns")) {
@@ -461,7 +532,7 @@ pub const Opt = struct {
                     i += 1;
                     break :blk args[i];
                 } else null;
-                if (v) |s| opt.proxy_dns = try allocator.dupe(u8, s);
+                if (v) |s| opt.proxy_dns = try sanitizeServerString(allocator, s);
             } else if (std.mem.eql(u8, key, "--proxy-dns-all") or std.mem.eql(u8, key, "--trust-dns-all")) {
                 opt.proxy_dns_all = true;
             } else if (std.mem.eql(u8, key, "--fallback-dns")) {
@@ -469,7 +540,7 @@ pub const Opt = struct {
                     i += 1;
                     break :blk args[i];
                 } else null;
-                if (v) |s| opt.fallback_dns = try allocator.dupe(u8, s);
+                if (v) |s| opt.fallback_dns = try sanitizeServerString(allocator, s);
             } else if (std.mem.eql(u8, key, "--fallback-dns-all")) {
                 opt.fallback_dns_all = true;
             } else if (std.mem.eql(u8, key, "-B") or std.mem.eql(u8, key, "--adblock")) {
@@ -952,17 +1023,17 @@ pub const Opt = struct {
         if (!self.udp_only and cfg.udp_only) self.udp_only = true;
 
         if (self.direct_dns == null and cfg.direct_servers.len > 0) {
-            self.direct_dns = try std.mem.join(self.allocator, ",", cfg.direct_servers);
+            self.direct_dns = try joinUpstreamServers(self.allocator, cfg.direct_servers);
         }
         if (!self.direct_dns_all and cfg.direct_all) self.direct_dns_all = true;
 
         if (self.proxy_dns == null and cfg.proxy_servers.len > 0) {
-            self.proxy_dns = try std.mem.join(self.allocator, ",", cfg.proxy_servers);
+            self.proxy_dns = try joinUpstreamServers(self.allocator, cfg.proxy_servers);
         }
         if (!self.proxy_dns_all and cfg.proxy_all) self.proxy_dns_all = true;
 
         if (self.fallback_dns == null and cfg.fallback_servers.len > 0) {
-            self.fallback_dns = try std.mem.join(self.allocator, ",", cfg.fallback_servers);
+            self.fallback_dns = try joinUpstreamServers(self.allocator, cfg.fallback_servers);
         }
         if (!self.fallback_dns_all and cfg.fallback_all) self.fallback_dns_all = true;
 
@@ -1499,4 +1570,74 @@ test "opt: no-ipv6 empty string does not panic" {
     defer opt.deinit();
 
     try std.testing.expectEqualStrings("all", opt.no_ipv6.?);
+}
+
+test "opt: joinUpstreamServers and sanitizeServerString compound options" {
+    const allocator = std.testing.allocator;
+
+    // Normal servers without compound options
+    const servers_normal = [_][]const u8{ "223.5.5.5|mark=50", "119.29.29.29" };
+    const joined_normal = try joinUpstreamServers(allocator, &servers_normal);
+    defer allocator.free(joined_normal);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=50,119.29.29.29", joined_normal);
+
+    // Servers with compound comma-separated options (hash and pipe)
+    const servers_compound = [_][]const u8{
+        "8.8.8.8#mark=100,ca=/path/to/ca.crt,bootstrap=1.1.1.1",
+        "tls://1.1.1.1:853|mark=200,ca=/etc/ssl/cert.pem",
+    };
+    const joined_compound = try joinUpstreamServers(allocator, &servers_compound);
+    defer allocator.free(joined_compound);
+    try std.testing.expectEqualStrings(
+        "8.8.8.8#mark=100;ca=/path/to/ca.crt;bootstrap=1.1.1.1,tls://1.1.1.1:853|mark=200;ca=/etc/ssl/cert.pem",
+        joined_compound,
+    );
+
+    // When split on comma, exactly 2 upstream servers must be recovered
+    var it = std.mem.splitScalar(u8, joined_compound, ',');
+    const srv1 = it.next().?;
+    const srv2 = it.next().?;
+    try std.testing.expect(it.next() == null);
+    try std.testing.expectEqualStrings("8.8.8.8#mark=100;ca=/path/to/ca.crt;bootstrap=1.1.1.1", srv1);
+    try std.testing.expectEqualStrings("tls://1.1.1.1:853|mark=200;ca=/etc/ssl/cert.pem", srv2);
+
+    // Test sanitizeServerString on CLI-style input with multiple servers and compound options
+    const cli_input = "8.8.8.8#mark=100,ca=/foo.crt,1.1.1.1|mark=200,bootstrap=1.0.0.1";
+    const sanitized_cli = try sanitizeServerString(allocator, cli_input);
+    defer allocator.free(sanitized_cli);
+    try std.testing.expectEqualStrings(
+        "8.8.8.8#mark=100;ca=/foo.crt,1.1.1.1|mark=200;bootstrap=1.0.0.1",
+        sanitized_cli,
+    );
+}
+
+test "opt: mergeConfig preserves compound options without breaking" {
+    const allocator = std.testing.allocator;
+
+    var cfg = config.ConfigFile{
+        .allocator = allocator,
+    };
+    defer cfg.deinit();
+
+    var direct_arr = try allocator.alloc([]const u8, 2);
+    direct_arr[0] = try allocator.dupe(u8, "223.5.5.5|mark=50,ca=/ca1.crt");
+    direct_arr[1] = try allocator.dupe(u8, "119.29.29.29");
+    cfg.direct_servers = direct_arr;
+
+    var proxy_arr = try allocator.alloc([]const u8, 1);
+    proxy_arr[0] = try allocator.dupe(u8, "tls://1.1.1.1:853#mark=100,ca=/ca2.crt,bootstrap=8.8.8.8");
+    cfg.proxy_servers = proxy_arr;
+
+    var fallback_arr = try allocator.alloc([]const u8, 1);
+    fallback_arr[0] = try allocator.dupe(u8, "223.5.5.5|mark=150;bootstrap=1.1.1.1");
+    cfg.fallback_servers = fallback_arr;
+
+    var opt = Opt{ .allocator = allocator };
+    defer opt.deinit();
+
+    try opt.mergeConfig(&cfg);
+
+    try std.testing.expectEqualStrings("223.5.5.5|mark=50;ca=/ca1.crt,119.29.29.29", opt.direct_dns.?);
+    try std.testing.expectEqualStrings("tls://1.1.1.1:853#mark=100;ca=/ca2.crt;bootstrap=8.8.8.8", opt.proxy_dns.?);
+    try std.testing.expectEqualStrings("223.5.5.5|mark=150;bootstrap=1.1.1.1", opt.fallback_dns.?);
 }

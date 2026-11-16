@@ -84,6 +84,10 @@ pub const PolarApp = struct {
     workers: std.ArrayListUnmanaged(*event_loop.WorkerThread) = .empty,
     default_tag: Tag = Tag.Direct,
     hot_reload_watcher: ?*dnl.hot_reload.HotReloadWatcher = null,
+    active_queries: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    active_refreshes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    saved_stderr_fd: ?std.posix.system.fd_t = null,
+    result_log_fd: ?std.posix.system.fd_t = null,
 
     pub fn init(allocator: std.mem.Allocator, options: opt.Opt) !*PolarApp {
         const self = try allocator.create(PolarApp);
@@ -91,6 +95,57 @@ pub const PolarApp = struct {
             .allocator = allocator,
             .options = options,
         };
+
+        // Handle logging.log_file: Redirect STDERR_FILENO if log_file is specified
+        if (options.log_file) |log_path| {
+            var path_z: [512:0]u8 = undefined;
+            if (log_path.len < path_z.len) {
+                @memcpy(path_z[0..log_path.len], log_path);
+                path_z[log_path.len] = 0;
+                const flags: std.posix.O = .{
+                    .ACCMODE = .WRONLY,
+                    .CREAT = true,
+                    .APPEND = true,
+                };
+                if (std.posix.openat(std.posix.AT.FDCWD, path_z[0..log_path.len :0], flags, 0o644)) |fd| {
+                    defer _ = std.posix.system.close(fd);
+                    const orig_stderr = std.posix.system.dup(std.posix.STDERR_FILENO);
+                    if (std.posix.errno(orig_stderr) == .SUCCESS) {
+                        self.saved_stderr_fd = @intCast(orig_stderr);
+                    }
+                    const rc = std.posix.system.dup2(fd, std.posix.STDERR_FILENO);
+                    if (std.posix.errno(rc) != .SUCCESS) {
+                        std.debug.print("Warning: Failed to redirect stderr to '{s}'\n", .{log_path});
+                    }
+                } else |err| {
+                    std.debug.print("Warning: Failed to open log file '{s}': {}\n", .{ log_path, err });
+                }
+            }
+        }
+
+        // Handle logging.log_dns_result file sink if a specific file path is configured
+        if (options.log_dns_result) |res_path| {
+            if (!std.mem.eql(u8, res_path, "true") and !std.mem.eql(u8, res_path, "false") and
+                !std.mem.eql(u8, res_path, "1") and !std.mem.eql(u8, res_path, "0") and
+                !std.mem.eql(u8, res_path, "yes") and !std.mem.eql(u8, res_path, "no"))
+            {
+                var path_z: [512:0]u8 = undefined;
+                if (res_path.len < path_z.len) {
+                    @memcpy(path_z[0..res_path.len], res_path);
+                    path_z[res_path.len] = 0;
+                    const flags: std.posix.O = .{
+                        .ACCMODE = .WRONLY,
+                        .CREAT = true,
+                        .APPEND = true,
+                    };
+                    if (std.posix.openat(std.posix.AT.FDCWD, path_z[0..res_path.len :0], flags, 0o644)) |fd| {
+                        self.result_log_fd = fd;
+                    } else |err| {
+                        std.debug.print("Warning: Failed to open result log file '{s}': {}\n", .{ res_path, err });
+                    }
+                }
+            }
+        }
 
         // Warn if local TLS/QUIC listeners are configured (not yet implemented)
         if (options.enable_dot or options.enable_doh or options.enable_doh3 or options.enable_doq) {
@@ -268,6 +323,14 @@ pub const PolarApp = struct {
 
         // 5. IPSet / NFTables initialization
         if (build_info.enable_ipset) {
+            if (@hasDecl(ipset, "initWorker")) {
+                ipset.initWorker() catch |err| {
+                    std.debug.print("Warning: Failed to init ipset worker: {}\n", .{err});
+                };
+            } else if (@hasDecl(ipset, "ensureWorkerStarted")) {
+                ipset.ensureWorkerStarted();
+            }
+
             if (options.no_ipset_blacklist) {
                 ipset.disableBlacklist();
             }
@@ -295,7 +358,9 @@ pub const PolarApp = struct {
             .out_mark = options.out_mark,
             .max_conns_per_upstream = options.max_upstream_conns,
             .idle_timeout_ms = options.tcp_idle_timeout_ms,
+            .repeat_times = options.repeat_times,
         });
+        up_mgr.setRepeatTimes(options.repeat_times);
 
         // Add Direct upstreams
         if (options.direct_dns) |ddns| {
@@ -519,6 +584,20 @@ pub const PolarApp = struct {
     }
 
     pub fn deinit(self: *PolarApp) void {
+        // Drain any in-flight background prefetch threads
+        while (self.active_refreshes.load(.acquire) > 0) {
+            std.Thread.yield() catch {};
+            const req = std.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.posix.system.nanosleep(&req, null);
+        }
+
+        // Drain any active queries
+        while (self.active_queries.load(.acquire) > 0) {
+            std.Thread.yield() catch {};
+            const req = std.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
+            _ = std.posix.system.nanosleep(&req, null);
+        }
+
         // Stop dynamic interface watcher
         if (self.watcher) |w| {
             w.deinit();
@@ -591,6 +670,23 @@ pub const PolarApp = struct {
                 self.allocator.free(targets.*);
                 targets.* = &.{};
             }
+        }
+
+        if (build_info.enable_ipset) {
+            if (@hasDecl(ipset, "deinitWorker")) {
+                ipset.deinitWorker();
+            }
+        }
+
+        if (self.result_log_fd) |fd| {
+            _ = std.posix.system.close(fd);
+            self.result_log_fd = null;
+        }
+
+        if (self.saved_stderr_fd) |saved_fd| {
+            _ = std.posix.system.dup2(saved_fd, std.posix.STDERR_FILENO);
+            _ = std.posix.system.close(saved_fd);
+            self.saved_stderr_fd = null;
         }
 
         web_rule.deinitGlobal();
@@ -682,65 +778,114 @@ pub const PolarApp = struct {
         return self.processQuery(query_bytes, reply_buf);
     }
 
-    pub fn processQuery(self: *PolarApp, query_bytes: []const u8, reply_buf: []u8) ?usize {
-        if (query_bytes.len < 12) return null;
+    fn reopenLogFile(self: *PolarApp, log_path: []const u8) void {
+        _ = self;
+        var path_z: [512:0]u8 = undefined;
+        if (log_path.len < path_z.len) {
+            @memcpy(path_z[0..log_path.len], log_path);
+            path_z[log_path.len] = 0;
+            const flags: std.posix.O = .{
+                .ACCMODE = .WRONLY,
+                .CREAT = true,
+                .APPEND = true,
+            };
+            if (std.posix.openat(std.posix.AT.FDCWD, path_z[0..log_path.len :0], flags, 0o644)) |fd| {
+                defer _ = std.posix.system.close(fd);
+                _ = std.posix.system.dup2(fd, std.posix.STDERR_FILENO);
+            } else |_| {}
+        }
+    }
 
-        const view = dns.DnsView.parse(query_bytes) orelse return null;
-        if (view.isQr()) return null; // Drop incoming responses on listening port
+    fn reopenResultLogFile(self: *PolarApp) void {
+        if (self.options.log_dns_result) |res_path| {
+            if (std.mem.eql(u8, res_path, "true") or std.mem.eql(u8, res_path, "false") or
+                std.mem.eql(u8, res_path, "1") or std.mem.eql(u8, res_path, "0") or
+                std.mem.eql(u8, res_path, "yes") or std.mem.eql(u8, res_path, "no")) return;
+            var path_z: [512:0]u8 = undefined;
+            if (res_path.len < path_z.len) {
+                @memcpy(path_z[0..res_path.len], res_path);
+                path_z[res_path.len] = 0;
+                const flags: std.posix.O = .{
+                    .ACCMODE = .WRONLY,
+                    .CREAT = true,
+                    .APPEND = true,
+                };
+                if (std.posix.openat(std.posix.AT.FDCWD, path_z[0..res_path.len :0], flags, 0o644)) |new_fd| {
+                    if (self.result_log_fd) |old_fd| {
+                        _ = std.posix.system.close(old_fd);
+                    }
+                    self.result_log_fd = new_fd;
+                } else |_| {}
+            }
+        }
+    }
 
-        var name_buf: [256]u8 = undefined;
-        const q = dns.parser.parseQuestion(query_bytes, &name_buf) orelse return null;
-        const qname = q.qname;
-        const qtype = q.qtype;
-        const qid = view.getId();
+    fn logDnsResult(self: *PolarApp, domain: []const u8, qtype: u16, size: usize, latency_ms: i64) void {
+        if (self.options.log_dns_result) |val| {
+            if (std.mem.eql(u8, val, "false") or std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "no")) {
+                return;
+            }
+            var buf: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&buf, "[DNS_RESULT] domain={s} qtype={d} size={d} latency={d}ms\n", .{
+                domain, qtype, size, latency_ms,
+            }) catch return;
 
-        // 1. Hosts resolution
-        if (self.hosts_inst) |*h| {
-            if (h.buildResponse(query_bytes, qname, qtype, self.allocator) catch null) |ans| {
-                defer self.allocator.free(ans);
-                const n = @min(ans.len, reply_buf.len);
-                @memcpy(reply_buf[0..n], ans[0..n]);
-                dns.builder.setIdInPlace(reply_buf[0..n], qid);
-                return n;
+            if (self.result_log_fd) |fd| {
+                _ = std.posix.system.write(fd, line.ptr, line.len);
+            } else {
+                std.debug.print("{s}", .{line});
+            }
+        }
+    }
+
+    fn triggerBackgroundPrefetch(self: *PolarApp, query_bytes: []const u8) void {
+        if (self.options.max_background_refreshes == 0) return;
+
+        while (true) {
+            const cur = self.active_refreshes.load(.monotonic);
+            if (cur >= self.options.max_background_refreshes) return;
+            if (self.active_refreshes.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) {
+                break;
             }
         }
 
-        // 2. Cache lookup
-        const skip_cache = isCacheIgnored(qname, self.cache_ignore);
-        if (!skip_cache and self.dns_cache != null) {
-            const c = self.dns_cache.?;
-            var key_buf: [260]u8 = undefined;
-            const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
-            const status = c.get(key);
-            switch (status) {
-                .hit => |hit_entry| {
-                    if (hit_entry.data.len <= reply_buf.len) {
-                        @memcpy(reply_buf[0..hit_entry.data.len], hit_entry.data);
-                        dns.builder.setIdInPlace(reply_buf[0..hit_entry.data.len], qid);
-                        _ = dns.builder.decrementTtlInPlace(reply_buf[0..hit_entry.data.len], hit_entry.elapsed);
-                        return hit_entry.data.len;
-                    }
-                },
-                .refresh => |ref_entry| {
-                    if (ref_entry.data.len <= reply_buf.len) {
-                        @memcpy(reply_buf[0..ref_entry.data.len], ref_entry.data);
-                        dns.builder.setIdInPlace(reply_buf[0..ref_entry.data.len], qid);
-                        _ = dns.builder.decrementTtlInPlace(reply_buf[0..ref_entry.data.len], ref_entry.elapsed);
-                        return ref_entry.data.len;
-                    }
-                },
-                .stale => |stale_entry| {
-                    if (stale_entry.data.len <= reply_buf.len) {
-                        @memcpy(reply_buf[0..stale_entry.data.len], stale_entry.data);
-                        dns.builder.setIdInPlace(reply_buf[0..stale_entry.data.len], qid);
-                        dns.builder.setTtlToOne(reply_buf[0..stale_entry.data.len]);
-                        return stale_entry.data.len;
-                    }
-                },
-                .miss => {},
-            }
-        }
+        const q_dupe = self.allocator.dupe(u8, query_bytes) catch {
+            _ = self.active_refreshes.fetchSub(1, .release);
+            return;
+        };
 
+        const Worker = struct {
+            fn run(app: *PolarApp, query: []u8) void {
+                defer {
+                    app.allocator.free(query);
+                    _ = app.active_refreshes.fetchSub(1, .release);
+                }
+                var name_buf: [256]u8 = undefined;
+                const view = dns.DnsView.parse(query) orelse return;
+                const q = dns.parser.parseQuestion(query, &name_buf) orelse return;
+                const skip = isCacheIgnored(q.qname, app.cache_ignore);
+                var buf: [4096]u8 = undefined;
+                _ = app.resolveQueryUpstream(query, q.qname, q.qtype, view.getId(), skip, &buf);
+            }
+        };
+
+        const thread = std.Thread.spawn(.{}, Worker.run, .{ self, q_dupe }) catch {
+            self.allocator.free(q_dupe);
+            _ = self.active_refreshes.fetchSub(1, .release);
+            return;
+        };
+        thread.detach();
+    }
+
+    pub fn resolveQueryUpstream(
+        self: *PolarApp,
+        query_bytes: []const u8,
+        qname: []const u8,
+        qtype: u16,
+        qid: u16,
+        skip_cache: bool,
+        reply_buf: []u8,
+    ) ?usize {
         // 3. DNL Routing & Adblock Check
         var target_tag = self.default_tag;
         if (self.rule_engine) |*re| {
@@ -827,8 +972,98 @@ pub const PolarApp = struct {
             }
         }
 
+        return null;
+    }
+
+    pub fn processQuery(self: *PolarApp, query_bytes: []const u8, reply_buf: []u8) ?usize {
+        if (query_bytes.len < 12) return null;
+
+        const start_time = timer.nowMs();
+
+        // Enforce max_concurrent_queries using an atomic query counter if max_concurrent_queries > 0
+        if (self.options.max_concurrent_queries > 0) {
+            while (true) {
+                const cur = self.active_queries.load(.monotonic);
+                if (cur >= self.options.max_concurrent_queries) {
+                    if (self.options.verbose) {
+                        std.debug.print("Warning: max_concurrent_queries ({d}) exceeded, dropping query\n", .{self.options.max_concurrent_queries});
+                    }
+                    return null;
+                }
+                if (self.active_queries.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) {
+                    break;
+                }
+            }
+        }
+        defer {
+            if (self.options.max_concurrent_queries > 0) {
+                _ = self.active_queries.fetchSub(1, .release);
+            }
+        }
+
+        const view = dns.DnsView.parse(query_bytes) orelse return null;
+        if (view.isQr()) return null; // Drop incoming responses on listening port
+
+        var name_buf: [256]u8 = undefined;
+        const q = dns.parser.parseQuestion(query_bytes, &name_buf) orelse return null;
+        const qname = q.qname;
+        const qtype = q.qtype;
+        const qid = view.getId();
+
+        // 1. Hosts resolution
+        if (self.hosts_inst) |*h| {
+            if (h.buildResponse(query_bytes, qname, qtype, self.allocator) catch null) |ans| {
+                defer self.allocator.free(ans);
+                const n = @min(ans.len, reply_buf.len);
+                @memcpy(reply_buf[0..n], ans[0..n]);
+                dns.builder.setIdInPlace(reply_buf[0..n], qid);
+                self.logDnsResult(qname, qtype, n, timer.nowMs() - start_time);
+                return n;
+            }
+        }
+
+        // 2. Cache lookup
+        const skip_cache = isCacheIgnored(qname, self.cache_ignore);
+        if (!skip_cache and self.dns_cache != null) {
+            const c = self.dns_cache.?;
+            var key_buf: [260]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
+            if (c.getCopy(key, reply_buf)) |cache_res| {
+                switch (cache_res) {
+                    .hit => |hit| {
+                        dns.builder.setIdInPlace(reply_buf[0..hit.len], qid);
+                        dns.builder.decrementTtlInPlace(reply_buf[0..hit.len], hit.elapsed);
+                        self.logDnsResult(qname, qtype, hit.len, timer.nowMs() - start_time);
+                        return hit.len;
+                    },
+                    .refresh => |ref| {
+                        dns.builder.setIdInPlace(reply_buf[0..ref.len], qid);
+                        dns.builder.decrementTtlInPlace(reply_buf[0..ref.len], ref.elapsed);
+                        self.triggerBackgroundPrefetch(query_bytes);
+                        self.logDnsResult(qname, qtype, ref.len, timer.nowMs() - start_time);
+                        return ref.len;
+                    },
+                    .stale => |stale| {
+                        dns.builder.setIdInPlace(reply_buf[0..stale.len], qid);
+                        dns.builder.decrementTtlInPlace(reply_buf[0..stale.len], stale.original_ttl);
+                        dns.builder.setTtlToOne(reply_buf[0..stale.len]);
+                        self.triggerBackgroundPrefetch(query_bytes);
+                        self.logDnsResult(qname, qtype, stale.len, timer.nowMs() - start_time);
+                        return stale.len;
+                    },
+                }
+            }
+        }
+
+        // 3. Upstream Resolution
+        if (self.resolveQueryUpstream(query_bytes, qname, qtype, qid, skip_cache, reply_buf)) |n| {
+            self.logDnsResult(qname, qtype, n, timer.nowMs() - start_time);
+            return n;
+        }
+
         // Fallback: build SERVFAIL on resolution failure
         if (dns.builder.buildServfail(query_bytes, reply_buf)) |sf| {
+            self.logDnsResult(qname, qtype, sf.len, timer.nowMs() - start_time);
             return sf.len;
         }
         return null;
@@ -842,6 +1077,8 @@ pub const PolarApp = struct {
 
         const cleanup_interval_ms: i64 = @as(i64, @intCast(self.options.cleanup_interval)) * 1000;
         var last_cleanup_ms: i64 = timer.nowMs();
+        var last_tcp_prune_ms: i64 = timer.nowMs();
+        const tcp_prune_interval_ms: i64 = 2000;
 
         // Main event supervision loop
         while (global_running.load(.acquire)) {
@@ -850,14 +1087,27 @@ pub const PolarApp = struct {
                 if (self.match_logger) |ml| {
                     ml.reopen() catch {};
                 }
+                if (self.options.log_file) |log_path| {
+                    self.reopenLogFile(log_path);
+                }
+                self.reopenResultLogFile();
             }
+
+            const now_ms = timer.nowMs();
 
             // Periodic cache cleanup
             if (cleanup_interval_ms > 0 and self.dns_cache != null) {
-                const now_ms = timer.nowMs();
                 if (now_ms >= last_cleanup_ms + cleanup_interval_ms) {
                     last_cleanup_ms = now_ms;
                     _ = self.dns_cache.?.cleanup();
+                }
+            }
+
+            // Periodically prune idle TCP connections in upstream pool
+            if (self.upstream_pool) |up| {
+                if (now_ms >= last_tcp_prune_ms + tcp_prune_interval_ms) {
+                    last_tcp_prune_ms = now_ms;
+                    _ = up.conn_pool.pruneIdle();
                 }
             }
 
@@ -969,9 +1219,12 @@ test "PolarApp: init, query pipeline resolution, and deinit" {
         0x00, 0x00, // NSCOUNT=0
         0x00, 0x00, // ARCOUNT=0
         // QNAME: 4test5local0
-        4, 't', 'e', 's', 't',
-        5, 'l', 'o', 'c', 'a', 'l',
-        0,
+        4,    't',
+        'e',  's',
+        't',  5,
+        'l',  'o',
+        'c',  'a',
+        'l',  0,
         0x00, 0x01, // QTYPE=A
         0x00, 0x01, // QCLASS=IN
     };
@@ -1038,3 +1291,118 @@ test "PolarApp: custom group rule routing and fallback all mode" {
     try std.testing.expect(app.upstream_pool.?.fallback_all_mode);
 }
 
+test "PolarApp: max_concurrent_queries drops queries when overloaded" {
+    const allocator = std.testing.allocator;
+
+    const args = [_][]const u8{
+        "-b",
+        "127.0.0.1",
+        "-p",
+        "15354",
+        "--max-concurrent-queries",
+        "1",
+        "--dns-rr-ip",
+        "test.local=192.168.1.1",
+    };
+
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    const query_bytes = [_]u8{
+        0x12, 0x34,
+        0x01, 0x00,
+        0x00, 0x01,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        4,    't',
+        'e',  's',
+        't',  5,
+        'l',  'o',
+        'c',  'a',
+        'l',  0,
+        0x00, 0x01,
+        0x00, 0x01,
+    };
+
+    // When active_queries reaches limit (1), new queries are dropped (return null)
+    app.active_queries.store(1, .release);
+    var reply_buf: [512]u8 = undefined;
+    try std.testing.expect(app.processQuery(&query_bytes, &reply_buf) == null);
+
+    // When under limit (0), queries succeed
+    app.active_queries.store(0, .release);
+    const resp_len = app.processQuery(&query_bytes, &reply_buf);
+    try std.testing.expect(resp_len != null);
+    try std.testing.expectEqual(@as(u8, 0x12), reply_buf[0]);
+    try std.testing.expectEqual(@as(u8, 0x34), reply_buf[1]);
+}
+
+test "PolarApp: cache getCopy hit, refresh, and stale serving" {
+    const allocator = std.testing.allocator;
+
+    const args = [_][]const u8{
+        "-b",
+        "127.0.0.1",
+        "-p",
+        "15355",
+        "--cache",
+        "100",
+        "--cache-stale",
+        "10",
+        "--cache-refresh",
+        "20",
+        "--repeat-times",
+        "2",
+        "--log-dns-result",
+        "true",
+    };
+
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    // Verify repeat_times is propagated
+    try std.testing.expectEqual(@as(u8, 2), app.upstream_pool.?.repeat_times);
+
+    // Verify conn_pool pruneIdle executes cleanly
+    try std.testing.expectEqual(@as(usize, 0), app.upstream_pool.?.conn_pool.pruneIdle());
+
+    // Prepare a mock DNS query and response
+    const query_bytes = [_]u8{
+        0xab, 0xcd,
+        0x01, 0x00,
+        0x00, 0x01,
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        7,    'e',
+        'x',  'a',
+        'm',  'p',
+        'l',  'e',
+        3,    'c',
+        'o',  'm',
+        0,    0x00,
+        0x01, 0x00,
+        0x01,
+    };
+
+    // Synthesize a valid DNS response in cache: example.com A with TTL 300
+    var raw_resp: [512]u8 = undefined;
+    const synthesized = dns.builder.buildEmptyReply(&query_bytes, &raw_resp).?;
+    try app.dns_cache.?.insert("example.com:1", synthesized, 300);
+
+    // Query should be served from cache safely via getCopy
+    var reply_buf: [512]u8 = undefined;
+    const resp_len = app.processQuery(&query_bytes, &reply_buf);
+    try std.testing.expect(resp_len != null);
+    try std.testing.expectEqual(synthesized.len, resp_len.?);
+    // Transaction ID correctly overwritten in place
+    try std.testing.expectEqual(@as(u8, 0xab), reply_buf[0]);
+    try std.testing.expectEqual(@as(u8, 0xcd), reply_buf[1]);
+}

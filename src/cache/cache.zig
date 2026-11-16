@@ -20,6 +20,70 @@ pub const CacheStatus = union(enum) {
     miss,
 };
 
+pub const CacheKey = []const u8;
+
+pub const CacheResult = union(enum) {
+    hit: struct {
+        data: []u8,
+        elapsed: u32,
+    },
+    stale: struct {
+        data: []u8,
+        original_ttl: u32,
+    },
+    refresh: struct {
+        data: []u8,
+        elapsed: u32,
+    },
+
+    pub fn deinit(self: CacheResult, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .hit => |h| allocator.free(h.data),
+            .stale => |s| allocator.free(s.data),
+            .refresh => |r| allocator.free(r.data),
+        }
+    }
+
+    pub fn dataSlice(self: CacheResult) []const u8 {
+        return switch (self) {
+            .hit => |h| h.data,
+            .stale => |s| s.data,
+            .refresh => |r| r.data,
+        };
+    }
+};
+
+pub const CacheGetResult = union(enum) {
+    hit: struct {
+        len: usize,
+        elapsed: u32,
+    },
+    stale: struct {
+        len: usize,
+        original_ttl: u32,
+    },
+    refresh: struct {
+        len: usize,
+        elapsed: u32,
+    },
+
+    pub fn dataSlice(self: CacheGetResult, out_buf: []const u8) []const u8 {
+        return switch (self) {
+            .hit => |h| out_buf[0..h.len],
+            .stale => |s| out_buf[0..s.len],
+            .refresh => |r| out_buf[0..r.len],
+        };
+    }
+
+    pub fn len(self: CacheGetResult) usize {
+        return switch (self) {
+            .hit => |h| h.len,
+            .stale => |s| s.len,
+            .refresh => |r| r.len,
+        };
+    }
+};
+
 pub const CleanupStats = struct {
     total_removed: usize,
     total_active: usize,
@@ -85,7 +149,7 @@ pub const RwLock = struct {
 
 pub fn nowSeconds() i64 {
     var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     return ts.sec;
 }
 
@@ -142,6 +206,8 @@ pub const DnsCache = struct {
     stale_sec: i32,
     refresh_pct: ?u8,
     nodata_ttl: u32,
+    min_ttl: ?u32 = null,
+    max_ttl: ?u32 = null,
     hits: std.atomic.Value(usize),
     misses: std.atomic.Value(usize),
 
@@ -150,6 +216,18 @@ pub const DnsCache = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, max_size: usize, stale_sec: i32, refresh_pct: ?u8, nodata_ttl: u32) !*DnsCache {
+        return initWithClamps(allocator, max_size, stale_sec, refresh_pct, nodata_ttl, null, null);
+    }
+
+    pub fn initWithClamps(
+        allocator: std.mem.Allocator,
+        max_size: usize,
+        stale_sec: i32,
+        refresh_pct: ?u8,
+        nodata_ttl: u32,
+        min_ttl: ?u32,
+        max_ttl: ?u32,
+    ) !*DnsCache {
         const num_shards: usize = if (max_size > 0 and max_size < 64)
             std.math.clamp(std.math.ceilPowerOfTwo(usize, max_size) catch 64, 1, 64)
         else
@@ -180,10 +258,20 @@ pub const DnsCache = struct {
             .stale_sec = stale_sec,
             .refresh_pct = refresh_pct,
             .nodata_ttl = nodata_ttl,
+            .min_ttl = min_ttl,
+            .max_ttl = max_ttl,
             .hits = std.atomic.Value(usize).init(0),
             .misses = std.atomic.Value(usize).init(0),
         };
         return self;
+    }
+
+    pub fn setMinTtl(self: *DnsCache, min_ttl: ?u32) void {
+        self.min_ttl = min_ttl;
+    }
+
+    pub fn setMaxTtl(self: *DnsCache, max_ttl: ?u32) void {
+        self.max_ttl = max_ttl;
     }
 
     pub fn deinit(self: *DnsCache) void {
@@ -194,12 +282,16 @@ pub const DnsCache = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn getShardIndex(self: *const DnsCache, key: []const u8) usize {
+    pub fn getShardIndex(self: *const DnsCache, key: CacheKey) usize {
         const h = std.hash.Wyhash.hash(0, key);
         return @as(usize, @truncate(h)) & self.shard_mask;
     }
 
-    pub fn get(self: *DnsCache, key: []const u8) CacheStatus {
+    /// Look up an entry returning a bare slice directly referencing internal shard memory.
+    /// CAUTION: The shard shared lock is released upon return via defer. Concurrent eviction
+    /// or entry replacement while caller uses the slice can result in a Use-After-Free race.
+    /// Prefer `getCloned` or `getCopy` for concurrency-safe retrieval.
+    pub fn get(self: *DnsCache, key: CacheKey) CacheStatus {
         if (self.max_size == 0) {
             _ = self.misses.fetchAdd(1, .monotonic);
             return .miss;
@@ -241,12 +333,115 @@ pub const DnsCache = struct {
         return .miss;
     }
 
-    pub fn insert(self: *DnsCache, key: []const u8, data: []const u8, ttl_param: u32) !void {
+    /// Safely look up an entry by duplicating its data while holding the shard's shared lock.
+    /// This eliminates Use-After-Free concurrency races with eviction or replacement.
+    /// Caller owns the returned buffer and must free it (e.g. by calling `res.deinit(allocator)`).
+    /// Returns null if the key is not in cache or has expired past the stale window.
+    pub fn getCloned(self: *DnsCache, allocator: std.mem.Allocator, key: CacheKey) !?CacheResult {
+        if (self.max_size == 0) {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        }
+
+        const now = nowSeconds();
+        const idx = self.getShardIndex(key);
+        const shard = &self.shards[idx];
+
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+
+        if (shard.entries.getPtr(key)) |entry| {
+            const inserted_at = entry.expires_at - @as(i64, @intCast(entry.original_ttl));
+            const elapsed: u32 = if (now > inserted_at) @intCast(@min(now - inserted_at, std.math.maxInt(u32))) else 0;
+
+            if (entry.expires_at > now) {
+                const cloned_data = try allocator.dupe(u8, entry.data);
+                entry.last_accessed.store(now, .monotonic);
+                _ = self.hits.fetchAdd(1, .monotonic);
+
+                if (elapsed > 0 and self.refresh_pct != null) {
+                    const pct: u64 = self.refresh_pct.?;
+                    if (@as(u64, elapsed) * 100 > @as(u64, entry.original_ttl) * pct) {
+                        return CacheResult{ .refresh = .{ .data = cloned_data, .elapsed = elapsed } };
+                    }
+                }
+                return CacheResult{ .hit = .{ .data = cloned_data, .elapsed = elapsed } };
+            } else if (self.stale_sec > 0) {
+                const stale_until = entry.expires_at + self.stale_sec;
+                if (stale_until > now) {
+                    const cloned_data = try allocator.dupe(u8, entry.data);
+                    entry.last_accessed.store(now, .monotonic);
+                    _ = self.hits.fetchAdd(1, .monotonic);
+                    return CacheResult{ .stale = .{ .data = cloned_data, .original_ttl = entry.original_ttl } };
+                }
+            }
+        }
+
+        _ = self.misses.fetchAdd(1, .monotonic);
+        return null;
+    }
+
+    /// Safely copy an entry's data into caller-supplied buffer `out_buf` while holding the shard's shared lock.
+    /// Eliminates Use-After-Free concurrency races with zero dynamic heap allocation on reads.
+    /// Returns null if the key is not found, expired past stale window, or if `out_buf.len < entry.data.len`.
+    pub fn getCopy(self: *DnsCache, key: CacheKey, out_buf: []u8) ?CacheGetResult {
+        if (self.max_size == 0) {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        }
+
+        const now = nowSeconds();
+        const idx = self.getShardIndex(key);
+        const shard = &self.shards[idx];
+
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+
+        if (shard.entries.getPtr(key)) |entry| {
+            if (out_buf.len < entry.data.len) return null;
+
+            const inserted_at = entry.expires_at - @as(i64, @intCast(entry.original_ttl));
+            const elapsed: u32 = if (now > inserted_at) @intCast(@min(now - inserted_at, std.math.maxInt(u32))) else 0;
+
+            if (entry.expires_at > now) {
+                @memcpy(out_buf[0..entry.data.len], entry.data);
+                entry.last_accessed.store(now, .monotonic);
+                _ = self.hits.fetchAdd(1, .monotonic);
+
+                if (elapsed > 0 and self.refresh_pct != null) {
+                    const pct: u64 = self.refresh_pct.?;
+                    if (@as(u64, elapsed) * 100 > @as(u64, entry.original_ttl) * pct) {
+                        return CacheGetResult{ .refresh = .{ .len = entry.data.len, .elapsed = elapsed } };
+                    }
+                }
+                return CacheGetResult{ .hit = .{ .len = entry.data.len, .elapsed = elapsed } };
+            } else if (self.stale_sec > 0) {
+                const stale_until = entry.expires_at + self.stale_sec;
+                if (stale_until > now) {
+                    @memcpy(out_buf[0..entry.data.len], entry.data);
+                    entry.last_accessed.store(now, .monotonic);
+                    _ = self.hits.fetchAdd(1, .monotonic);
+                    return CacheGetResult{ .stale = .{ .len = entry.data.len, .original_ttl = entry.original_ttl } };
+                }
+            }
+        }
+
+        _ = self.misses.fetchAdd(1, .monotonic);
+        return null;
+    }
+
+    pub fn insert(self: *DnsCache, key: CacheKey, data: []const u8, ttl_param: u32) !void {
         if (self.max_size == 0) return;
 
         var ttl = ttl_param;
         if (ttl == 0) {
             ttl = self.nodata_ttl;
+        }
+        if (self.min_ttl) |min_t| {
+            if (ttl < min_t) ttl = min_t;
+        }
+        if (self.max_ttl) |max_t| {
+            if (ttl > max_t) ttl = max_t;
         }
         if (ttl == 0) return;
 
@@ -291,7 +486,7 @@ pub const DnsCache = struct {
         });
     }
 
-    pub fn insertNegative(self: *DnsCache, key: []const u8, data: []const u8) !void {
+    pub fn insertNegative(self: *DnsCache, key: CacheKey, data: []const u8) !void {
         try self.insert(key, data, self.nodata_ttl);
     }
 
@@ -823,3 +1018,342 @@ test "cache LRU eviction" {
     }
 }
 
+test "cache getCloned lifecycle" {
+    const allocator = std.testing.allocator;
+    const cache = try DnsCache.init(allocator, 10, 5, 50, 60);
+    defer cache.deinit();
+
+    const payload = [_]u8{ 42, 43, 44, 45 };
+    try cache.insert("cloned.test:1", &payload, 100);
+
+    // 1. Hit test
+    if (try cache.getCloned(allocator, "cloned.test:1")) |res| {
+        defer res.deinit(allocator);
+        switch (res) {
+            .hit => |h| {
+                try std.testing.expectEqualSlices(u8, &payload, h.data);
+                try std.testing.expectEqualSlices(u8, &payload, res.dataSlice());
+            },
+            else => return error.TestExpectedHit,
+        }
+    } else {
+        return error.TestExpectedHit;
+    }
+
+    // 2. Miss test
+    const miss_res = try cache.getCloned(allocator, "nonexistent:1");
+    try std.testing.expect(miss_res == null);
+
+    // 3. Refresh test
+    const idx = cache.getShardIndex("cloned.test:1");
+    const shard = &cache.shards[idx];
+    {
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        const entry = shard.entries.getPtr("cloned.test:1").?;
+        const now = nowSeconds();
+        entry.expires_at = now + 40; // 60s elapsed out of 100s TTL -> 60% > 50%
+        entry.original_ttl = 100;
+    }
+
+    if (try cache.getCloned(allocator, "cloned.test:1")) |res| {
+        defer res.deinit(allocator);
+        switch (res) {
+            .refresh => |r| {
+                try std.testing.expectEqualSlices(u8, &payload, r.data);
+                try std.testing.expect(r.elapsed >= 60);
+            },
+            else => return error.TestExpectedRefresh,
+        }
+    } else {
+        return error.TestExpectedRefresh;
+    }
+
+    // 4. Stale test
+    {
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        const entry = shard.entries.getPtr("cloned.test:1").?;
+        const now = nowSeconds();
+        entry.expires_at = now - 2; // expired 2 seconds ago, stale_sec is 5
+    }
+
+    if (try cache.getCloned(allocator, "cloned.test:1")) |res| {
+        defer res.deinit(allocator);
+        switch (res) {
+            .stale => |s| {
+                try std.testing.expectEqualSlices(u8, &payload, s.data);
+                try std.testing.expectEqual(@as(u32, 100), s.original_ttl);
+            },
+            else => return error.TestExpectedStale,
+        }
+    } else {
+        return error.TestExpectedStale;
+    }
+
+    // 5. Expired past stale window
+    {
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        const entry = shard.entries.getPtr("cloned.test:1").?;
+        const now = nowSeconds();
+        entry.expires_at = now - 10;
+    }
+
+    const expired_res = try cache.getCloned(allocator, "cloned.test:1");
+    try std.testing.expect(expired_res == null);
+}
+
+test "cache getCopy lifecycle" {
+    const allocator = std.testing.allocator;
+    const cache = try DnsCache.init(allocator, 10, 5, 50, 60);
+    defer cache.deinit();
+
+    const payload = [_]u8{ 70, 71, 72, 73, 74 };
+    try cache.insert("copy.test:1", &payload, 100);
+
+    var buf: [64]u8 = undefined;
+
+    // 1. Hit test
+    if (cache.getCopy("copy.test:1", &buf)) |res| {
+        switch (res) {
+            .hit => |h| {
+                try std.testing.expectEqual(@as(usize, 5), h.len);
+                try std.testing.expectEqualSlices(u8, &payload, buf[0..h.len]);
+                try std.testing.expectEqualSlices(u8, &payload, res.dataSlice(&buf));
+                try std.testing.expectEqual(@as(usize, 5), res.len());
+            },
+            else => return error.TestExpectedHit,
+        }
+    } else {
+        return error.TestExpectedHit;
+    }
+
+    // 2. Buffer too small
+    var tiny_buf: [3]u8 = undefined;
+    const small_res = cache.getCopy("copy.test:1", &tiny_buf);
+    try std.testing.expect(small_res == null);
+
+    // 3. Stale test
+    const idx = cache.getShardIndex("copy.test:1");
+    const shard = &cache.shards[idx];
+    {
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        const entry = shard.entries.getPtr("copy.test:1").?;
+        const now = nowSeconds();
+        entry.expires_at = now - 2;
+    }
+
+    if (cache.getCopy("copy.test:1", &buf)) |res| {
+        switch (res) {
+            .stale => |s| {
+                try std.testing.expectEqual(@as(usize, 5), s.len);
+                try std.testing.expectEqual(@as(u32, 100), s.original_ttl);
+                try std.testing.expectEqualSlices(u8, &payload, buf[0..s.len]);
+            },
+            else => return error.TestExpectedStale,
+        }
+    } else {
+        return error.TestExpectedStale;
+    }
+
+    // 4. Miss test
+    const miss_res = cache.getCopy("notfound:1", &buf);
+    try std.testing.expect(miss_res == null);
+}
+
+test "cache monotonic clock safety" {
+    const t1 = nowSeconds();
+    try std.testing.expect(t1 > 0);
+
+    const m1 = nowMicros();
+    try std.testing.expect(m1 > 0);
+
+    std.Thread.yield() catch {};
+
+    const t2 = nowSeconds();
+    try std.testing.expect(t2 >= t1);
+
+    const m2 = nowMicros();
+    try std.testing.expect(m2 >= m1);
+}
+
+test "cache TTL clamps and nodata_ttl" {
+    const allocator = std.testing.allocator;
+
+    // cache with min_ttl=10, max_ttl=100, nodata_ttl=30
+    const cache = try DnsCache.initWithClamps(allocator, 100, 60, null, 30, 10, 100);
+    defer cache.deinit();
+
+    const data = [_]u8{ 1, 2, 3 };
+
+    // 1. Lower than min_ttl (5 -> 10)
+    try cache.insert("under:1", &data, 5);
+    {
+        const idx = cache.getShardIndex("under:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("under:1").?;
+        try std.testing.expectEqual(@as(u32, 10), entry.original_ttl);
+    }
+
+    // 2. Higher than max_ttl (500 -> 100)
+    try cache.insert("over:1", &data, 500);
+    {
+        const idx = cache.getShardIndex("over:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("over:1").?;
+        try std.testing.expectEqual(@as(u32, 100), entry.original_ttl);
+    }
+
+    // 3. Within range (50 -> 50)
+    try cache.insert("within:1", &data, 50);
+    {
+        const idx = cache.getShardIndex("within:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("within:1").?;
+        try std.testing.expectEqual(@as(u32, 50), entry.original_ttl);
+    }
+
+    // 4. TTL 0 uses nodata_ttl (30)
+    try cache.insert("zero:1", &data, 0);
+    {
+        const idx = cache.getShardIndex("zero:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("zero:1").?;
+        try std.testing.expectEqual(@as(u32, 30), entry.original_ttl);
+    }
+
+    // 5. Dynamic setMinTtl and setMaxTtl
+    cache.setMinTtl(25);
+    cache.setMaxTtl(40);
+    try cache.insert("dyn_under:1", &data, 15);
+    {
+        const idx = cache.getShardIndex("dyn_under:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("dyn_under:1").?;
+        try std.testing.expectEqual(@as(u32, 25), entry.original_ttl);
+    }
+    try cache.insert("dyn_over:1", &data, 60);
+    {
+        const idx = cache.getShardIndex("dyn_over:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("dyn_over:1").?;
+        try std.testing.expectEqual(@as(u32, 40), entry.original_ttl);
+    }
+
+    // 6. insertNegative uses nodata_ttl clamped by max_ttl (30 <= 40 -> 30)
+    try cache.insertNegative("neg:1", &data);
+    {
+        const idx = cache.getShardIndex("neg:1");
+        const shard = &cache.shards[idx];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        const entry = shard.entries.getPtr("neg:1").?;
+        try std.testing.expectEqual(@as(u32, 30), entry.original_ttl);
+    }
+}
+
+test "cache concurrent read and write safety" {
+    const allocator = std.testing.allocator;
+    const cache = try DnsCache.init(allocator, 32, 5, null, 10);
+    defer cache.deinit();
+
+    const Context = struct {
+        cache: *DnsCache,
+        stop: std.atomic.Value(bool),
+        read_success: std.atomic.Value(usize),
+        write_success: std.atomic.Value(usize),
+    };
+
+    var ctx = Context{
+        .cache = cache,
+        .stop = std.atomic.Value(bool).init(false),
+        .read_success = std.atomic.Value(usize).init(0),
+        .write_success = std.atomic.Value(usize).init(0),
+    };
+
+    const writerFn = struct {
+        fn run(c: *Context) void {
+            var i: usize = 0;
+            var buf: [256]u8 = undefined;
+            while (!c.stop.load(.monotonic) and i < 300) : (i += 1) {
+                const len = 16 + (i % 80);
+                const val: u8 = @intCast((i + 1) % 255);
+                @memset(buf[0..len], val);
+                const key = if (i % 2 == 0) "shared_key_a:1" else "shared_key_b:1";
+                c.cache.insert(key, buf[0..len], 60) catch {};
+                _ = c.write_success.fetchAdd(1, .monotonic);
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run;
+
+    const readerFn = struct {
+        fn run(c: *Context, th_alloc: std.mem.Allocator) void {
+            var buf: [512]u8 = undefined;
+            while (!c.stop.load(.monotonic)) {
+                // Test getCopy
+                if (c.cache.getCopy("shared_key_a:1", &buf)) |res| {
+                    const data = buf[0..res.len()];
+                    if (data.len > 0) {
+                        const expected = data[0];
+                        for (data) |b| {
+                            std.debug.assert(b == expected);
+                        }
+                        _ = c.read_success.fetchAdd(1, .monotonic);
+                    }
+                }
+
+                // Test getCloned
+                if (c.cache.getCloned(th_alloc, "shared_key_b:1") catch null) |res| {
+                    defer res.deinit(th_alloc);
+                    const slice = res.dataSlice();
+                    if (slice.len > 0) {
+                        const expected = slice[0];
+                        for (slice) |b| {
+                            std.debug.assert(b == expected);
+                        }
+                        _ = c.read_success.fetchAdd(1, .monotonic);
+                    }
+                }
+
+                if (c.read_success.load(.monotonic) > 600) break;
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run;
+
+    var writers: [2]std.Thread = undefined;
+    var readers: [2]std.Thread = undefined;
+
+    for (&writers) |*t| {
+        t.* = try std.Thread.spawn(.{}, writerFn, .{&ctx});
+    }
+    for (&readers) |*t| {
+        t.* = try std.Thread.spawn(.{}, readerFn, .{ &ctx, allocator });
+    }
+
+    for (writers) |t| {
+        t.join();
+    }
+    ctx.stop.store(true, .monotonic);
+    for (readers) |t| {
+        t.join();
+    }
+
+    try std.testing.expect(ctx.write_success.load(.monotonic) > 0);
+    try std.testing.expect(ctx.read_success.load(.monotonic) > 0);
+}

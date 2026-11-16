@@ -592,7 +592,7 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
         const msg_len = nlh.len;
         if (msg_len < @sizeOf(linux.nlmsghdr) or offset + msg_len > buffer.len) break;
 
-        const msg_type: u16 = @intFromEnum(nlh.type);
+        const msg_type: u16 = @backingInt(nlh.type);
 
         if (msg_type == RTM_NEWADDR or msg_type == RTM_DELADDR) {
             const ifa_offset = offset + @sizeOf(linux.nlmsghdr);
@@ -614,7 +614,7 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
                     if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
 
                     const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
-                    const rta_type = @intFromEnum(rta.type.addr);
+                    const rta_type = @backingInt(rta.type.addr);
 
                     // IFA_ADDRESS = 1, IFA_LOCAL = 2, IFA_LABEL = 3, IFA_FLAGS = 8
                     if (rta_type == 1 or rta_type == 2) {
@@ -705,7 +705,7 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
                     if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
 
                     const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
-                    const rta_type = @intFromEnum(rta.type.link);
+                    const rta_type = @backingInt(rta.type.link);
 
                     // IFLA_IFNAME = 3
                     if (rta_type == 3 and payload.len > 0) {
@@ -747,7 +747,7 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
                     if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
 
                     const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
-                    const rta_type: u16 = @intFromEnum(rta.type.link);
+                    const rta_type: u16 = @backingInt(rta.type.link);
 
                     // RTA_OIF = 4, RTA_PREFSRC = 7
                     if (rta_type == 4 and payload.len >= 4) {
@@ -836,7 +836,7 @@ test "Netlink buffer parsing for AddressAdded" {
     var buf: [128]u8 align(4) = std.mem.zeroes([128]u8);
     const nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&buf[0]));
     nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg) + 8 + 8; // nlmsghdr + ifaddrmsg + rta(addr) + rta(ifname)
-    nlh.type = @enumFromInt(RTM_NEWADDR);
+    nlh.type = @fromBackingInt(@intCast(RTM_NEWADDR));
     nlh.flags = 0;
     nlh.seq = 1;
     nlh.pid = 0;
@@ -852,7 +852,7 @@ test "Netlink buffer parsing for AddressAdded" {
     // rta IFA_LOCAL (2)
     const rta_addr: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
     rta_addr.len = 4 + 4; // rtattr header (4 bytes) + 4 bytes IPv4
-    rta_addr.type = .{ .addr = @enumFromInt(2) }; // IFA_LOCAL
+    rta_addr.type = .{ .addr = @fromBackingInt(@intCast(2)) }; // IFA_LOCAL
     buf[off + 4] = 192;
     buf[off + 5] = 168;
     buf[off + 6] = 10;
@@ -862,7 +862,7 @@ test "Netlink buffer parsing for AddressAdded" {
     // rta IFA_LABEL (3)
     const rta_label: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
     rta_label.len = 4 + 4; // rtattr header (4 bytes) + "eth0"
-    rta_label.type = .{ .addr = @enumFromInt(3) }; // IFA_LABEL
+    rta_label.type = .{ .addr = @fromBackingInt(@intCast(3)) }; // IFA_LABEL
     @memcpy(buf[off + 4 .. off + 8], "eth0");
 
     parseNetlinkBuffer(buf[0..nlh.len], &watcher);
@@ -893,7 +893,7 @@ test "APIPA address is ignored by parser" {
     var buf: [128]u8 align(4) = std.mem.zeroes([128]u8);
     const nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&buf[0]));
     nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg) + 8;
-    nlh.type = @enumFromInt(RTM_NEWADDR);
+    nlh.type = @fromBackingInt(@intCast(RTM_NEWADDR));
 
     const ifa: *ifaddrmsg = @ptrCast(@alignCast(&buf[@sizeOf(linux.nlmsghdr)]));
     ifa.ifa_family = linux.AF.INET;
@@ -902,7 +902,7 @@ test "APIPA address is ignored by parser" {
     const off = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg);
     const rta_addr: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
     rta_addr.len = 8;
-    rta_addr.type = .{ .addr = @enumFromInt(1) }; // IFA_ADDRESS
+    rta_addr.type = .{ .addr = @fromBackingInt(@intCast(1)) }; // IFA_ADDRESS
     buf[off + 4] = 169;
     buf[off + 5] = 254;
     buf[off + 6] = 1;

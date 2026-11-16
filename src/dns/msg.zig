@@ -63,62 +63,50 @@ pub const DnsView = struct {
         return DnsView{ .bytes = bytes };
     }
 
-    
     pub fn getId(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[0..2], .big);
     }
 
-    
     pub fn getFlags(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[2..4], .big);
     }
 
-    
     pub fn isQr(self: DnsView) bool {
         return (self.bytes[2] & 0x80) != 0;
     }
 
-    
     pub fn getOpcode(self: DnsView) u4 {
         return @intCast((self.bytes[2] >> 3) & 0x0F);
     }
 
-    
     pub fn isAa(self: DnsView) bool {
         return (self.bytes[2] & 0x04) != 0;
     }
 
-    
     pub fn isTc(self: DnsView) bool {
         return (self.bytes[2] & 0x02) != 0;
     }
 
-    
     pub fn isRd(self: DnsView) bool {
         return (self.bytes[2] & 0x01) != 0;
     }
 
-    
     pub fn isRa(self: DnsView) bool {
         return (self.bytes[3] & 0x80) != 0;
     }
 
-    
     pub fn getZ(self: DnsView) u3 {
         return @intCast((self.bytes[3] >> 4) & 0x07);
     }
 
-    
     pub fn isAd(self: DnsView) bool {
         return (self.bytes[3] & 0x20) != 0;
     }
 
-    
     pub fn isCd(self: DnsView) bool {
         return (self.bytes[3] & 0x10) != 0;
     }
 
-    
     pub fn getRcode(self: DnsView) u4 {
         return @intCast(self.bytes[3] & 0x0F);
     }
@@ -135,32 +123,26 @@ pub const DnsView = struct {
         };
     }
 
-    
     pub fn getQdCount(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[4..6], .big);
     }
 
-    
     pub fn getAnCount(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[6..8], .big);
     }
 
-    
     pub fn getNsCount(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[8..10], .big);
     }
 
-    
     pub fn getArCount(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[10..12], .big);
     }
 
-    
     pub fn isGood(self: DnsView) bool {
         return self.isCacheable();
     }
 
-    
     pub fn isCacheable(self: DnsView) bool {
         const qr = self.isQr();
         const tc = self.isTc();
@@ -168,19 +150,17 @@ pub const DnsView = struct {
         return qr and !tc and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN);
     }
 
-    
     pub fn isAcceptableUpstreamResponse(self: DnsView) bool {
         const qr = self.isQr();
         const rcode = self.getRcode();
         return qr and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN);
     }
 
-    
     pub fn isTruncated(self: DnsView) bool {
         return self.isTc();
     }
 };
-    pub inline fn qtypeToStr(qtype: u16) []const u8 {
+pub inline fn qtypeToStr(qtype: u16) []const u8 {
     return switch (qtype) {
         TYPE_A => "A",
         TYPE_NS => "NS",

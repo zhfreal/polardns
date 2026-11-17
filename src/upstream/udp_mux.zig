@@ -3,6 +3,7 @@
 const std = @import("std");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
+const dns = @import("../dns.zig");
 const net = utils.net;
 const linux = std.os.linux;
 
@@ -13,15 +14,69 @@ pub const MAX_UDP_PAYLOAD_SIZE: usize = 4096;
 pub const PendingQuery = struct {
     id: u16,
     addr: net.IpAddress,
+    allocator: std.mem.Allocator,
     resp: ?[]u8 = null,
     done: std.atomic.Value(bool) = .init(false),
     eventfd: std.posix.system.fd_t,
+    ref_count: std.atomic.Value(usize) = .init(1),
+    has_question: bool = false,
+    qtype: u16 = 0,
+    qname_buf: [256]u8 = undefined,
+    qname_len: u8 = 0,
+
+    pub fn release(self: *PendingQuery) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            _ = std.posix.system.close(self.eventfd);
+            if (self.resp) |r| self.allocator.free(r);
+            self.allocator.destroy(self);
+        }
+    }
+};
+
+pub const MuxKey = struct {
+    ip: [16]u8,
+    port: u16,
+    id: u16,
+    is_v6: bool,
+
+    pub fn init(addr: net.IpAddress, id: u16) MuxKey {
+        switch (addr) {
+            .ip4 => |v4| {
+                var ip = std.mem.zeroes([16]u8);
+                @memcpy(ip[0..4], &v4.bytes);
+                return .{ .ip = ip, .port = v4.port, .id = id, .is_v6 = false };
+            },
+            .ip6 => |v6| {
+                // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 on dual-stack sockets
+                if (std.mem.eql(u8, v6.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF })) {
+                    var ip = std.mem.zeroes([16]u8);
+                    @memcpy(ip[0..4], v6.bytes[12..16]);
+                    return .{ .ip = ip, .port = v6.port, .id = id, .is_v6 = false };
+                }
+                return .{ .ip = v6.bytes, .port = v6.port, .id = id, .is_v6 = true };
+            },
+        }
+    }
 };
 
 pub const Shard = struct {
     lock: timer.SpinLock = .{},
-    map: std.AutoHashMapUnmanaged(u16, *PendingQuery) = .empty,
+    map: std.AutoHashMapUnmanaged(MuxKey, *PendingQuery) = .empty,
 };
+
+/// Compare two IP addresses for equality (matching family, IP bytes, and port).
+pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
+    switch (a) {
+        .ip4 => |a_v4| switch (b) {
+            .ip4 => |b_v4| return a_v4.port == b_v4.port and std.mem.eql(u8, &a_v4.bytes, &b_v4.bytes),
+            .ip6 => return false,
+        },
+        .ip6 => |a_v6| switch (b) {
+            .ip6 => |b_v6| return a_v6.port == b_v6.port and std.mem.eql(u8, &a_v6.bytes, &b_v6.bytes),
+            .ip4 => return false,
+        },
+    }
+}
 
 /// Outbound UDP Multiplexer for PolarDNS.
 /// Reuses a single non-blocking socket to transmit thousands of concurrent
@@ -120,9 +175,7 @@ pub const UdpMultiplexer = struct {
             var it = shard.map.iterator();
             while (it.next()) |entry| {
                 const q = entry.value_ptr.*;
-                if (q.resp) |r| self.allocator.free(r);
-                _ = std.posix.system.close(q.eventfd);
-                self.allocator.destroy(q);
+                q.release();
             }
             shard.map.deinit(self.allocator);
             shard.lock.unlock();
@@ -176,19 +229,43 @@ pub const UdpMultiplexer = struct {
                     const id = (@as(u16, buf[0]) << 8) | @as(u16, buf[1]);
                     const shard_idx = id & MUX_SHARD_MASK;
 
+                    const src_addr = utils.fromSockaddr(&src_sa.any) orelse continue;
+                    const key = MuxKey.init(src_addr, id);
+
                     const shard = &self.shards[shard_idx];
                     shard.lock.lock();
-                    const pending_opt = shard.map.get(id);
-                    if (pending_opt) |q| {
-                        // Deliver response
-                        _ = shard.map.remove(id);
+                    if (shard.map.get(key)) |q| {
+                        // Validate Question (QNAME and QTYPE)
+                        if (q.has_question) {
+                            var resp_qname_buf: [256]u8 = undefined;
+                            const resp_q = dns.parser.parseQuestion(buf[0..len], &resp_qname_buf);
+                            if (resp_q == null) {
+                                // Invalid packet without question when question expected: drop packet
+                                shard.lock.unlock();
+                                continue;
+                            }
+                            if (resp_q.?.qtype != q.qtype) {
+                                shard.lock.unlock();
+                                continue;
+                            }
+                            const expected_qname = q.qname_buf[0..q.qname_len];
+                            if (!std.ascii.eqlIgnoreCase(resp_q.?.qname, expected_qname)) {
+                                shard.lock.unlock();
+                                continue;
+                            }
+                        }
+
+                        _ = shard.map.remove(key);
                         shard.lock.unlock();
 
-                        q.resp = self.allocator.dupe(u8, buf[0..len]) catch null;
+                        q.resp = q.allocator.dupe(u8, buf[0..len]) catch null;
                         q.done.store(true, .release);
 
                         const wake: u64 = 1;
                         _ = std.posix.system.write(q.eventfd, std.mem.asBytes(&wake).ptr, 8);
+
+                        // receiverLoop is done with its reference
+                        q.release();
                     } else {
                         shard.lock.unlock();
                     }
@@ -211,32 +288,67 @@ pub const UdpMultiplexer = struct {
         const ev_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (std.posix.errno(ev_rc) != .SUCCESS) return error.EventFdCreateFailed;
         const eventfd: std.posix.system.fd_t = @intCast(ev_rc);
-        defer _ = std.posix.system.close(eventfd);
+        var eventfd_owned = false;
+        errdefer if (!eventfd_owned) {
+            _ = std.posix.system.close(eventfd);
+        };
 
         const pending = try allocator.create(PendingQuery);
-        errdefer allocator.destroy(pending);
+        errdefer if (!eventfd_owned) {
+            allocator.destroy(pending);
+        };
 
-        // Find an unused transaction ID slot
+        var parsed_qname_buf: [256]u8 = undefined;
+        var has_question = false;
+        var qtype: u16 = 0;
+        var qname_buf: [256]u8 = undefined;
+        var qname_len: u8 = 0;
+
+        if (dns.parser.parseQuestion(query, &parsed_qname_buf)) |q_info| {
+            has_question = true;
+            qtype = q_info.qtype;
+            const copy_len = @min(q_info.qname.len, 255);
+            @memcpy(qname_buf[0..copy_len], q_info.qname[0..copy_len]);
+            for (qname_buf[0..copy_len]) |*b| {
+                b.* = std.ascii.toLower(b.*);
+            }
+            qname_len = @intCast(copy_len);
+        }
+
+        // Find an unused transaction ID slot scoped by destination (addr, port)
         var selected_id: ?u16 = null;
+        var selected_key: MuxKey = undefined;
         var attempts: usize = 0;
 
         while (attempts < 65536) : (attempts += 1) {
             const candidate = self.next_id.fetchAdd(1, .monotonic);
             const shard_idx = candidate & MUX_SHARD_MASK;
             const shard = &self.shards[shard_idx];
+            const key = MuxKey.init(dest_addr, candidate);
 
             shard.lock.lock();
-            if (!shard.map.contains(candidate)) {
+            if (!shard.map.contains(key)) {
                 pending.* = .{
                     .id = candidate,
                     .addr = dest_addr,
+                    .allocator = allocator,
                     .resp = null,
                     .done = .init(false),
                     .eventfd = eventfd,
+                    .ref_count = .init(2),
+                    .has_question = has_question,
+                    .qtype = qtype,
+                    .qname_buf = qname_buf,
+                    .qname_len = qname_len,
                 };
-                try shard.map.put(self.allocator, candidate, pending);
+                shard.map.put(self.allocator, key, pending) catch |err| {
+                    shard.lock.unlock();
+                    return err;
+                };
                 shard.lock.unlock();
+                eventfd_owned = true;
                 selected_id = candidate;
+                selected_key = key;
                 break;
             }
             shard.lock.unlock();
@@ -246,37 +358,25 @@ pub const UdpMultiplexer = struct {
 
         // Cleanup guard ensures slot removal if query times out or fails
         const Guard = struct {
-            mux: *UdpMultiplexer,
-            id: u16,
-            active: bool,
-            pending: *PendingQuery,
-
+            active: bool = true,
             pub fn disarm(g: *@This()) void {
                 g.active = false;
             }
-
-            pub fn cleanup(g: *@This()) void {
-                if (!g.active) return;
-                const shard_idx = g.id & MUX_SHARD_MASK;
-                const shard = &g.mux.shards[shard_idx];
-                shard.lock.lock();
-                _ = shard.map.remove(g.id);
-                shard.lock.unlock();
-            }
         };
 
-        var guard = Guard{
-            .mux = self,
-            .id = id,
-            .active = true,
-            .pending = pending,
-        };
+        var guard = Guard{};
         defer {
-            guard.cleanup();
-            if (pending.resp) |r| {
-                if (guard.active) allocator.free(r);
+            if (guard.active) {
+                const shard_idx = id & MUX_SHARD_MASK;
+                const shard = &self.shards[shard_idx];
+                shard.lock.lock();
+                const removed = shard.map.fetchRemove(selected_key);
+                shard.lock.unlock();
+                if (removed) |kv| {
+                    kv.value.release();
+                }
             }
-            allocator.destroy(pending);
+            pending.release();
         }
 
         // Prepare packet buffer with rewritten transaction ID
@@ -309,17 +409,33 @@ pub const UdpMultiplexer = struct {
         );
         if (std.posix.errno(send_rc) != .SUCCESS) return null;
 
-        // Await response or timeout
-        var pfd = [_]std.posix.pollfd{
-            .{ .fd = eventfd, .events = std.posix.POLL.IN, .revents = 0 },
-        };
+        // Await response or overall deadline
+        const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        while (true) {
+            const now = timer.nowMs();
+            const rem = deadline_ms - now;
+            if (rem <= 0) break;
 
-        const poll_res = try std.posix.poll(&pfd, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-        if (poll_res > 0 and pending.done.load(.acquire)) {
-            guard.disarm();
-            const resp = pending.resp;
-            pending.resp = null;
-            return resp;
+            var pfd = [_]std.posix.pollfd{
+                .{ .fd = eventfd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const poll_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            if (poll_res > 0 and pending.done.load(.acquire)) {
+                guard.disarm();
+                const resp = pending.resp;
+                pending.resp = null;
+                if (resp) |r| {
+                    if (r.len >= 2) {
+                        r[0] = query[0];
+                        r[1] = query[1];
+                    }
+                }
+                return resp;
+            }
+            if (poll_res == 0) break;
         }
 
         return null;
@@ -397,8 +513,8 @@ test "udp_mux: query transmission and loopback loop" {
     defer allocator.free(resp.?);
 
     try std.testing.expectEqual(dummy_dns_query.len, resp.?.len);
-    // Payload after ID should match
-    try std.testing.expectEqualSlices(u8, dummy_dns_query[2..], resp.?[2..]);
+    // Original transaction ID is restored and payload after ID matches
+    try std.testing.expectEqualSlices(u8, &dummy_dns_query, resp.?);
 }
 
 test "udp_mux: query timeout handling" {
@@ -417,4 +533,166 @@ test "udp_mux: query timeout handling" {
     const dummy_query = [_]u8{ 0xaa, 0xbb, 0x00, 0x00 };
     const resp = try mux.sendQuery(blackhole_addr, &dummy_query, 20, allocator);
     try std.testing.expect(resp == null);
+}
+
+test "udp_mux: ipAddressEql unit tests" {
+    const a1 = net.IpAddress{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 53 } };
+    const a2 = net.IpAddress{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 53 } };
+    const a3 = net.IpAddress{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 5353 } };
+    const a4 = net.IpAddress{ .ip4 = .{ .bytes = .{ 8, 8, 8, 8 }, .port = 53 } };
+
+    try std.testing.expect(ipAddressEql(a1, a2));
+    try std.testing.expect(!ipAddressEql(a1, a3));
+    try std.testing.expect(!ipAddressEql(a1, a4));
+
+    const v6_1 = net.IpAddress{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 53, .flow = 0, .interface = .none } };
+    const v6_2 = net.IpAddress{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, .port = 53, .flow = 0, .interface = .none } };
+    const v6_3 = net.IpAddress{ .ip6 = .{ .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 }, .port = 53, .flow = 0, .interface = .none } };
+
+    try std.testing.expect(ipAddressEql(v6_1, v6_2));
+    try std.testing.expect(!ipAddressEql(v6_1, v6_3));
+    try std.testing.expect(!ipAddressEql(a1, v6_1));
+}
+
+test "udp_mux: spoofed response with mismatched sender address is dropped" {
+    const allocator = std.testing.allocator;
+
+    // 1. Create a rogue UDP socket that will try to inject a spoofed answer
+    const rogue_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(std.posix.errno(rogue_rc) == .SUCCESS);
+    const rogue_fd: std.posix.system.fd_t = @intCast(rogue_rc);
+    defer _ = std.posix.system.close(rogue_fd);
+
+    var sa_in = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.posix.setsockopt(rogue_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = std.posix.system.bind(rogue_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
+    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+
+    // 2. Start UdpMultiplexer
+    const mux = try UdpMultiplexer.init(allocator, false, 65536, null);
+    defer mux.deinit();
+
+    // Query destination is set to an address different from rogue_fd (192.0.2.1:5353)
+    const expected_target = net.IpAddress{
+        .ip4 = .{
+            .bytes = .{ 192, 0, 2, 1 },
+            .port = 5353,
+        },
+    };
+
+    // 3. Sender thread simulates a rogue third-party sending an unsolicited response to the multiplexer port
+    var mux_sa: std.posix.sockaddr.in = undefined;
+    var mux_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    _ = std.posix.system.getsockname(mux.fd, @as(*std.posix.sockaddr, @ptrCast(&mux_sa)), &mux_len);
+
+    const Spoofer = struct {
+        fn run(r_fd: std.posix.system.fd_t, dest: std.posix.sockaddr.in, m: *UdpMultiplexer) void {
+            // Sleep briefly to allow sendQuery to register pending ID
+            var req = std.posix.timespec{ .sec = 0, .nsec = 10_000_000 };
+            _ = std.posix.system.nanosleep(&req, null);
+
+            // Fetch the assigned ID from next_id - 1
+            const id = m.next_id.load(.monotonic) -% 1;
+            var spoofed_pkt = [_]u8{ @truncate(id >> 8), @truncate(id & 0xFF), 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0 };
+            _ = std.posix.system.sendto(r_fd, &spoofed_pkt, spoofed_pkt.len, 0, @as(*const std.posix.sockaddr, @ptrCast(&dest)), @sizeOf(std.posix.sockaddr.in));
+        }
+    };
+
+    const spoofer_thread = try std.Thread.spawn(.{}, Spoofer.run, .{ rogue_fd, mux_sa, mux });
+    defer spoofer_thread.join();
+
+    const dummy_dns_query = [_]u8{ 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    // sendQuery should reject the spoofed packet from rogue_fd and timeout
+    const resp = try mux.sendQuery(expected_target, &dummy_dns_query, 50, allocator);
+    try std.testing.expect(resp == null);
+}
+
+test "udp_mux: mismatched question QNAME or QTYPE responses are dropped" {
+    const allocator = std.testing.allocator;
+
+    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
+    defer _ = std.posix.system.close(server_fd);
+
+    var sa_in = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
+    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+
+    var bound_sa: std.posix.sockaddr.in = undefined;
+    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    const server_port = std.mem.bigToNative(u16, bound_sa.port);
+
+    const target_addr = net.IpAddress{
+        .ip4 = .{
+            .bytes = .{ 127, 0, 0, 1 },
+            .port = server_port,
+        },
+    };
+
+    const mux = try UdpMultiplexer.init(allocator, false, 65536, null);
+    defer mux.deinit();
+
+    // Responder thread responds with question for a DIFFERENT domain ("other.com" instead of "example.com")
+    const MismatchResponder = struct {
+        fn run(fd: std.posix.system.fd_t) void {
+            var buf: [512]u8 = undefined;
+            var client_sa: utils.SockAddr = undefined;
+            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+
+            const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+            if (std.posix.errno(n) != .SUCCESS) return;
+
+            // Craft response with same ID, but question name = "other.com" (5 'o' 't' 'h' 'e' 'r' 3 'c' 'o' 'm' 0)
+            const id_high = buf[0];
+            const id_low = buf[1];
+            const resp_bad_qname = [_]u8{
+                id_high, id_low, 0x81, 0x80, // flags
+                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 1 question, 0 answers
+                5, 'o', 't', 'h', 'e', 'r', 3, 'c', 'o', 'm', 0, // QNAME = other.com
+                0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
+            };
+
+            _ = std.posix.system.sendto(fd, &resp_bad_qname, resp_bad_qname.len, 0, &client_sa.any, client_len);
+        }
+    };
+
+    const resp_thread = try std.Thread.spawn(.{}, MismatchResponder.run, .{server_fd});
+    defer resp_thread.join();
+
+    // Query for example.com
+    var query_buf: [128]u8 = undefined;
+    const query = dns.builder.buildQuery("example.com", 1, 0x1234, &query_buf).?;
+
+    // sendQuery should drop the mismatched packet and return null on timeout
+    const res = try mux.sendQuery(target_addr, query, 50, allocator);
+    try std.testing.expect(res == null);
+}
+
+test "udp_mux: MuxKey isolates pending IDs per destination (ip, port)" {
+    const a1 = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5353 } };
+    const a2 = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 5354 } };
+    const v6_mapped = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1 },
+        .port = 5353,
+        .flow = 0,
+        .interface = .none,
+    } };
+
+    const k1 = MuxKey.init(a1, 0x1234);
+    const k2 = MuxKey.init(a2, 0x1234);
+    const k_mapped = MuxKey.init(v6_mapped, 0x1234);
+
+    try std.testing.expect(!std.meta.eql(k1, k2));
+    try std.testing.expect(std.meta.eql(k1, k_mapped));
 }

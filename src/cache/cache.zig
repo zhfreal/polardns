@@ -490,62 +490,125 @@ pub const DnsCache = struct {
         try self.insert(key, data, self.nodata_ttl);
     }
 
+    pub fn insertRestored(self: *DnsCache, key: CacheKey, data: []const u8, rem_ttl: i64, original_ttl: u32) !void {
+        if (self.max_size == 0) return;
+
+        const now = nowSeconds();
+        const expires_at = now + rem_ttl;
+
+        const idx = self.getShardIndex(key);
+        const shard = &self.shards[idx];
+
+        shard.lock.lock();
+        defer shard.lock.unlock();
+
+        if (shard.entries.getPtr(key)) |entry| {
+            if (entry.data.len != data.len) {
+                shard.allocator.free(entry.data);
+                entry.data = try shard.allocator.dupe(u8, data);
+            } else {
+                @memcpy(entry.data, data);
+            }
+            entry.expires_at = expires_at;
+            entry.original_ttl = original_ttl;
+            entry.last_accessed.store(now, .monotonic);
+            return;
+        }
+
+        if (shard.entries.count() >= self.shard_max_size) {
+            evictShard(shard, self.shard_max_size, now, self.stale_sec);
+        }
+
+        const owned_key = try shard.allocator.dupe(u8, key);
+        errdefer shard.allocator.free(owned_key);
+
+        const owned_data = try shard.allocator.dupe(u8, data);
+        errdefer shard.allocator.free(owned_data);
+
+        try shard.entries.put(owned_key, .{
+            .data = owned_data,
+            .key = owned_key,
+            .expires_at = expires_at,
+            .original_ttl = original_ttl,
+            .last_accessed = std.atomic.Value(i64).init(now),
+        });
+    }
+
     fn evictShard(shard: *CacheShard, max_size: usize, now: i64, stale_sec: i32) void {
-        // Pass 1: Remove expired entries
-        var keys_to_remove: [128][]const u8 = undefined;
-        var remove_count: usize = 0;
+        // Pass 1: Remove all expired entries (batch loop avoids fixed cap & OOM failure)
+        var keys_to_remove: [256][]const u8 = undefined;
+        while (true) {
+            var remove_count: usize = 0;
+            var it = shard.entries.iterator();
+            while (it.next()) |entry| {
+                const stale_until = if (stale_sec > 0)
+                    entry.value_ptr.expires_at + stale_sec
+                else
+                    entry.value_ptr.expires_at;
 
-        var it = shard.entries.iterator();
-        while (it.next()) |entry| {
-            const stale_until = if (stale_sec > 0)
-                entry.value_ptr.expires_at + stale_sec
-            else
-                entry.value_ptr.expires_at;
-
-            if (stale_until <= now) {
-                if (remove_count < keys_to_remove.len) {
+                if (stale_until <= now) {
                     keys_to_remove[remove_count] = entry.key_ptr.*;
                     remove_count += 1;
+                    if (remove_count == keys_to_remove.len) break;
                 }
             }
-        }
 
-        for (keys_to_remove[0..remove_count]) |k| {
-            if (shard.entries.fetchRemove(k)) |kv| {
-                shard.allocator.free(kv.value.key);
-                shard.allocator.free(kv.value.data);
+            if (remove_count == 0) break;
+            for (keys_to_remove[0..remove_count]) |k| {
+                if (shard.entries.fetchRemove(k)) |kv| {
+                    shard.allocator.free(kv.value.key);
+                    shard.allocator.free(kv.value.data);
+                }
             }
+            if (remove_count < keys_to_remove.len) break;
         }
 
-        // Pass 2: LRU capacity eviction if still full
+        // Pass 2: Capacity eviction by earliest stale_until if still full
         if (shard.entries.count() >= max_size and max_size > 0) {
             const target = max_size * 3 / 4;
             const to_remove = shard.entries.count() - target;
 
             const Item = struct {
                 key: []const u8,
-                last_accessed: i64,
+                stale_until: i64,
             };
 
-            var items_buf: [256]Item = undefined;
-            var item_count: usize = 0;
+            const count = shard.entries.count();
+            var stack_buf: [256]Item = undefined;
+            var allocated_items: ?[]Item = null;
+            defer if (allocated_items) |s| shard.allocator.free(s);
 
+            const items: []Item = if (count > stack_buf.len) blk: {
+                if (shard.allocator.alloc(Item, count)) |s| {
+                    allocated_items = s;
+                    break :blk s;
+                } else |_| {
+                    break :blk &stack_buf;
+                }
+            } else
+                &stack_buf;
+
+            var item_count: usize = 0;
             var it2 = shard.entries.iterator();
             while (it2.next()) |entry| {
-                if (item_count < items_buf.len) {
-                    items_buf[item_count] = .{
+                if (item_count < items.len) {
+                    const stale_until = if (stale_sec > 0)
+                        entry.value_ptr.expires_at + stale_sec
+                    else
+                        entry.value_ptr.expires_at;
+                    items[item_count] = .{
                         .key = entry.key_ptr.*,
-                        .last_accessed = entry.value_ptr.last_accessed.load(.monotonic),
+                        .stale_until = stale_until,
                     };
                     item_count += 1;
                 }
             }
 
-            // Sort items ascending by last_accessed (least recently used first)
-            const slice = items_buf[0..item_count];
+            // Sort items ascending by stale_until (earliest expiration first)
+            const slice = items[0..item_count];
             std.mem.sort(Item, slice, {}, struct {
                 fn lessThan(_: void, a: Item, b: Item) bool {
-                    return a.last_accessed < b.last_accessed;
+                    return a.stale_until < b.stale_until;
                 }
             }.lessThan);
 
@@ -556,6 +619,24 @@ pub const DnsCache = struct {
                     shard.allocator.free(kv.value.data);
                 }
             }
+        }
+
+        // Shrink shard map capacity when utilization drops below 25% above CACHE_SHRINK_MIN_CAPACITY
+        const current_len = shard.entries.count();
+        const current_cap = shard.entries.capacity();
+        if (current_len == 0 and current_cap > 0) {
+            shard.entries.clearAndFree();
+        } else if (current_cap > CACHE_SHRINK_MIN_CAPACITY and current_len * 4 < current_cap) {
+            const target_capacity = @max(current_len + current_len / 4, CACHE_SHRINK_TRIGGER_CAPACITY);
+            var new_map = std.StringHashMap(CacheEntry).init(shard.allocator);
+            if (new_map.ensureTotalCapacity(@intCast(target_capacity))) |_| {
+                var shrink_it = shard.entries.iterator();
+                while (shrink_it.next()) |entry| {
+                    new_map.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+                }
+                shard.entries.deinit();
+                shard.entries = new_map;
+            } else |_| {}
         }
     }
 
@@ -635,11 +716,14 @@ pub const DnsCache = struct {
     }
 
     pub fn saveToDb(self: *DnsCache, path: []const u8) !void {
-        var tmp_path_buf: [512]u8 = undefined;
-        const tmp_path = try std.fmt.bufPrint(&tmp_path_buf, "{s}.tmp", .{path});
+        try makePath(path);
+
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
+        defer self.allocator.free(tmp_path);
 
         const fd = try fileCreate(tmp_path);
-        defer fileClose(fd);
+        var open_fd: ?i32 = fd;
+        defer if (open_fd) |f| fileClose(f);
 
         // Header: Magic "CDNSCACH", Version 1 (be), Count 0 (placeholder)
         var hdr: [16]u8 = undefined;
@@ -706,6 +790,8 @@ pub const DnsCache = struct {
         try fileWriteAll(fd, &count_buf);
 
         fileClose(fd);
+        open_fd = null;
+
         try fileRename(tmp_path, path);
     }
 
@@ -729,7 +815,8 @@ pub const DnsCache = struct {
         const count = std.mem.readInt(u32, &count_buf, .big);
 
         var key_buf: [1024]u8 = undefined;
-        var data_buf: [4096]u8 = undefined;
+        const data_buf = try self.allocator.alloc(u8, 65535);
+        defer self.allocator.free(data_buf);
 
         var i: u32 = 0;
         while (i < count) : (i += 1) {
@@ -763,11 +850,40 @@ pub const DnsCache = struct {
 
             if (rem_stale <= 0) continue;
 
-            const ttl: u32 = if (rem_ttl > 0) @intCast(rem_ttl) else 1;
-            self.insert(key, data, if (original_ttl > 0) original_ttl else ttl) catch continue;
+            self.insertRestored(key, data, rem_ttl, original_ttl) catch continue;
         }
     }
 };
+
+pub fn makePath(path: []const u8) !void {
+    if (path.len == 0) return;
+    const dir_path = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx|
+        path[0..idx]
+    else
+        return;
+
+    if (dir_path.len == 0) return;
+
+    var buf: [512:0]u8 = undefined;
+    if (dir_path.len >= buf.len) return error.NameTooLong;
+
+    var i: usize = 0;
+    while (i < dir_path.len) {
+        while (i < dir_path.len and dir_path[i] == '/') : (i += 1) {}
+        while (i < dir_path.len and dir_path[i] != '/') : (i += 1) {}
+        if (i == 0) continue;
+
+        const sub = dir_path[0..i];
+        @memcpy(buf[0..sub.len], sub);
+        buf[sub.len] = 0;
+
+        const rc = std.os.linux.mkdir(&buf, 0o755);
+        const err = std.os.linux.errno(rc);
+        if (err != .SUCCESS and err != .EXIST) {
+            return error.SystemResources;
+        }
+    }
+}
 
 fn fileCreate(path: []const u8) !i32 {
     var path_z: [512:0]u8 = undefined;
@@ -1356,4 +1472,194 @@ test "cache concurrent read and write safety" {
 
     try std.testing.expect(ctx.write_success.load(.monotonic) > 0);
     try std.testing.expect(ctx.read_success.load(.monotonic) > 0);
+}
+
+test "cache persistence rem_ttl preservation across save and load" {
+    const allocator = std.testing.allocator;
+    const db_path = "/tmp/test_polardns_rem_ttl.db";
+    defer fileDelete(db_path);
+
+    const cache1 = try DnsCache.init(allocator, 100, 60, null, 60);
+    defer cache1.deinit();
+
+    const data = [_]u8{ 1, 2, 3, 4 };
+    try cache1.insert("remttl.test:1", &data, 200);
+
+    // Fast-forward / adjust entry times:
+    // original_ttl was 200, simulate remaining TTL = 45s
+    const now1 = nowSeconds();
+    {
+        const idx = cache1.getShardIndex("remttl.test:1");
+        const shard = &cache1.shards[idx];
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        const entry = shard.entries.getPtr("remttl.test:1").?;
+        entry.expires_at = now1 + 45;
+        entry.original_ttl = 200;
+    }
+
+    try cache1.saveToDb(db_path);
+
+    const cache2 = try DnsCache.init(allocator, 100, 60, null, 60);
+    defer cache2.deinit();
+
+    try cache2.loadFromDb(db_path);
+
+    const idx2 = cache2.getShardIndex("remttl.test:1");
+    const shard2 = &cache2.shards[idx2];
+    shard2.lock.lockShared();
+    defer shard2.lock.unlockShared();
+
+    const entry2 = shard2.entries.getPtr("remttl.test:1");
+    try std.testing.expect(entry2 != null);
+    const e = entry2.?;
+
+    // Original TTL must be preserved as 200
+    try std.testing.expectEqual(@as(u32, 200), e.original_ttl);
+
+    // Remaining TTL must be preserved (45s +/- 2s for runtime)
+    const now2 = nowSeconds();
+    const rem = e.expires_at - now2;
+    try std.testing.expect(rem >= 43 and rem <= 47);
+}
+
+test "cache saveToDb creates missing parent directories with makePath" {
+    const allocator = std.testing.allocator;
+    const deep_dir = "/tmp/polardns_deep_test_dir/nested/sub";
+    const deep_db = "/tmp/polardns_deep_test_dir/nested/sub/cache.db";
+    defer {
+        fileDelete(deep_db);
+        var p1: [512:0]u8 = undefined;
+        @memcpy(p1[0..deep_dir.len], deep_dir);
+        p1[deep_dir.len] = 0;
+        _ = std.os.linux.rmdir(&p1);
+
+        const p2_str = "/tmp/polardns_deep_test_dir/nested";
+        var p2: [512:0]u8 = undefined;
+        @memcpy(p2[0..p2_str.len], p2_str);
+        p2[p2_str.len] = 0;
+        _ = std.os.linux.rmdir(&p2);
+
+        const p3_str = "/tmp/polardns_deep_test_dir";
+        var p3: [512:0]u8 = undefined;
+        @memcpy(p3[0..p3_str.len], p3_str);
+        p3[p3_str.len] = 0;
+        _ = std.os.linux.rmdir(&p3);
+    }
+
+    const cache = try DnsCache.init(allocator, 10, 60, null, 60);
+    defer cache.deinit();
+
+    const data = [_]u8{ 99, 88 };
+    try cache.insert("parentdir.test:1", &data, 60);
+
+    // Should create missing parent directories and save successfully
+    try cache.saveToDb(deep_db);
+
+    const cache2 = try DnsCache.init(allocator, 10, 60, null, 60);
+    defer cache2.deinit();
+    try cache2.loadFromDb(deep_db);
+
+    switch (cache2.get("parentdir.test:1")) {
+        .hit => |h| try std.testing.expectEqualSlices(u8, &data, h.data),
+        else => return error.TestExpectedHit,
+    }
+}
+
+test "cache evictShard removes >128 expired entries and capacity evicts earliest stale_until" {
+    const allocator = std.testing.allocator;
+    // 1 shard (max_size = 1 -> shard_max_size = 1, wait: use max_size = 64 -> 64 shards, or test 1 shard directly? Wait: DnsCache.init has num_shards = next_power_of_two(max_size) clamped 1..64! If max_size = 1, shard_max_size = 1, so can't put 300 in 1 shard via insert, OR we use a normal cache and put 300 in shard 0 or test cleanup on 400 keys.)
+    // Wait: if max_size = 64, 64 shards each have shard_max_size = 1! Only if max_size >= 64 * 500 does shard 0 hold 500!
+    // Let's use max_size = 32768 (64 shards, shard_max_size = 512) and insert 300 keys that hash to shard 0 (or call cleanup after expiring all 300).
+    const cache = try DnsCache.init(allocator, 32768, 0, null, 60);
+    defer cache.deinit();
+
+    const payload = [_]u8{ 1, 2, 3 };
+    var key_buf: [32]u8 = undefined;
+    var inserted_shard0: usize = 0;
+    var n: usize = 0;
+    while (inserted_shard0 < 300) : (n += 1) {
+        const k = try std.fmt.bufPrint(&key_buf, "exp{d}.test:1", .{n});
+        if (cache.getShardIndex(k) == 0) {
+            try cache.insert(k, &payload, 10);
+            inserted_shard0 += 1;
+        }
+    }
+
+    // Expire all entries in shard 0
+    {
+        const shard = &cache.shards[0];
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        var it = shard.entries.iterator();
+        const past = nowSeconds() - 10;
+        while (it.next()) |e| {
+            e.value_ptr.expires_at = past;
+        }
+    }
+
+    const stats_clean = cache.cleanup();
+    try std.testing.expectEqual(@as(usize, 300), stats_clean.total_removed);
+    try std.testing.expectEqual(@as(usize, 0), cache.stats().size);
+
+    // Test capacity eviction picks earliest stale_until, even if accessed more recently
+    // max_size = 256 -> 64 shards, shard_max_size = 4
+    const cache2 = try DnsCache.init(allocator, 256, 10, null, 60);
+    defer cache2.deinit();
+
+    var keys: [5][32]u8 = undefined;
+    var key_slices: [5][]const u8 = undefined;
+    var found: usize = 0;
+    var idx_gen: usize = 0;
+    while (found < 5) : (idx_gen += 1) {
+        const len = (try std.fmt.bufPrint(&keys[found], "cap{d}.t:1", .{idx_gen})).len;
+        if (cache2.getShardIndex(keys[found][0..len]) == 0) {
+            key_slices[found] = keys[found][0..len];
+            found += 1;
+        }
+    }
+
+    // Insert 4 keys into shard 0 with increasing TTLs: 10, 200, 300, 400
+    try cache2.insert(key_slices[0], &payload, 10);
+    try cache2.insert(key_slices[1], &payload, 200);
+    try cache2.insert(key_slices[2], &payload, 300);
+    try cache2.insert(key_slices[3], &payload, 400);
+
+    // Touch key 0 so it has latest last_accessed; earliest stale_until must still evict key 0!
+    {
+        const shard = &cache2.shards[0];
+        shard.lock.lockShared();
+        defer shard.lock.unlockShared();
+        shard.entries.getPtr(key_slices[0]).?.last_accessed.store(nowSeconds() + 9999, .monotonic);
+    }
+
+    // Inserting 5th triggers evictShard (target = 4*3/4 = 3, removes 1 with earliest stale_until = key 0)
+    try cache2.insert(key_slices[4], &payload, 500);
+    try std.testing.expectEqual(CacheStatus.miss, cache2.get(key_slices[0]));
+    try std.testing.expect(cache2.get(key_slices[3]) == .hit);
+}
+
+test "cache persistence supports entries > 4096 bytes" {
+    const allocator = std.testing.allocator;
+    const db_path = "/tmp/test_polardns_large_entry.db";
+    defer fileDelete(db_path);
+
+    const cache1 = try DnsCache.init(allocator, 64, 60, null, 60);
+    defer cache1.deinit();
+
+    const big_data = try allocator.alloc(u8, 16384);
+    defer allocator.free(big_data);
+    @memset(big_data, 0xAB);
+
+    try cache1.insert("big.entry:16", big_data, 120);
+    try cache1.saveToDb(db_path);
+
+    const cache2 = try DnsCache.init(allocator, 64, 60, null, 60);
+    defer cache2.deinit();
+    try cache2.loadFromDb(db_path);
+
+    const res = (try cache2.getCloned(allocator, "big.entry:16")).?;
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 16384), res.dataSlice().len);
+    try std.testing.expectEqualSlices(u8, big_data, res.dataSlice());
 }

@@ -59,23 +59,10 @@ pub const SuffixTrie = struct {
     }
 
     pub fn insert(self: *SuffixTrie, domain: []const u8, match_type: SuffixMatchType, rule_id: RuleId) !void {
-        var labels_buf: [32][]const u8 = undefined;
-        var label_count: usize = 0;
-
-        var it = std.mem.splitScalar(u8, domain, '.');
+        var cur = self.root;
+        var it = std.mem.splitBackwardsScalar(u8, domain, '.');
         while (it.next()) |label| {
             if (label.len == 0) continue;
-            if (label_count < labels_buf.len) {
-                labels_buf[label_count] = label;
-                label_count += 1;
-            }
-        }
-
-        var cur = self.root;
-        var i: usize = label_count;
-        while (i > 0) {
-            i -= 1;
-            const label = labels_buf[i];
 
             const gop = try cur.children.getOrPut(label);
             if (!gop.found_existing) {
@@ -93,26 +80,18 @@ pub const SuffixTrie = struct {
     }
 
     pub fn match(self: *const SuffixTrie, domain: []const u8, current_best: ?RuleId) ?RuleId {
-        var labels_buf: [32][]const u8 = undefined;
         var label_count: usize = 0;
-
-        var it = std.mem.splitScalar(u8, domain, '.');
-        while (it.next()) |label| {
-            if (label.len == 0) continue;
-            if (label_count < labels_buf.len) {
-                labels_buf[label_count] = label;
-                label_count += 1;
-            }
+        var count_it = std.mem.splitScalar(u8, domain, '.');
+        while (count_it.next()) |lbl| {
+            if (lbl.len > 0) label_count += 1;
         }
 
         var best = current_best;
         var cur = self.root;
-        var i: usize = label_count;
         var depth: usize = 0;
-
-        while (i > 0) {
-            i -= 1;
-            const label = labels_buf[i];
+        var it = std.mem.splitBackwardsScalar(u8, domain, '.');
+        while (it.next()) |label| {
+            if (label.len == 0) continue;
             depth += 1;
 
             if (cur.children.get(label)) |child| {
@@ -144,6 +123,13 @@ pub const SuffixTrie = struct {
 pub const KeywordRule = struct {
     rule_id: RuleId,
     needle: []const u8,
+};
+
+pub const KeywordBucketEntry = struct {
+    rule_id: RuleId,
+    keyword_idx: u32,
+    len: u16,
+    char2: u8 = 0,
 };
 
 pub const ProviderWildcardRule = struct {
@@ -198,8 +184,784 @@ pub fn providerWildcardMatches(rule: *const ProviderWildcardRule, domain: []cons
     return label_count == rule.labels.len;
 }
 
+pub const CharSet = struct {
+    bits: [4]u64 = .{ 0, 0, 0, 0 },
+
+    pub fn setExact(self: *CharSet, c: u8) void {
+        self.bits[c / 64] |= @as(u64, 1) << @truncate(c % 64);
+    }
+
+    pub fn set(self: *CharSet, c: u8) void {
+        self.setExact(std.ascii.toLower(c));
+        self.setExact(std.ascii.toUpper(c));
+    }
+
+    pub fn addChar(self: *CharSet, c: u8, case_insensitive: bool) void {
+        if (case_insensitive) {
+            self.set(c);
+        } else {
+            self.setExact(c);
+        }
+    }
+
+    pub fn orWith(self: *CharSet, other: CharSet) void {
+        for (0..4) |i| {
+            self.bits[i] |= other.bits[i];
+        }
+    }
+
+    pub fn isSet(self: *const CharSet, c: u8) bool {
+        return (self.bits[c / 64] & (@as(u64, 1) << @truncate(c % 64))) != 0;
+    }
+
+    pub fn invert(self: *CharSet) void {
+        self.bits[0] = ~self.bits[0];
+        self.bits[1] = ~self.bits[1];
+        self.bits[2] = ~self.bits[2];
+        self.bits[3] = ~self.bits[3];
+    }
+
+    fn digitSet(negated: bool) CharSet {
+        var cs = CharSet{};
+        var ch: u8 = '0';
+        while (ch <= '9') : (ch += 1) cs.setExact(ch);
+        if (negated) cs.invert();
+        return cs;
+    }
+
+    fn wordSet(negated: bool) CharSet {
+        var cs = CharSet{};
+        var ch: u8 = '0';
+        while (ch <= '9') : (ch += 1) cs.setExact(ch);
+        ch = 'a';
+        while (ch <= 'z') : (ch += 1) cs.setExact(ch);
+        ch = 'A';
+        while (ch <= 'Z') : (ch += 1) cs.setExact(ch);
+        cs.setExact('_');
+        if (negated) cs.invert();
+        return cs;
+    }
+
+    fn spaceSet(negated: bool) CharSet {
+        var cs = CharSet{};
+        cs.setExact(' ');
+        cs.setExact('\t');
+        cs.setExact('\r');
+        cs.setExact('\n');
+        cs.setExact(0x0B);
+        cs.setExact(0x0C);
+        if (negated) cs.invert();
+        return cs;
+    }
+};
+
+pub const RegexInst = struct {
+    op: Op,
+    arg1: u16 = 0,
+    arg2: u16 = 0,
+
+    pub const Op = enum(u8) {
+        char,
+        any,
+        class,
+        assert_start,
+        assert_end,
+        assert_word_boundary,
+        assert_non_word_boundary,
+        split,
+        jump,
+        match,
+    };
+};
+
+const AstNode = struct {
+    tag: NodeTag,
+    data: Data,
+
+    const NodeTag = enum {
+        char,
+        any,
+        class,
+        assert_start,
+        assert_end,
+        assert_word_boundary,
+        assert_non_word_boundary,
+        concat,
+        alt,
+        star,
+        plus,
+        quest,
+    };
+
+    const Data = union {
+        char_lit: struct { ch: u8, case_insensitive: bool },
+        class_idx: u16,
+        children: []const *AstNode,
+        child: *AstNode,
+        none: void,
+    };
+};
+
+const RegexParser = struct {
+    input: []const u8,
+    pos: usize = 0,
+    case_insensitive: bool = true,
+    arena: std.mem.Allocator,
+    classes: std.ArrayList(CharSet),
+
+    fn createNode(self: *RegexParser, tag: AstNode.NodeTag, data: AstNode.Data) !*AstNode {
+        const node = try self.arena.create(AstNode);
+        node.* = .{ .tag = tag, .data = data };
+        return node;
+    }
+
+    fn addClass(self: *RegexParser, cs: CharSet) !u16 {
+        if (self.classes.items.len >= std.math.maxInt(u16)) return error.RegexTooComplex;
+        const idx: u16 = @intCast(self.classes.items.len);
+        try self.classes.append(self.arena, cs);
+        return idx;
+    }
+};
+
+fn parseHexDigit(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn parseEscapedByte(p: *RegexParser, esc: u8) !u8 {
+    return switch (esc) {
+        't' => '\t',
+        'n' => '\n',
+        'r' => '\r',
+        'f' => 0x0C,
+        'v' => 0x0B,
+        'x' => {
+            if (p.pos + 2 > p.input.len) return error.InvalidEscape;
+            const hi = parseHexDigit(p.input[p.pos]) orelse return error.InvalidEscape;
+            const lo = parseHexDigit(p.input[p.pos + 1]) orelse return error.InvalidEscape;
+            p.pos += 2;
+            return (hi << 4) | lo;
+        },
+        else => esc,
+    };
+}
+
+fn parseClass(p: *RegexParser) !*AstNode {
+    p.pos += 1; // skip '['
+    if (p.pos >= p.input.len) return error.UnmatchedBracket;
+
+    var negated = false;
+    if (p.input[p.pos] == '^') {
+        negated = true;
+        p.pos += 1;
+    }
+
+    var cs = CharSet{};
+    while (p.pos < p.input.len and p.input[p.pos] != ']') {
+        const start_c = blk: {
+            if (p.input[p.pos] == '\\') {
+                p.pos += 1;
+                if (p.pos >= p.input.len) return error.TrailingBackslash;
+                const esc = p.input[p.pos];
+                p.pos += 1;
+                switch (esc) {
+                    'd' => {
+                        cs.orWith(CharSet.digitSet(false));
+                        continue;
+                    },
+                    'D' => {
+                        cs.orWith(CharSet.digitSet(true));
+                        continue;
+                    },
+                    'w' => {
+                        cs.orWith(CharSet.wordSet(false));
+                        continue;
+                    },
+                    'W' => {
+                        cs.orWith(CharSet.wordSet(true));
+                        continue;
+                    },
+                    's' => {
+                        cs.orWith(CharSet.spaceSet(false));
+                        continue;
+                    },
+                    'S' => {
+                        cs.orWith(CharSet.spaceSet(true));
+                        continue;
+                    },
+                    else => break :blk try parseEscapedByte(p, esc),
+                }
+            } else {
+                const c = p.input[p.pos];
+                p.pos += 1;
+                break :blk c;
+            }
+        };
+
+        if (p.pos + 1 < p.input.len and p.input[p.pos] == '-' and p.input[p.pos + 1] != ']') {
+            p.pos += 1; // skip '-'
+            const end_c = if (p.input[p.pos] == '\\') blk: {
+                p.pos += 1;
+                if (p.pos >= p.input.len) return error.TrailingBackslash;
+                const esc = p.input[p.pos];
+                p.pos += 1;
+                break :blk try parseEscapedByte(p, esc);
+            } else blk: {
+                const c = p.input[p.pos];
+                p.pos += 1;
+                break :blk c;
+            };
+
+            const lo = @min(start_c, end_c);
+            const hi = @max(start_c, end_c);
+            var ch: u16 = lo;
+            while (ch <= hi) : (ch += 1) {
+                cs.addChar(@intCast(ch), p.case_insensitive);
+            }
+        } else {
+            cs.addChar(start_c, p.case_insensitive);
+        }
+    }
+
+    if (p.pos >= p.input.len or p.input[p.pos] != ']') return error.UnmatchedBracket;
+    p.pos += 1; // skip ']'
+
+    if (negated) {
+        cs.invert();
+    }
+
+    const idx = try p.addClass(cs);
+    return p.createNode(.class, .{ .class_idx = idx });
+}
+
+fn parseAtom(p: *RegexParser) !*AstNode {
+    if (p.pos >= p.input.len) return error.UnexpectedEof;
+    const c = p.input[p.pos];
+    if (c == '^') {
+        p.pos += 1;
+        return p.createNode(.assert_start, .{ .none = {} });
+    }
+    if (c == '$') {
+        p.pos += 1;
+        return p.createNode(.assert_end, .{ .none = {} });
+    }
+    if (c == '.') {
+        p.pos += 1;
+        return p.createNode(.any, .{ .none = {} });
+    }
+    if (c == '(') {
+        p.pos += 1;
+        const saved_ci = p.case_insensitive;
+        if (p.pos < p.input.len and p.input[p.pos] == '?') {
+            p.pos += 1;
+            var new_ci = p.case_insensitive;
+            var neg = false;
+            while (p.pos < p.input.len) {
+                const fc = p.input[p.pos];
+                if (fc == ':') {
+                    p.pos += 1;
+                    p.case_insensitive = new_ci;
+                    const inner = try parseAlt(p);
+                    p.case_insensitive = saved_ci;
+                    if (p.pos >= p.input.len or p.input[p.pos] != ')') return error.UnmatchedParen;
+                    p.pos += 1;
+                    return inner;
+                } else if (fc == ')') {
+                    p.pos += 1;
+                    p.case_insensitive = new_ci;
+                    return p.createNode(.concat, .{ .children = &[_]*AstNode{} });
+                } else if (fc == '-') {
+                    neg = true;
+                    p.pos += 1;
+                } else if (fc == 'i') {
+                    new_ci = !neg;
+                    p.pos += 1;
+                } else if (fc == 'm' or fc == 's' or fc == 'u' or fc == 'U' or fc == 'x') {
+                    p.pos += 1;
+                } else {
+                    return error.UnsupportedGroup;
+                }
+            }
+            return error.UnmatchedParen;
+        }
+        const inner = try parseAlt(p);
+        p.case_insensitive = saved_ci;
+        if (p.pos >= p.input.len or p.input[p.pos] != ')') return error.UnmatchedParen;
+        p.pos += 1;
+        return inner;
+    }
+    if (c == '[') {
+        return try parseClass(p);
+    }
+    if (c == '\\') {
+        p.pos += 1;
+        if (p.pos >= p.input.len) return error.TrailingBackslash;
+        const esc = p.input[p.pos];
+        p.pos += 1;
+        switch (esc) {
+            'b' => return p.createNode(.assert_word_boundary, .{ .none = {} }),
+            'B' => return p.createNode(.assert_non_word_boundary, .{ .none = {} }),
+            'd' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.digitSet(false)) }),
+            'D' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.digitSet(true)) }),
+            'w' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.wordSet(false)) }),
+            'W' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.wordSet(true)) }),
+            's' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.spaceSet(false)) }),
+            'S' => return p.createNode(.class, .{ .class_idx = try p.addClass(CharSet.spaceSet(true)) }),
+            else => {
+                const byte = try parseEscapedByte(p, esc);
+                const ch = if (p.case_insensitive) std.ascii.toLower(byte) else byte;
+                return p.createNode(.char, .{ .char_lit = .{ .ch = ch, .case_insensitive = p.case_insensitive } });
+            },
+        }
+    }
+    p.pos += 1;
+    const ch = if (p.case_insensitive) std.ascii.toLower(c) else c;
+    return p.createNode(.char, .{ .char_lit = .{ .ch = ch, .case_insensitive = p.case_insensitive } });
+}
+
+fn parsePiece(p: *RegexParser) !*AstNode {
+    const atom = try parseAtom(p);
+    if (p.pos >= p.input.len) return atom;
+
+    const c = p.input[p.pos];
+    if (c == '*') {
+        p.pos += 1;
+        if (p.pos < p.input.len and p.input[p.pos] == '?') p.pos += 1;
+        return p.createNode(.star, .{ .child = atom });
+    }
+    if (c == '+') {
+        p.pos += 1;
+        if (p.pos < p.input.len and p.input[p.pos] == '?') p.pos += 1;
+        return p.createNode(.plus, .{ .child = atom });
+    }
+    if (c == '?') {
+        p.pos += 1;
+        if (p.pos < p.input.len and p.input[p.pos] == '?') p.pos += 1;
+        return p.createNode(.quest, .{ .child = atom });
+    }
+    if (c == '{') {
+        p.pos += 1;
+        var min_rep: usize = 0;
+        var has_min = false;
+        while (p.pos < p.input.len and p.input[p.pos] >= '0' and p.input[p.pos] <= '9') : (p.pos += 1) {
+            has_min = true;
+            min_rep = min_rep * 10 + (p.input[p.pos] - '0');
+            if (min_rep > 64) return error.RegexTooComplex;
+        }
+        if (!has_min) return error.InvalidRepeat;
+
+        var max_rep: ?usize = min_rep;
+        if (p.pos < p.input.len and p.input[p.pos] == ',') {
+            p.pos += 1;
+            if (p.pos < p.input.len and p.input[p.pos] == '}') {
+                max_rep = null;
+            } else {
+                var m: usize = 0;
+                var has_max = false;
+                while (p.pos < p.input.len and p.input[p.pos] >= '0' and p.input[p.pos] <= '9') : (p.pos += 1) {
+                    has_max = true;
+                    m = m * 10 + (p.input[p.pos] - '0');
+                    if (m > 64) return error.RegexTooComplex;
+                }
+                if (!has_max) return error.InvalidRepeat;
+                max_rep = m;
+            }
+        }
+        if (p.pos >= p.input.len or p.input[p.pos] != '}') return error.InvalidRepeat;
+        p.pos += 1;
+        if (p.pos < p.input.len and p.input[p.pos] == '?') p.pos += 1;
+
+        if (max_rep != null and max_rep.? < min_rep) return error.InvalidRepeat;
+
+        var rep_list = std.ArrayList(*AstNode).empty;
+        defer rep_list.deinit(p.arena);
+
+        var i: usize = 0;
+        while (i < min_rep) : (i += 1) {
+            try rep_list.append(p.arena, atom);
+        }
+
+        if (max_rep) |max_val| {
+            var j = min_rep;
+            while (j < max_val) : (j += 1) {
+                const q = try p.createNode(.quest, .{ .child = atom });
+                try rep_list.append(p.arena, q);
+            }
+        } else {
+            const s = try p.createNode(.star, .{ .child = atom });
+            try rep_list.append(p.arena, s);
+        }
+
+        const rep_children = try p.arena.dupe(*AstNode, rep_list.items);
+        return p.createNode(.concat, .{ .children = rep_children });
+    }
+
+    return atom;
+}
+
+fn parseConcat(p: *RegexParser) !*AstNode {
+    var list = std.ArrayList(*AstNode).empty;
+    defer list.deinit(p.arena);
+
+    while (p.pos < p.input.len) {
+        const c = p.input[p.pos];
+        if (c == '|' or c == ')') break;
+        const piece = try parsePiece(p);
+        try list.append(p.arena, piece);
+    }
+
+    if (list.items.len == 0) {
+        return p.createNode(.concat, .{ .children = &[_]*AstNode{} });
+    }
+    if (list.items.len == 1) {
+        return list.items[0];
+    }
+    const children = try p.arena.dupe(*AstNode, list.items);
+    return p.createNode(.concat, .{ .children = children });
+}
+
+fn parseAlt(p: *RegexParser) anyerror!*AstNode {
+    var list = std.ArrayList(*AstNode).empty;
+    defer list.deinit(p.arena);
+
+    const first = try parseConcat(p);
+    try list.append(p.arena, first);
+
+    while (p.pos < p.input.len and p.input[p.pos] == '|') {
+        p.pos += 1;
+        const next = try parseConcat(p);
+        try list.append(p.arena, next);
+    }
+
+    if (list.items.len == 1) {
+        return list.items[0];
+    }
+    const children = try p.arena.dupe(*AstNode, list.items);
+    return p.createNode(.alt, .{ .children = children });
+}
+
+const EmitError = std.mem.Allocator.Error || error{RegexTooComplex};
+
+fn emitNode(node: *const AstNode, insts: *std.ArrayList(RegexInst), alloc: std.mem.Allocator) EmitError!void {
+    if (insts.items.len >= std.math.maxInt(u16) - 4) return error.RegexTooComplex;
+
+    switch (node.tag) {
+        .char => {
+            try insts.append(alloc, .{
+                .op = .char,
+                .arg1 = node.data.char_lit.ch,
+                .arg2 = if (node.data.char_lit.case_insensitive) 1 else 0,
+            });
+        },
+        .any => {
+            try insts.append(alloc, .{ .op = .any });
+        },
+        .class => {
+            try insts.append(alloc, .{ .op = .class, .arg1 = node.data.class_idx });
+        },
+        .assert_start => {
+            try insts.append(alloc, .{ .op = .assert_start });
+        },
+        .assert_end => {
+            try insts.append(alloc, .{ .op = .assert_end });
+        },
+        .assert_word_boundary => {
+            try insts.append(alloc, .{ .op = .assert_word_boundary });
+        },
+        .assert_non_word_boundary => {
+            try insts.append(alloc, .{ .op = .assert_non_word_boundary });
+        },
+        .concat => {
+            for (node.data.children) |child| {
+                try emitNode(child, insts, alloc);
+            }
+        },
+        .star => {
+            const s_idx = insts.items.len;
+            try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
+            try emitNode(node.data.child, insts, alloc);
+            if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+            try insts.append(alloc, .{ .op = .jump, .arg1 = @intCast(s_idx) });
+            insts.items[s_idx].arg2 = @intCast(insts.items.len);
+        },
+        .plus => {
+            const start_idx = insts.items.len;
+            try emitNode(node.data.child, insts, alloc);
+            if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+            try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(start_idx), .arg2 = @intCast(insts.items.len + 1) });
+        },
+        .quest => {
+            const s_idx = insts.items.len;
+            try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
+            try emitNode(node.data.child, insts, alloc);
+            if (insts.items.len > std.math.maxInt(u16)) return error.RegexTooComplex;
+            insts.items[s_idx].arg2 = @intCast(insts.items.len);
+        },
+        .alt => {
+            const branches = node.data.children;
+            if (branches.len == 0) return;
+            if (branches.len == 1) {
+                try emitNode(branches[0], insts, alloc);
+                return;
+            }
+
+            var jump_indices = std.ArrayList(usize).empty;
+            defer jump_indices.deinit(alloc);
+
+            var i: usize = 0;
+            while (i + 1 < branches.len) : (i += 1) {
+                if (insts.items.len >= std.math.maxInt(u16) - 2) return error.RegexTooComplex;
+                const s_idx = insts.items.len;
+                try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
+                try emitNode(branches[i], insts, alloc);
+                if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+                const j_idx = insts.items.len;
+                try insts.append(alloc, .{ .op = .jump, .arg1 = 0 });
+                try jump_indices.append(alloc, j_idx);
+                insts.items[s_idx].arg2 = @intCast(insts.items.len);
+            }
+            try emitNode(branches[branches.len - 1], insts, alloc);
+
+            if (insts.items.len > std.math.maxInt(u16)) return error.RegexTooComplex;
+            const end_idx: u16 = @intCast(insts.items.len);
+            for (jump_indices.items) |j_idx| {
+                insts.items[j_idx].arg1 = end_idx;
+            }
+        },
+    }
+}
+
+fn isAstStartAnchored(node: *const AstNode) bool {
+    return switch (node.tag) {
+        .assert_start => true,
+        .concat => {
+            for (node.data.children) |child| {
+                if (child.tag == .concat and child.data.children.len == 0) continue; // skipped (?i) flag node
+                return isAstStartAnchored(child);
+            }
+            return false;
+        },
+        .alt => {
+            if (node.data.children.len == 0) return false;
+            for (node.data.children) |branch| {
+                if (!isAstStartAnchored(branch)) return false;
+            }
+            return true;
+        },
+        else => false,
+    };
+}
+
+inline fn isRegexWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+pub const Regex = struct {
+    instructions: []RegexInst,
+    classes: []CharSet,
+    anchored_start: bool,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *Regex) void {
+        self.allocator.free(self.instructions);
+        self.allocator.free(self.classes);
+    }
+
+    fn addState(insts: []const RegexInst, states: []u64, pc: u16, text: []const u8, pos: usize) bool {
+        if (pc >= insts.len) return false;
+        const word_idx = pc / 64;
+        if (word_idx >= states.len) return false;
+        const bit = @as(u64, 1) << @truncate(pc % 64);
+        if ((states[word_idx] & bit) != 0) return false;
+        states[word_idx] |= bit;
+
+        const inst = insts[pc];
+        switch (inst.op) {
+            .split => {
+                const m1 = addState(insts, states, inst.arg1, text, pos);
+                const m2 = addState(insts, states, inst.arg2, text, pos);
+                return m1 or m2;
+            },
+            .jump => {
+                return addState(insts, states, inst.arg1, text, pos);
+            },
+            .assert_start => {
+                if (pos == 0) {
+                    return addState(insts, states, pc + 1, text, pos);
+                }
+                return false;
+            },
+            .assert_end => {
+                if (pos == text.len) {
+                    return addState(insts, states, pc + 1, text, pos);
+                }
+                return false;
+            },
+            .assert_word_boundary => {
+                const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
+                const right_word = pos < text.len and isRegexWordChar(text[pos]);
+                if (left_word != right_word) {
+                    return addState(insts, states, pc + 1, text, pos);
+                }
+                return false;
+            },
+            .assert_non_word_boundary => {
+                const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
+                const right_word = pos < text.len and isRegexWordChar(text[pos]);
+                if (left_word == right_word) {
+                    return addState(insts, states, pc + 1, text, pos);
+                }
+                return false;
+            },
+            .match => {
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    pub fn matches(self: *const Regex, text: []const u8) bool {
+        if (self.instructions.len == 0) return false;
+
+        const word_count = (self.instructions.len + 63) / 64;
+        var stack_cur: [8]u64 = @splat(0);
+        var stack_next: [8]u64 = @splat(0);
+        var heap_buf: ?[]u64 = null;
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+
+        const cur_states: []u64 = if (word_count <= 8)
+            stack_cur[0..word_count]
+        else blk: {
+            const hb = self.allocator.alloc(u64, word_count * 2) catch return false;
+            @memset(hb, 0);
+            heap_buf = hb;
+            break :blk hb[0..word_count];
+        };
+        const next_states: []u64 = if (word_count <= 8)
+            stack_next[0..word_count]
+        else
+            heap_buf.?[word_count .. word_count * 2];
+
+        if (addState(self.instructions, cur_states, 0, text, 0)) {
+            if (text.len == 0) return true;
+        }
+
+        var pos: usize = 0;
+        while (pos < text.len) : (pos += 1) {
+            const c = text[pos];
+            @memset(next_states, 0);
+
+            if (!self.anchored_start) {
+                _ = addState(self.instructions, cur_states, 0, text, pos);
+            }
+
+            var word_idx: usize = 0;
+            while (word_idx < word_count) : (word_idx += 1) {
+                var word = cur_states[word_idx];
+                while (word != 0) {
+                    const tz = @ctz(word);
+                    const pc: u16 = @intCast(word_idx * 64 + tz);
+                    word &= word - 1;
+
+                    if (pc >= self.instructions.len) continue;
+                    const inst = self.instructions[pc];
+                    var matched_char = false;
+
+                    switch (inst.op) {
+                        .char => {
+                            const cmp_c = if (inst.arg2 != 0) std.ascii.toLower(c) else c;
+                            if (cmp_c == inst.arg1) {
+                                matched_char = true;
+                            }
+                        },
+                        .any => {
+                            matched_char = true;
+                        },
+                        .class => {
+                            if (inst.arg1 < self.classes.len and self.classes[inst.arg1].isSet(c)) {
+                                matched_char = true;
+                            }
+                        },
+                        else => {},
+                    }
+
+                    if (matched_char) {
+                        if (addState(self.instructions, next_states, pc + 1, text, pos + 1)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            @memcpy(cur_states, next_states);
+        }
+
+        var word_idx: usize = 0;
+        while (word_idx < word_count) : (word_idx += 1) {
+            var word = cur_states[word_idx];
+            while (word != 0) {
+                const tz = @ctz(word);
+                const pc: u16 = @intCast(word_idx * 64 + tz);
+                word &= word - 1;
+                if (pc < self.instructions.len and self.instructions[pc].op == .match) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+};
+
+pub fn compileRegex(allocator: std.mem.Allocator, pattern: []const u8) !Regex {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var parser = RegexParser{
+        .input = pattern,
+        .pos = 0,
+        .arena = arena.allocator(),
+        .classes = std.ArrayList(CharSet).empty,
+    };
+    defer parser.classes.deinit(arena.allocator());
+
+    const root = try parseAlt(&parser);
+    if (parser.pos != parser.input.len) return error.UnmatchedParen;
+    const anchored = isAstStartAnchored(root);
+
+    var insts = std.ArrayList(RegexInst).empty;
+    defer insts.deinit(arena.allocator());
+
+    try emitNode(root, &insts, arena.allocator());
+    if (insts.items.len >= std.math.maxInt(u16)) return error.RegexTooComplex;
+    try insts.append(arena.allocator(), .{ .op = .match });
+
+    const owned_insts = try allocator.dupe(RegexInst, insts.items);
+    errdefer allocator.free(owned_insts);
+
+    const owned_classes = try allocator.dupe(CharSet, parser.classes.items);
+    errdefer allocator.free(owned_classes);
+
+    return Regex{
+        .instructions = owned_insts,
+        .classes = owned_classes,
+        .anchored_start = anchored,
+        .allocator = allocator,
+    };
+}
+
+pub const RegexRule = struct {
+    rule_id: RuleId,
+    regex: Regex,
+};
+
 pub const DnlMatcher = struct {
     allocator: std.mem.Allocator,
+    store_patterns: bool = true,
     rules: std.ArrayList(Tag),
     patterns: std.ArrayList([]const u8),
     exact: std.AutoHashMap(u64, RuleId),
@@ -209,10 +971,16 @@ pub const DnlMatcher = struct {
     wildcard_fallback: std.ArrayList(usize),
     classical_wildcards: std.ArrayList(ClassicalGlobRule),
     keywords: std.ArrayList(KeywordRule),
+    keyword_buckets: std.AutoHashMap(u16, std.ArrayList(KeywordBucketEntry)),
+    single_char_keywords: [256]?RuleId = @splat(null),
+    has_single_char: bool = false,
+    min_keyword_len: usize = std.math.maxInt(usize),
+    regex_rules: std.ArrayList(RegexRule),
 
     pub fn init(allocator: std.mem.Allocator) !DnlMatcher {
         return .{
             .allocator = allocator,
+            .store_patterns = true,
             .rules = std.ArrayList(Tag).empty,
             .patterns = std.ArrayList([]const u8).empty,
             .exact = std.AutoHashMap(u64, RuleId).init(allocator),
@@ -222,12 +990,23 @@ pub const DnlMatcher = struct {
             .wildcard_fallback = std.ArrayList(usize).empty,
             .classical_wildcards = std.ArrayList(ClassicalGlobRule).empty,
             .keywords = std.ArrayList(KeywordRule).empty,
+            .keyword_buckets = std.AutoHashMap(u16, std.ArrayList(KeywordBucketEntry)).init(allocator),
+            .single_char_keywords = @splat(null),
+            .has_single_char = false,
+            .min_keyword_len = std.math.maxInt(usize),
+            .regex_rules = std.ArrayList(RegexRule).empty,
         };
+    }
+
+    pub fn setStorePatterns(self: *DnlMatcher, enabled: bool) void {
+        self.store_patterns = enabled;
     }
 
     pub fn deinit(self: *DnlMatcher) void {
         for (self.patterns.items) |pat| {
-            self.allocator.free(pat);
+            if (pat.len > 0) {
+                self.allocator.free(pat);
+            }
         }
         self.patterns.deinit(self.allocator);
         self.rules.deinit(self.allocator);
@@ -258,6 +1037,17 @@ pub const DnlMatcher = struct {
             self.allocator.free(kw.needle);
         }
         self.keywords.deinit(self.allocator);
+
+        var kb_it = self.keyword_buckets.iterator();
+        while (kb_it.next()) |entry| {
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.keyword_buckets.deinit();
+
+        for (self.regex_rules.items) |*rr| {
+            rr.regex.deinit();
+        }
+        self.regex_rules.deinit(self.allocator);
     }
 
     pub fn count(self: *const DnlMatcher) usize {
@@ -267,9 +1057,13 @@ pub const DnlMatcher = struct {
     fn pushRule(self: *DnlMatcher, tag: Tag, pattern: []const u8) !RuleId {
         const id: RuleId = @intCast(self.rules.items.len);
         try self.rules.append(self.allocator, tag);
-        const owned_pat = try self.allocator.dupe(u8, pattern);
-        errdefer self.allocator.free(owned_pat);
-        try self.patterns.append(self.allocator, owned_pat);
+        if (self.store_patterns) {
+            const owned_pat = try self.allocator.dupe(u8, pattern);
+            errdefer self.allocator.free(owned_pat);
+            try self.patterns.append(self.allocator, owned_pat);
+        } else {
+            try self.patterns.append(self.allocator, "");
+        }
         return id;
     }
 
@@ -308,10 +1102,36 @@ pub const DnlMatcher = struct {
         const owned_needle = try self.allocator.dupe(u8, norm);
         errdefer self.allocator.free(owned_needle);
 
+        const kw_idx: u32 = @intCast(self.keywords.items.len);
+
+        if (norm.len >= 2) {
+            const key: u16 = (@as(u16, norm[0]) << 8) | @as(u16, norm[1]);
+            const gop = try self.keyword_buckets.getOrPut(key);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = std.ArrayList(KeywordBucketEntry).empty;
+            }
+            errdefer if (!gop.found_existing) {
+                _ = self.keyword_buckets.remove(key);
+            };
+            try gop.value_ptr.append(self.allocator, .{
+                .rule_id = rule_id,
+                .keyword_idx = kw_idx,
+                .len = @intCast(norm.len),
+                .char2 = if (norm.len > 2) norm[2] else 0,
+            });
+        } else if (norm.len == 1) {
+            const c = norm[0];
+            if (self.single_char_keywords[c] == null or rule_id < self.single_char_keywords[c].?) {
+                self.single_char_keywords[c] = rule_id;
+            }
+            self.has_single_char = true;
+        }
+
         try self.keywords.append(self.allocator, .{
             .rule_id = rule_id,
             .needle = owned_needle,
         });
+        self.min_keyword_len = @min(self.min_keyword_len, norm.len);
     }
 
     pub fn addClassicalWildcard(self: *DnlMatcher, pattern: []const u8, tag: Tag) !void {
@@ -330,7 +1150,7 @@ pub const DnlMatcher = struct {
 
     pub fn addProviderWildcard(self: *DnlMatcher, pattern: []const u8, tag: Tag) !void {
         var lower_buf: [256]u8 = undefined;
-        const norm = normalizeDomain(pattern, &lower_buf) orelse return;
+        const norm = normalizePattern(pattern, &lower_buf) orelse return;
 
         if (!containsWildcard(norm)) {
             try self.addExact(norm, tag, pattern);
@@ -370,6 +1190,28 @@ pub const DnlMatcher = struct {
         } else {
             try self.wildcard_fallback.append(self.allocator, wildcard_idx);
         }
+    }
+
+    pub fn addRegex(self: *DnlMatcher, pattern: []const u8, tag: Tag, raw_rule: []const u8) !void {
+        var clean_pat = std.mem.trim(u8, pattern, " \t\r\n");
+        if (clean_pat.len >= 2 and ((clean_pat[0] == '\'' and clean_pat[clean_pat.len - 1] == '\'') or
+            (clean_pat[0] == '"' and clean_pat[clean_pat.len - 1] == '"')))
+        {
+            clean_pat = clean_pat[1 .. clean_pat.len - 1];
+        }
+        if (std.mem.startsWith(u8, clean_pat, "(?i)")) {
+            clean_pat = clean_pat[4..];
+        }
+        if (clean_pat.len == 0) return;
+
+        var compiled = try compileRegex(self.allocator, clean_pat);
+        errdefer compiled.deinit();
+
+        const rule_id = try self.pushRule(tag, raw_rule);
+        try self.regex_rules.append(self.allocator, .{
+            .rule_id = rule_id,
+            .regex = compiled,
+        });
     }
 
     pub fn match(self: *const DnlMatcher, domain_raw: []const u8) ?MatchResult {
@@ -432,12 +1274,60 @@ pub const DnlMatcher = struct {
             }
         }
 
-        // 6. Substring keywords
-        for (self.keywords.items) |*rule| {
-            if (best == null or rule.rule_id < best.?) {
-                if (std.mem.indexOf(u8, norm, rule.needle) != null) {
-                    best = rule.rule_id;
+        // 6. Substring keywords (optimized prefix-bucketed multi-pattern search)
+        if (self.keywords.items.len > 0 and norm.len >= self.min_keyword_len) {
+            // Check single-character keywords if any exist
+            if (self.has_single_char) {
+                for (norm) |c| {
+                    if (self.single_char_keywords[c]) |rid| {
+                        if (best == null or rid < best.?) {
+                            best = rid;
+                            if (best == 0) return self.makeResult(0);
+                        }
+                    }
+                }
+            }
+
+            // Check multi-character keywords (length >= 2) via 2-byte prefix buckets
+            if (norm.len >= 2 and self.keyword_buckets.count() > 0) {
+                var j: usize = 0;
+                while (j + 1 < norm.len) : (j += 1) {
+                    const key: u16 = (@as(u16, norm[j]) << 8) | @as(u16, norm[j + 1]);
+                    if (self.keyword_buckets.get(key)) |bucket| {
+                        const rem = norm.len - j;
+                        for (bucket.items) |entry| {
+                            if (best) |b| {
+                                if (entry.rule_id >= b) break;
+                            }
+                            if (rem < entry.len) continue;
+                            if (entry.len > 2 and norm[j + 2] != entry.char2) continue;
+
+                            if (entry.len <= 3) {
+                                best = entry.rule_id;
+                                if (best == 0) return self.makeResult(0);
+                            } else {
+                                const rule = &self.keywords.items[entry.keyword_idx];
+                                if (std.mem.eql(u8, norm[j + 3 .. j + entry.len], rule.needle[3..])) {
+                                    best = entry.rule_id;
+                                    if (best == 0) return self.makeResult(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Regex rules
+        if (self.regex_rules.items.len > 0) {
+            for (self.regex_rules.items) |*rr| {
+                if (best) |b| {
+                    if (rr.rule_id >= b) break;
+                }
+                if (rr.regex.matches(norm)) {
+                    best = rr.rule_id;
                     if (best == 0) return self.makeResult(0);
+                    break;
                 }
             }
         }
@@ -457,8 +1347,30 @@ pub const DnlMatcher = struct {
     }
 };
 
+pub const DNS_NAME_MAXLEN: usize = 253;
+pub const DNS_NAME_LABEL_MAXLEN: usize = 63;
+
 pub fn normalizeDomain(domain: []const u8, out_buf: []u8) ?[]const u8 {
     var trimmed = std.mem.trim(u8, domain, " \t\r\n");
+    if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '.') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (trimmed.len == 0 or trimmed.len > DNS_NAME_MAXLEN or trimmed.len > out_buf.len) return null;
+
+    var it = std.mem.splitScalar(u8, trimmed, '.');
+    while (it.next()) |label| {
+        if (label.len == 0 or label.len > DNS_NAME_LABEL_MAXLEN) return null;
+    }
+
+    for (trimmed, 0..) |c, i| {
+        out_buf[i] = std.ascii.toLower(c);
+    }
+    return out_buf[0..trimmed.len];
+}
+
+pub fn normalizePattern(pattern: []const u8, out_buf: []u8) ?[]const u8 {
+    var trimmed = std.mem.trim(u8, pattern, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '#') return null;
     if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '.') {
         trimmed = trimmed[0 .. trimmed.len - 1];
     }
@@ -545,4 +1457,234 @@ test "dnl matcher exact, suffix, provider wildcard, keyword" {
 
     // Keyword
     try std.testing.expectEqual(Tag.adblock, matcher.match("my-badword-site.cn").?.tag);
+}
+
+test "dnl matcher keyword optimization and rule precedence" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    // Register overlapping keywords in specific precedence order
+    // Rule 0: "track" -> .adblock
+    try matcher.addKeyword("track", .adblock, "DOMAIN-KEYWORD,track");
+    // Rule 1: "tracker" -> .direct
+    try matcher.addKeyword("tracker", .direct, "DOMAIN-KEYWORD,tracker");
+    // Rule 2: "fast" -> .proxy
+    try matcher.addKeyword("fast", .proxy, "DOMAIN-KEYWORD,fast");
+    // Rule 3: "ad" -> .adblock
+    try matcher.addKeyword("ad", .adblock, "DOMAIN-KEYWORD,ad");
+    // Rule 4: "adservice" -> .direct
+    try matcher.addKeyword("adservice", .direct, "DOMAIN-KEYWORD,adservice");
+    // Rule 5: 1-char keyword "x" -> .proxy
+    try matcher.addKeyword("x", .proxy, "DOMAIN-KEYWORD,x");
+
+    // 1. Domain with overlapping keywords where earlier defined rule must win
+    // "fast-tracker.com" contains "fast" (rule 2), "track" (rule 0), "tracker" (rule 1)
+    // "fast" appears first in the string at index 0, but "track" has rule_id 0 < 2
+    // Therefore rule 0 (.adblock) MUST win!
+    const res1 = matcher.match("fast-tracker.com").?;
+    try std.testing.expectEqual(Tag.adblock, res1.tag);
+    try std.testing.expectEqual(@as(RuleId, 0), res1.rule_id);
+
+    // 2. Domain matching "ad" (rule 3) and "adservice" (rule 4)
+    // Both start at index 0, rule 3 must win over rule 4
+    const res2 = matcher.match("adservice.example.com").?;
+    try std.testing.expectEqual(Tag.adblock, res2.tag);
+    try std.testing.expectEqual(@as(RuleId, 3), res2.rule_id);
+
+    // 3. 2-character keyword matching at various positions
+    const res3 = matcher.match("my-ad-network.net").?;
+    try std.testing.expectEqual(Tag.adblock, res3.tag);
+    try std.testing.expectEqual(@as(RuleId, 3), res3.rule_id);
+
+    // 4. 1-character keyword matching
+    const res4 = matcher.match("example-box.org").?;
+    try std.testing.expectEqual(Tag.proxy, res4.tag);
+    try std.testing.expectEqual(@as(RuleId, 5), res4.rule_id);
+
+    // 5. Non-matching domain
+    try std.testing.expect(matcher.match("normal-domain.org") == null);
+}
+
+test "dnl matcher keyword precedence with reversed definition order" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    // Longer keyword defined before shorter prefix keyword
+    // Rule 0: "adservice" -> .direct
+    try matcher.addKeyword("adservice", .direct, "DOMAIN-KEYWORD,adservice");
+    // Rule 1: "ad" -> .adblock
+    try matcher.addKeyword("ad", .adblock, "DOMAIN-KEYWORD,ad");
+
+    // For "adservice.com", Rule 0 must win because rule_id 0 < 1
+    const res1 = matcher.match("adservice.com").?;
+    try std.testing.expectEqual(Tag.direct, res1.tag);
+    try std.testing.expectEqual(@as(RuleId, 0), res1.rule_id);
+
+    // For "advertisement.com", Rule 0 does NOT match, but Rule 1 ("ad") does
+    const res2 = matcher.match("advertisement.com").?;
+    try std.testing.expectEqual(Tag.adblock, res2.tag);
+    try std.testing.expectEqual(@as(RuleId, 1), res2.rule_id);
+}
+
+test "dnl matcher regex rules and store_patterns" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    try matcher.addRegex("^abc.*xyz\\.com$", .proxy, "DOMAIN-REGEX,^abc.*xyz\\.com$");
+    try matcher.addRegex("^abc#123.*\\.xyz$", .proxy, "DOMAIN-REGEX,^abc#123.*\\.xyz$");
+    try matcher.addRegex("track\\d+\\.example\\.com", .adblock, "DOMAIN-REGEX,track\\d+\\.example\\.com");
+    try matcher.addRegex("^(foo|bar)\\.com$", .direct, "DOMAIN-REGEX,^(foo|bar)\\.com$");
+    try matcher.addRegex("^a{1,3}\\.test$", .proxy, "DOMAIN-REGEX,^a{1,3}\\.test$");
+
+    // Test 1: anchored regex with .*
+    try std.testing.expect(matcher.match("abc123xyz.com") != null);
+    try std.testing.expectEqual(Tag.proxy, matcher.match("abc123xyz.com").?.tag);
+    try std.testing.expect(matcher.match("abxyz.com") == null);
+    try std.testing.expect(matcher.match("sub.abc123xyz.com") == null);
+
+    // Test 2: regex with #
+    try std.testing.expect(matcher.match("abc#123xyz.xyz") != null);
+    try std.testing.expectEqual(Tag.proxy, matcher.match("abc#123xyz.xyz").?.tag);
+
+    // Test 3: unanchored regex with \d+
+    try std.testing.expect(matcher.match("sub.track42.example.com") != null);
+    try std.testing.expectEqual(Tag.adblock, matcher.match("sub.track42.example.com").?.tag);
+    try std.testing.expect(matcher.match("sub.track.example.com") == null);
+
+    // Test 4: alternation (foo|bar)
+    try std.testing.expect(matcher.match("foo.com") != null);
+    try std.testing.expectEqual(Tag.direct, matcher.match("foo.com").?.tag);
+    try std.testing.expect(matcher.match("bar.com") != null);
+    try std.testing.expectEqual(Tag.direct, matcher.match("bar.com").?.tag);
+    try std.testing.expect(matcher.match("baz.com") == null);
+
+    // Test 5: repeat {1,3}
+    try std.testing.expect(matcher.match("a.test") != null);
+    try std.testing.expect(matcher.match("aa.test") != null);
+    try std.testing.expect(matcher.match("aaa.test") != null);
+    try std.testing.expect(matcher.match("aaaa.test") == null);
+}
+
+test "dnl matcher store_patterns false avoids heap duplicating patterns" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    matcher.setStorePatterns(false);
+    try matcher.addExact("example.com", .direct, "example.com");
+    try matcher.addSuffix("google.com", .proxy, "+.google.com");
+
+    const res = matcher.match("example.com").?;
+    try std.testing.expectEqual(Tag.direct, res.tag);
+    try std.testing.expectEqualStrings("", res.pattern);
+}
+
+test "dnl matcher SuffixTrie >32 labels and normalizeDomain validation" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    // 40 single-char labels (length 79 <= 253)
+    const domain_40 = "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.0.1.2.3.4.5.6.7.8.9.a.b.c.com";
+    // Add subdomain-only rule before broader suffix rule so first-rule-wins gives .direct for deep.l1.*
+    try matcher.addSubdomainOnly("l1." ++ domain_40, .direct, "sub40");
+    try matcher.addSuffix(domain_40, .proxy, domain_40);
+    const hit = matcher.match("sub." ++ domain_40).?;
+    try std.testing.expectEqual(Tag.proxy, hit.tag);
+
+    try std.testing.expect(matcher.match("l1." ++ domain_40).?.tag.eql(.proxy));
+    try std.testing.expect(matcher.match("deep.l1." ++ domain_40).?.tag.eql(.direct));
+
+    // normalizeDomain validation
+    var buf: [300]u8 = undefined;
+    try std.testing.expect(normalizeDomain(".", &buf) == null);
+    try std.testing.expect(normalizeDomain("a..b.com", &buf) == null);
+    const label_64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ".com";
+    try std.testing.expect(normalizeDomain(label_64, &buf) == null);
+    const label_63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ ".com";
+    try std.testing.expect(normalizeDomain(label_63, &buf) != null);
+    var long_buf: [260]u8 = undefined;
+    for (0..long_buf.len) |i| {
+        long_buf[i] = if ((i + 1) % 10 == 0) '.' else 'a';
+    }
+    try std.testing.expect(normalizeDomain(long_buf[0..254], &buf) == null);
+}
+
+test "dnl regex (?i), lazy quantifiers, \\b/\\B, [\\D\\W\\S], hex escapes, unmatched paren, >512 insts" {
+    const allocator = std.testing.allocator;
+
+    // 1. Unmatched ')' rejected
+    try std.testing.expectError(error.UnmatchedParen, compileRegex(allocator, "abc)def"));
+    try std.testing.expectError(error.UnmatchedParen, compileRegex(allocator, "(abc"));
+
+    // 2. (?i) and (?-i) and anchoring
+    var r_ci = try compileRegex(allocator, "(?i)^AbC\\.com$");
+    defer r_ci.deinit();
+    try std.testing.expect(r_ci.anchored_start);
+    try std.testing.expect(r_ci.matches("abc.com"));
+    try std.testing.expect(r_ci.matches("ABC.COM"));
+    try std.testing.expect(!r_ci.matches("sub.abc.com"));
+
+    var r_cs = try compileRegex(allocator, "(?-i)^AbC$");
+    defer r_cs.deinit();
+    try std.testing.expect(r_cs.matches("AbC"));
+    try std.testing.expect(!r_cs.matches("abc"));
+
+    // 3. Lazy quantifiers (must not treat trailing '?' as making '+' optional!)
+    var r_lazy = try compileRegex(allocator, "^a+?b.*?c??$");
+    defer r_lazy.deinit();
+    try std.testing.expect(r_lazy.matches("ab"));
+    try std.testing.expect(r_lazy.matches("aaabxxc"));
+    try std.testing.expect(!r_lazy.matches("b"));
+
+    // 4. Word boundaries \b and \B
+    var r_wb = try compileRegex(allocator, "\\bfoo\\b");
+    defer r_wb.deinit();
+    try std.testing.expect(r_wb.matches("sub.foo.com"));
+    try std.testing.expect(r_wb.matches("foo"));
+    try std.testing.expect(!r_wb.matches("foobar.com"));
+
+    var r_nwb = try compileRegex(allocator, "\\Bfoo\\B");
+    defer r_nwb.deinit();
+    try std.testing.expect(r_nwb.matches("afoob"));
+    try std.testing.expect(!r_nwb.matches("foo"));
+
+    // 5. \D \W \S inside [...]
+    var r_d = try compileRegex(allocator, "^[\\D]+$");
+    defer r_d.deinit();
+    try std.testing.expect(r_d.matches("abc.def"));
+    try std.testing.expect(!r_d.matches("abc1def"));
+
+    var r_w = try compileRegex(allocator, "^[\\W]+$");
+    defer r_w.deinit();
+    try std.testing.expect(r_w.matches(".-!"));
+    try std.testing.expect(!r_w.matches(".a."));
+
+    var r_s = try compileRegex(allocator, "^[\\S]+$");
+    defer r_s.deinit();
+    try std.testing.expect(r_s.matches("abc.def"));
+    try std.testing.expect(!r_s.matches("abc.d ef"));
+
+    // 6. Hex escapes \xHH inside and outside [...]
+    var r_hex = try compileRegex(allocator, "^\\x61[\\x62-\\x64]\\x65$");
+    defer r_hex.deinit();
+    try std.testing.expect(r_hex.matches("ace"));
+    try std.testing.expect(!r_hex.matches("afe"));
+    try std.testing.expectError(error.InvalidEscape, compileRegex(allocator, "\\xZZ"));
+
+    // 7. >512 instructions via {m,n} expansion
+    var r_big = try compileRegex(allocator, "^(?:abcdefghij){55}$");
+    defer r_big.deinit();
+    try std.testing.expect(r_big.instructions.len > 512);
+    const big_input = try allocator.alloc(u8, 550);
+    defer allocator.free(big_input);
+    for (0..55) |i| {
+        @memcpy(big_input[i * 10 .. (i + 1) * 10], "abcdefghij");
+    }
+    try std.testing.expect(r_big.matches(big_input));
+    big_input[549] = 'x';
+    try std.testing.expect(!r_big.matches(big_input));
 }

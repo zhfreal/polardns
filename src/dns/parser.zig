@@ -82,12 +82,18 @@ pub fn skipName(bytes: []const u8, pos: usize) ?usize {
     while (p < bytes.len) {
         const b = bytes[p];
         if ((b & 0xC0) == 0xC0) {
+            if (p + 2 > bytes.len) return null;
             return p + 2; // 2-byte compression pointer terminates the name
         }
         if (b == 0) {
             return p + 1; // null root label terminates the name
         }
-        p += @as(usize, b) + 1;
+        if ((b & 0xC0) != 0) {
+            return null; // Reject reserved label lengths (64..191)
+        }
+        p += 1;
+        if (p + @as(usize, b) > bytes.len) return null;
+        p += @as(usize, b);
     }
     return null;
 }
@@ -127,9 +133,13 @@ pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?stru
             continue;
         }
 
+        // Reject reserved label lengths 64..191 ((len & 0xC0) == 0x40 or 0x80)
+        if ((len & 0xC0) != 0) return null;
+
         // Standard label: 1..63 bytes
         pos += 1;
         if (pos + len > bytes.len) return null;
+        if (!std.unicode.utf8ValidateSlice(bytes[pos .. pos + len])) return null;
         if (out_len + len + 1 > out_buf.len) return null;
 
         @memcpy(out_buf[out_len .. out_len + len], bytes[pos .. pos + len]);
@@ -494,4 +504,38 @@ test "forEachIp A and AAAA" {
     try std.testing.expectEqual(@as(u8, 0x01), ctx.ips[1].v6[1]);
 
     try std.testing.expectEqual(@as(u32, 3600), getMinTtl(&resp));
+}
+
+test "skipName and decompressQname bounds, reserved label lengths, and UTF-8 validation" {
+    // 1. skipName must reject truncated 1-byte compression pointer at end of buffer
+    const truncated_ptr = [_]u8{ 3, 'w', 'w', 'w', 0xC0 };
+    try std.testing.expect(skipName(&truncated_ptr, 0) == null);
+
+    // 2. skipName must accept valid 2-byte compression pointer
+    const valid_ptr = [_]u8{ 3, 'w', 'w', 'w', 0xC0, 0x0C };
+    try std.testing.expectEqual(@as(usize, 6), skipName(&valid_ptr, 0).?);
+
+    // 3. skipName must reject reserved label lengths 64..191 (0x40..0xBF)
+    var buf_reserved: [80]u8 = @splat('a');
+    buf_reserved[0] = 0x41; // 65 (reserved 01xxxxxx)
+    buf_reserved[66] = 0;
+    try std.testing.expect(skipName(&buf_reserved, 0) == null);
+
+    var name_buf: [256]u8 = undefined;
+    try std.testing.expect(decompressQname(&buf_reserved, 0, &name_buf) == null);
+
+    var buf_reserved2: [140]u8 = @splat('a');
+    buf_reserved2[0] = 0x80; // 128 (reserved 10xxxxxx)
+    buf_reserved2[129] = 0;
+    try std.testing.expect(skipName(&buf_reserved2, 0) == null);
+    try std.testing.expect(decompressQname(&buf_reserved2, 0, &name_buf) == null);
+
+    // 4. decompressQname must reject invalid UTF-8 sequences inside labels
+    const bad_utf8 = [_]u8{ 2, 0xFF, 0xFE, 0 };
+    try std.testing.expect(decompressQname(&bad_utf8, 0, &name_buf) == null);
+
+    // 5. decompressQname must accept valid UTF-8 labels
+    const valid_utf8 = [_]u8{ 6, 0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87, 3, 'c', 'o', 'm', 0 };
+    const res = decompressQname(&valid_utf8, 0, &name_buf).?;
+    try std.testing.expectEqualStrings("\xE4\xB8\xAD\xE6\x96\x87.com", res.name);
 }

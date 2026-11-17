@@ -63,7 +63,7 @@ pub const Hosts = struct {
     ptr6: std.AutoHashMap([16]u8, []const u8),
     enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     no_ipv6: bool = false,
-    ttl: u32 = 300,
+    ttl: u32 = 3600,
 
     pub fn init(allocator: std.mem.Allocator) Hosts {
         return .{
@@ -193,39 +193,50 @@ pub const Hosts = struct {
         const fd: i32 = @intCast(signed_res);
         defer _ = std.os.linux.close(fd);
 
-        var buf: [65536]u8 = undefined;
-        var total_read: usize = 0;
+        var content = std.ArrayListUnmanaged(u8).empty;
+        defer content.deinit(self.allocator);
+
+        var chunk: [4096]u8 = undefined;
         while (true) {
-            const rc = std.os.linux.read(fd, buf[total_read..].ptr, buf.len - total_read);
-            const signed: isize = @bitCast(rc);
-            if (signed <= 0) break;
-            total_read += @intCast(signed);
-            if (total_read >= buf.len) break;
+            const rc = std.os.linux.read(fd, &chunk, chunk.len);
+            const n_signed: isize = @bitCast(rc);
+            if (n_signed < 0) {
+                if (std.os.linux.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (n_signed == 0) break;
+            const n: usize = @intCast(n_signed);
+            try content.appendSlice(self.allocator, chunk[0..n]);
         }
 
-        try self.parseContent(buf[0..total_read]);
+        try self.parseContent(content.items);
     }
 
     pub fn parseContent(self: *Hosts, content: []const u8) !void {
         var line_it = std.mem.splitScalar(u8, content, '\n');
         while (line_it.next()) |raw_line| {
-            var line = raw_line;
-            if (std.mem.indexOfScalar(u8, line, '#')) |idx| {
-                line = line[0..idx];
-            }
-            line = std.mem.trim(u8, line, " \t\r\n");
-            if (line.len == 0) continue;
-
-            var tok_it = std.mem.tokenizeAny(u8, line, " \t");
-            const ip_str = tok_it.next() orelse continue;
-
-            const ip = parseIp(ip_str) orelse continue;
-
-            while (tok_it.next()) |domain| {
-                try self.addRecord(domain, ip);
-            }
+            try self.parseLine(raw_line);
         }
     }
+
+    fn parseLine(self: *Hosts, raw_line: []const u8) !void {
+        var line = raw_line;
+        if (std.mem.indexOfScalar(u8, line, '#')) |idx| {
+            line = line[0..idx];
+        }
+        line = std.mem.trim(u8, line, " \t\r\n");
+        if (line.len == 0) return;
+
+        var tok_it = std.mem.tokenizeAny(u8, line, " \t");
+        const ip_str = tok_it.next() orelse return;
+
+        const ip = parseIp(ip_str) orelse return;
+
+        while (tok_it.next()) |domain| {
+            try self.addRecord(domain, ip);
+        }
+    }
+
 
     pub fn initFromArgs(self: *Hosts, args: []const []const u8) !void {
         for (args) |arg| {
@@ -275,32 +286,32 @@ pub const Hosts = struct {
         if (qtype == 1) { // A
             if (self.v4.get(norm)) |ips| {
                 if (ips.items.len > 0) {
-                    return try synthesizeResponseA(out_allocator, query[0..2], query[2..4], q_bytes, ips.items, self.ttl);
+                    return try synthesizeResponseA(out_allocator, query[0..12], q_bytes, ips.items, self.ttl);
                 }
             }
         } else if (qtype == 28) { // AAAA
             if (self.no_ipv6) {
                 // If domain exists in either v4 or v6, return empty NODATA reply
                 if (self.v4.contains(norm) or self.v6.contains(norm)) {
-                    return try synthesizeEmptyReply(out_allocator, query[0..2], query[2..4], q_bytes);
+                    return try synthesizeEmptyReply(out_allocator, query[0..12], q_bytes);
                 }
                 return null;
             }
 
             if (self.v6.get(norm)) |ips| {
                 if (ips.items.len > 0) {
-                    return try synthesizeResponseAAAA(out_allocator, query[0..2], query[2..4], q_bytes, ips.items, self.ttl);
+                    return try synthesizeResponseAAAA(out_allocator, query[0..12], q_bytes, ips.items, self.ttl);
                 }
             }
         } else if (qtype == 12) { // PTR
             if (parseReverseIpv4(norm)) |ipv4| {
                 if (self.ptr4.get(ipv4)) |target_domain| {
-                    return try synthesizeResponsePTR(out_allocator, query[0..2], query[2..4], q_bytes, target_domain, self.ttl);
+                    return try synthesizeResponsePTR(out_allocator, query[0..12], q_bytes, target_domain, self.ttl);
                 }
             } else if (!self.no_ipv6 and parseReverseIpv6(norm) != null) {
                 const ipv6 = parseReverseIpv6(norm).?;
                 if (self.ptr6.get(ipv6)) |target_domain| {
-                    return try synthesizeResponsePTR(out_allocator, query[0..2], query[2..4], q_bytes, target_domain, self.ttl);
+                    return try synthesizeResponsePTR(out_allocator, query[0..12], q_bytes, target_domain, self.ttl);
                 }
             }
         }
@@ -424,23 +435,37 @@ pub fn parseReverseIpv6(domain: []const u8) ?[16]u8 {
     return bytes;
 }
 
-fn getQuestionEnd(packet: []const u8) ?usize {
-    if (packet.len < 12) return null;
-    var idx: usize = 12;
+fn skipDnsName(packet: []const u8, start: usize) ?usize {
+    var idx: usize = start;
     var hops: usize = 0;
     while (idx < packet.len and hops < 128) : (hops += 1) {
         const len = packet[idx];
         if (len == 0) {
-            if (idx + 1 + 4 > packet.len) return null;
-            return idx + 1 + 4;
+            return idx + 1;
         }
         if ((len & 0xc0) == 0xc0) {
-            if (idx + 2 + 4 > packet.len) return null;
-            return idx + 2 + 4;
+            if (idx + 2 > packet.len) return null;
+            return idx + 2;
         }
+        if ((len & 0xc0) != 0) return null; // Reserved label bits
+        if (idx + 1 + len > packet.len) return null;
         idx += 1 + len;
     }
     return null;
+}
+
+fn getQuestionEnd(packet: []const u8) ?usize {
+    if (packet.len < 12) return null;
+    const qdcount = std.mem.readInt(u16, packet[4..6], .big);
+    if (qdcount == 0) return null;
+    var idx: usize = 12;
+    var q: u16 = 0;
+    while (q < qdcount) : (q += 1) {
+        const name_end = skipDnsName(packet, idx) orelse return null;
+        if (name_end + 4 > packet.len) return null;
+        idx = name_end + 4;
+    }
+    return idx;
 }
 
 pub fn encodeWireName(domain: []const u8, out: []u8) ?usize {
@@ -460,23 +485,28 @@ pub fn encodeWireName(domain: []const u8, out: []u8) ?usize {
     return out_idx + 1;
 }
 
-fn synthesizeResponseA(allocator: std.mem.Allocator, txid: []const u8, flags: []const u8, q_bytes: []const u8, ips: []const [4]u8, ttl: u32) ![]u8 {
+fn initResponseHeader(out: []u8, query_header: []const u8, q_bytes: []const u8, ancount: u16) void {
+    @memcpy(out[0..2], query_header[0..2]); // TXID
+    // QR=1, AA=0, TC=0, preserve OPCODE + RD
+    out[2] = (query_header[2] & 0x79) | 0x80;
+    // RA=1, preserve Z/AD/CD, RCODE=0 (NOERROR)
+    out[3] = (query_header[3] & 0x70) | 0x80;
+
+    @memcpy(out[4..6], query_header[4..6]); // QDCOUNT
+    std.mem.writeInt(u16, out[6..8][0..2], ancount, .big); // ANCOUNT
+    std.mem.writeInt(u16, out[8..10][0..2], 0, .big); // NSCOUNT
+    std.mem.writeInt(u16, out[10..12][0..2], 0, .big); // ARCOUNT
+
+    @memcpy(out[12 .. 12 + q_bytes.len], q_bytes);
+}
+
+fn synthesizeResponseA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [4]u8, ttl: u32) ![]u8 {
     // 12 header + q_bytes.len + ips.len * (2 name_ptr + 2 type + 2 class + 4 ttl + 2 rdlen + 4 ip)
     const ans_record_len: usize = 16;
     const total_len = 12 + q_bytes.len + ips.len * ans_record_len;
     const out = try allocator.alloc(u8, total_len);
 
-    @memcpy(out[0..2], txid);
-    const rd_bit: u8 = flags[0] & 0x01;
-    out[2] = 0x84 | rd_bit;
-    out[3] = 0x00;
-
-    std.mem.writeInt(u16, out[4..6][0..2], 1, .big); // QDCOUNT
-    std.mem.writeInt(u16, out[6..8][0..2], @intCast(ips.len), .big); // ANCOUNT
-    std.mem.writeInt(u16, out[8..10][0..2], 0, .big); // NSCOUNT
-    std.mem.writeInt(u16, out[10..12][0..2], 0, .big); // ARCOUNT
-
-    @memcpy(out[12 .. 12 + q_bytes.len], q_bytes);
+    initResponseHeader(out, query_header, q_bytes, @intCast(ips.len));
 
     var cur = 12 + q_bytes.len;
     for (ips) |ip| {
@@ -493,22 +523,12 @@ fn synthesizeResponseA(allocator: std.mem.Allocator, txid: []const u8, flags: []
     return out;
 }
 
-fn synthesizeResponseAAAA(allocator: std.mem.Allocator, txid: []const u8, flags: []const u8, q_bytes: []const u8, ips: []const [16]u8, ttl: u32) ![]u8 {
+fn synthesizeResponseAAAA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [16]u8, ttl: u32) ![]u8 {
     const ans_record_len: usize = 28;
     const total_len = 12 + q_bytes.len + ips.len * ans_record_len;
     const out = try allocator.alloc(u8, total_len);
 
-    @memcpy(out[0..2], txid);
-    const rd_bit: u8 = flags[0] & 0x01;
-    out[2] = 0x84 | rd_bit;
-    out[3] = 0x00;
-
-    std.mem.writeInt(u16, out[4..6][0..2], 1, .big);
-    std.mem.writeInt(u16, out[6..8][0..2], @intCast(ips.len), .big);
-    std.mem.writeInt(u16, out[8..10][0..2], 0, .big);
-    std.mem.writeInt(u16, out[10..12][0..2], 0, .big);
-
-    @memcpy(out[12 .. 12 + q_bytes.len], q_bytes);
+    initResponseHeader(out, query_header, q_bytes, @intCast(ips.len));
 
     var cur = 12 + q_bytes.len;
     for (ips) |ip| {
@@ -525,7 +545,7 @@ fn synthesizeResponseAAAA(allocator: std.mem.Allocator, txid: []const u8, flags:
     return out;
 }
 
-fn synthesizeResponsePTR(allocator: std.mem.Allocator, txid: []const u8, flags: []const u8, q_bytes: []const u8, target_domain: []const u8, ttl: u32) ![]u8 {
+fn synthesizeResponsePTR(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, target_domain: []const u8, ttl: u32) ![]u8 {
     var wire_domain_buf: [256]u8 = undefined;
     const wire_len = encodeWireName(target_domain, &wire_domain_buf) orelse return error.InvalidTargetDomain;
 
@@ -533,17 +553,7 @@ fn synthesizeResponsePTR(allocator: std.mem.Allocator, txid: []const u8, flags: 
     const total_len = 12 + q_bytes.len + ans_record_len;
     const out = try allocator.alloc(u8, total_len);
 
-    @memcpy(out[0..2], txid);
-    const rd_bit: u8 = flags[0] & 0x01;
-    out[2] = 0x84 | rd_bit;
-    out[3] = 0x00;
-
-    std.mem.writeInt(u16, out[4..6][0..2], 1, .big);
-    std.mem.writeInt(u16, out[6..8][0..2], 1, .big);
-    std.mem.writeInt(u16, out[8..10][0..2], 0, .big);
-    std.mem.writeInt(u16, out[10..12][0..2], 0, .big);
-
-    @memcpy(out[12 .. 12 + q_bytes.len], q_bytes);
+    initResponseHeader(out, query_header, q_bytes, 1);
 
     const cur = 12 + q_bytes.len;
     out[cur + 0] = 0xc0;
@@ -557,21 +567,11 @@ fn synthesizeResponsePTR(allocator: std.mem.Allocator, txid: []const u8, flags: 
     return out;
 }
 
-pub fn synthesizeEmptyReply(allocator: std.mem.Allocator, txid: []const u8, flags: []const u8, q_bytes: []const u8) ![]u8 {
+pub fn synthesizeEmptyReply(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8) ![]u8 {
     const total_len = 12 + q_bytes.len;
     const out = try allocator.alloc(u8, total_len);
 
-    @memcpy(out[0..2], txid);
-    const rd_bit: u8 = flags[0] & 0x01;
-    out[2] = 0x84 | rd_bit;
-    out[3] = 0x00; // NOERROR, ANCOUNT=0
-
-    std.mem.writeInt(u16, out[4..6][0..2], 1, .big);
-    std.mem.writeInt(u16, out[6..8][0..2], 0, .big); // ANCOUNT = 0
-    std.mem.writeInt(u16, out[8..10][0..2], 0, .big);
-    std.mem.writeInt(u16, out[10..12][0..2], 0, .big);
-
-    @memcpy(out[12..total_len], q_bytes);
+    initResponseHeader(out, query_header, q_bytes, 0);
     return out;
 }
 
@@ -673,4 +673,36 @@ test "hosts file loading and case insensitivity" {
     const resp = (try hosts.buildResponse(dummy_query, "CASE-TEST.ORG.", 1, allocator)).?;
     defer allocator.free(resp);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp[6..8], .big));
+}
+
+test "hosts default TTL 3600, AA=0 RA=1 preserve AD/CD, and QDCOUNT" {
+    const allocator = std.testing.allocator;
+    var hosts = Hosts.init(allocator);
+    defer hosts.deinit();
+
+    try std.testing.expectEqual(@as(u32, 3600), hosts.ttl);
+    try hosts.addRecord("example.com", .{ .v4 = .{ 1, 2, 3, 4 } });
+
+    // RD=1 (0x01) in byte 2, AD=1|CD=1 (0x30) in byte 3
+    const q = "\x12\x34\x01\x30\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    const resp = (try hosts.buildResponse(q, "example.com", 1, allocator)).?;
+    defer allocator.free(resp);
+
+    // QR=1, AA=0, TC=0, RD=1 -> 0x81
+    try std.testing.expectEqual(@as(u8, 0x81), resp[2]);
+    // RA=1 (0x80) | preserved AD/CD (0x30) -> 0xB0
+    try std.testing.expectEqual(@as(u8, 0xB0), resp[3]);
+    // Check TTL = 3600 (last 10 bytes: ttl(4) + rdlen(2) + ip(4))
+    const ttl_off = resp.len - 10;
+    try std.testing.expectEqual(@as(u32, 3600), std.mem.readInt(u32, resp[ttl_off..][0..4], .big));
+
+    // QDCOUNT = 2
+    const q2 = "\x12\x34\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00" ++
+        "\x07example\x03com\x00\x00\x01\x00\x01" ++
+        "\x03foo\x03bar\x00\x00\x01\x00\x01";
+    try std.testing.expectEqual(@as(?usize, q2.len), getQuestionEnd(q2));
+
+    // QDCOUNT = 0 -> null
+    const q0 = "\x12\x34\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    try std.testing.expect(getQuestionEnd(q0) == null);
 }

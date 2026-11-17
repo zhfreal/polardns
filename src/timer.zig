@@ -40,6 +40,12 @@ pub const SpinLock = struct {
     }
 };
 
+pub const ExpiredTimer = struct {
+    id: TimerId,
+    callback: TimerCallback,
+    ctx: ?*anyopaque,
+};
+
 /// Internal timer entry in the min-heap.
 pub const TimerEntry = struct {
     id: TimerId,
@@ -151,22 +157,23 @@ pub const TimerHeap = struct {
         return @intCast(diff);
     }
 
-    /// Process and fire all expired timers whose deadline is <= current_time_ms.
+    /// Pop expired timers into `out_batch` without invoking their callbacks.
     /// Recurring timers are automatically re-inserted with the next deadline.
-    /// Returns the number of fired timers.
-    pub fn fireExpired(self: *TimerHeap, current_time_ms: i64) usize {
-        var fired_count: usize = 0;
-
-        while (self.heap.items.len > 0) {
+    /// Returns the number of popped expired timers.
+    pub fn popExpiredBatch(self: *TimerHeap, current_time_ms: i64, out_batch: []ExpiredTimer) usize {
+        var n: usize = 0;
+        while (n < out_batch.len and self.heap.items.len > 0) {
             if (self.heap.items[0].deadline_ms > current_time_ms) {
                 break;
             }
 
             const top = self.popMin();
-            fired_count += 1;
-
-            // Execute callback
-            top.callback(top.ctx);
+            out_batch[n] = .{
+                .id = top.id,
+                .callback = top.callback,
+                .ctx = top.ctx,
+            };
+            n += 1;
 
             // Reschedule if periodic
             if (top.interval_ms > 0) {
@@ -174,8 +181,28 @@ pub const TimerHeap = struct {
                 self.addWithId(top.id, next_deadline, top.interval_ms, top.callback, top.ctx) catch {};
             }
         }
+        return n;
+    }
 
-        return fired_count;
+    /// Process and fire all expired timers whose deadline is <= current_time_ms.
+    /// Recurring timers are automatically re-inserted with the next deadline.
+    /// Callbacks are executed outside internal heap mutation.
+    /// Returns the number of fired timers.
+    pub fn fireExpired(self: *TimerHeap, current_time_ms: i64) usize {
+        var total_fired: usize = 0;
+
+        while (true) {
+            var batch: [32]ExpiredTimer = undefined;
+            const n = self.popExpiredBatch(current_time_ms, &batch);
+            if (n == 0) break;
+            total_fired += n;
+
+            for (batch[0..n]) |item| {
+                item.callback(item.ctx);
+            }
+        }
+
+        return total_fired;
     }
 
     fn popMin(self: *TimerHeap) TimerEntry {
@@ -286,9 +313,24 @@ pub const ThreadSafeTimer = struct {
     }
 
     pub fn fireExpired(self: *ThreadSafeTimer, current_time_ms: i64) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.heap.fireExpired(current_time_ms);
+        var total_fired: usize = 0;
+
+        while (true) {
+            var batch: [32]ExpiredTimer = undefined;
+            const n = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                break :blk self.heap.popExpiredBatch(current_time_ms, &batch);
+            };
+            if (n == 0) break;
+            total_fired += n;
+
+            for (batch[0..n]) |item| {
+                item.callback(item.ctx);
+            }
+        }
+
+        return total_fired;
     }
 
     pub fn count(self: *ThreadSafeTimer) usize {
@@ -415,4 +457,32 @@ test "timer: ThreadSafeTimer" {
     try std.testing.expectEqual(@as(usize, 1), safe_timer.count());
     try std.testing.expect(safe_timer.cancel(id));
     try std.testing.expectEqual(@as(usize, 0), safe_timer.count());
+}
+
+test "timer: ThreadSafeTimer callback reentrancy does not deadlock" {
+    const allocator = std.testing.allocator;
+    var safe_timer = ThreadSafeTimer.init(allocator);
+    defer safe_timer.deinit();
+
+    const ReentrantContext = struct {
+        timer: *ThreadSafeTimer,
+        reentrant_scheduled: bool = false,
+
+        pub fn callback(ctx_ptr: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            _ = self.timer.addTimer(100, dummyCallback, null) catch {};
+            self.reentrant_scheduled = true;
+        }
+
+        pub fn dummyCallback(_: ?*anyopaque) void {}
+    };
+
+    var ctx = ReentrantContext{ .timer = &safe_timer };
+    _ = try safe_timer.addTimer(0, ReentrantContext.callback, &ctx);
+
+    const now = nowMs();
+    const fired = safe_timer.fireExpired(now + 1);
+    try std.testing.expectEqual(@as(usize, 1), fired);
+    try std.testing.expect(ctx.reentrant_scheduled);
+    try std.testing.expectEqual(@as(usize, 1), safe_timer.count());
 }

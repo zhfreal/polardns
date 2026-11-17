@@ -5,7 +5,9 @@ const std = @import("std");
 pub const DEFAULT_UNMEASURED_RTT_MS: u32 = 10;
 pub const RTT_EMA_WEIGHT_PREV: f32 = 0.8;
 pub const RTT_EMA_WEIGHT_CURR: f32 = 0.2;
+pub const DEFAULT_ALPHA: f64 = 0.2;
 pub const DEFAULT_RTT_FAILURE_PENALTY_MS: u32 = 1000;
+pub const FAILURE_PENALTY_MS: u32 = DEFAULT_RTT_FAILURE_PENALTY_MS;
 pub const MAX_RTT_PENALTY_MS: u32 = 5000;
 pub const DEFAULT_RTT_PROBE_TIMEOUT_MS: u64 = 2000;
 pub const DEFAULT_RTT_PROBE_INTERVAL_SECS: u64 = 60;
@@ -15,13 +17,22 @@ pub const RttTracker = struct {
     allocator: std.mem.Allocator,
     rtts: std.StringHashMapUnmanaged(u32),
     rwlock: std.atomic.Value(u32), // 0: unlocked, bit 31: writer, lower 31 bits: readers count
+    alpha: f64 = DEFAULT_ALPHA,
+    failure_penalty_ms: u32 = FAILURE_PENALTY_MS,
 
     pub fn init(allocator: std.mem.Allocator) RttTracker {
         return .{
             .allocator = allocator,
             .rtts = .empty,
             .rwlock = .init(0),
+            .alpha = DEFAULT_ALPHA,
+            .failure_penalty_ms = FAILURE_PENALTY_MS,
         };
+    }
+
+    pub fn setTuning(self: *RttTracker, rtt_samples: u32, failure_penalty_ms: u32) void {
+        self.alpha = 2.0 / (@as(f64, @floatFromInt(@max(1, rtt_samples))) + 1.0);
+        self.failure_penalty_ms = failure_penalty_ms;
     }
 
     pub fn deinit(self: *RttTracker) void {
@@ -82,42 +93,42 @@ pub const RttTracker = struct {
     }
 
     /// Record a successful resolution with measured latency in milliseconds.
-    /// Updates RTT via Exponentially Weighted Moving Average (0.8 prev + 0.2 curr).
+    /// Updates RTT via Exponentially Weighted Moving Average using self.alpha.
     pub fn recordSuccess(self: *RttTracker, upstream: []const u8, measured_rtt_ms: u32) !void {
         self.lockWrite();
         defer self.unlockWrite();
 
         if (self.rtts.getPtr(upstream)) |val_ptr| {
-            const old = @as(f32, @floatFromInt(val_ptr.*));
-            const curr = @as(f32, @floatFromInt(measured_rtt_ms));
-            const new_rtt: u32 = @intFromFloat(old * RTT_EMA_WEIGHT_PREV + curr * RTT_EMA_WEIGHT_CURR);
+            const old = @as(f64, @floatFromInt(val_ptr.*));
+            const curr = @as(f64, @floatFromInt(measured_rtt_ms));
+            const new_rtt: u32 = @intFromFloat(old * (1.0 - self.alpha) + curr * self.alpha);
             val_ptr.* = new_rtt;
         } else {
             const key_copy = try self.allocator.dupe(u8, upstream);
             errdefer self.allocator.free(key_copy);
 
             const initial: u32 = @intFromFloat(
-                @as(f32, @floatFromInt(DEFAULT_UNMEASURED_RTT_MS)) * RTT_EMA_WEIGHT_PREV +
-                    @as(f32, @floatFromInt(measured_rtt_ms)) * RTT_EMA_WEIGHT_CURR,
+                @as(f64, @floatFromInt(DEFAULT_UNMEASURED_RTT_MS)) * (1.0 - self.alpha) +
+                    @as(f64, @floatFromInt(measured_rtt_ms)) * self.alpha,
             );
             try self.rtts.put(self.allocator, key_copy, initial);
         }
     }
 
-    /// Record a resolution failure. Adds failure penalty (+1000ms up to 5000ms max).
+    /// Record a resolution failure. Adds failure penalty (+self.failure_penalty_ms up to 5000ms max).
     pub fn recordFailure(self: *RttTracker, upstream: []const u8) !void {
         self.lockWrite();
         defer self.unlockWrite();
 
         if (self.rtts.getPtr(upstream)) |val_ptr| {
-            const sum = val_ptr.* +| DEFAULT_RTT_FAILURE_PENALTY_MS;
+            const sum = val_ptr.* +| self.failure_penalty_ms;
             val_ptr.* = @min(sum, MAX_RTT_PENALTY_MS);
         } else {
             const key_copy = try self.allocator.dupe(u8, upstream);
             errdefer self.allocator.free(key_copy);
 
-            const initial = DEFAULT_UNMEASURED_RTT_MS + DEFAULT_RTT_FAILURE_PENALTY_MS;
-            try self.rtts.put(self.allocator, key_copy, initial);
+            const initial = DEFAULT_UNMEASURED_RTT_MS +| self.failure_penalty_ms;
+            try self.rtts.put(self.allocator, key_copy, @min(initial, MAX_RTT_PENALTY_MS));
         }
     }
 
@@ -144,6 +155,37 @@ pub const RttTracker = struct {
             pub fn lessThan(ctx: @This(), a: T, b: T) bool {
                 const rtt_a = ctx.tracker.getRtt(ctx.kfn(a));
                 const rtt_b = ctx.tracker.getRtt(ctx.kfn(b));
+                return rtt_a < rtt_b;
+            }
+        };
+
+        std.mem.sort(T, items, Sorter{ .tracker = self, .kfn = key_fn }, Sorter.lessThan);
+    }
+
+    /// Sort an array of items by their tracked RTT ascending using a stack buffer
+    /// inside the comparator so dynamic key formatters never return dangling stack slices.
+    pub fn sortByRttWithBuf(
+        self: *RttTracker,
+        comptime T: type,
+        items: []T,
+        key_fn: *const fn (item: T, buf: []u8) []const u8,
+        rnd: ?std.Random,
+    ) void {
+        if (items.len <= 1) return;
+
+        if (rnd) |r| {
+            r.shuffle(T, items);
+        }
+
+        const Sorter = struct {
+            tracker: *RttTracker,
+            kfn: *const fn (item: T, buf: []u8) []const u8,
+
+            pub fn lessThan(ctx: @This(), a: T, b: T) bool {
+                var buf_a: [512]u8 = undefined;
+                var buf_b: [512]u8 = undefined;
+                const rtt_a = ctx.tracker.getRtt(ctx.kfn(a, &buf_a));
+                const rtt_b = ctx.tracker.getRtt(ctx.kfn(b, &buf_b));
                 return rtt_a < rtt_b;
             }
         };
@@ -271,4 +313,52 @@ test "rtt: probeAll" {
     try std.testing.expectEqual(@as(u32, 13), tracker.getRtt("online.dns"));
     // offline.dns got penalty: 10 + 1000 = 1010
     try std.testing.expectEqual(@as(u32, 1010), tracker.getRtt("offline.dns"));
+}
+
+test "rtt: setTuning updates alpha and failure penalty" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    tracker.setTuning(3, 500);
+    // rtt_samples = 3 -> alpha = 2.0 / (3 + 1) = 0.5
+    // First measurement: (10 * 0.5) + (50 * 0.5) = 5 + 25 = 30
+    try tracker.recordSuccess("8.8.8.8:53", 50);
+    try std.testing.expectEqual(@as(u32, 30), tracker.getRtt("8.8.8.8:53"));
+
+    // Failure: 10 + 500 = 510
+    try tracker.recordFailure("1.1.1.1:53");
+    try std.testing.expectEqual(@as(u32, 510), tracker.getRtt("1.1.1.1:53"));
+}
+
+test "rtt: sortByRttWithBuf formats keys safely without dangling slices" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    const Item = struct {
+        host: []const u8,
+        port: u16,
+    };
+    const Helper = struct {
+        fn formatKey(item: Item, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "{s}:{d}", .{ item.host, item.port }) catch "";
+        }
+    };
+
+    try tracker.recordSuccess("alpha.example:853", 5);
+    try tracker.recordSuccess("beta.example:853", 30);
+    try tracker.recordFailure("gamma.example:853");
+
+    var prng = std.Random.DefaultPrng.init(42);
+    var list = [_]Item{
+        .{ .host = "gamma.example", .port = 853 },
+        .{ .host = "beta.example", .port = 853 },
+        .{ .host = "alpha.example", .port = 853 },
+    };
+    tracker.sortByRttWithBuf(Item, &list, Helper.formatKey, prng.random());
+
+    try std.testing.expectEqualStrings("alpha.example", list[0].host);
+    try std.testing.expectEqualStrings("beta.example", list[1].host);
+    try std.testing.expectEqualStrings("gamma.example", list[2].host);
 }

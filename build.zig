@@ -122,6 +122,7 @@ pub fn build(b: *std.Build) void {
             opts_mod: *std.Build.Module,
             toml_m: *std.Build.Module,
             t_lib: *std.Build.Step.Compile,
+            with_tls: bool,
         ) void {
             mod.link_libc = true;
             mod.addImport("build_options", opts_mod);
@@ -131,6 +132,10 @@ pub fn build(b: *std.Build) void {
             mod.addIncludePath(builder.path("c"));
             mod.addIncludePath(builder.path("c/tomlc99"));
             mod.linkLibrary(t_lib);
+            if (with_tls) {
+                mod.linkSystemLibrary("ssl", .{});
+                mod.linkSystemLibrary("crypto", .{});
+            }
         }
     }.apply;
 
@@ -140,7 +145,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(b, build_info_mod, build_options_mod, toml_mod, toml_lib);
+    configureModule(b, build_info_mod, build_options_mod, toml_mod, toml_lib, enable_tls or enable_quic);
 
     // Check if src/main.zig exists, otherwise fallback to build_info.zig temporarily
     const main_path = if (fileExists(b, "src/main.zig"))
@@ -153,7 +158,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(b, polardns_mod, build_options_mod, toml_mod, toml_lib);
+    configureModule(b, polardns_mod, build_options_mod, toml_mod, toml_lib, enable_tls or enable_quic);
     polardns_mod.addImport("build_info", build_info_mod);
 
     // Binary artifact step: 'polardns'
@@ -211,7 +216,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             });
-            configureModule(b, test_mod, build_options_mod, toml_mod, toml_lib);
+            configureModule(b, test_mod, build_options_mod, toml_mod, toml_lib, enable_tls or enable_quic);
             test_mod.addImport("build_info", build_info_mod);
 
             const unit_test = b.addTest(.{

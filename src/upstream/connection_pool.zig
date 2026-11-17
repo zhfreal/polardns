@@ -104,35 +104,54 @@ pub fn connectNonBlocking(
     try configureTcpSocket(fd, is_ipv6, mark, true);
 
     const sa_res = utils.toSockaddr(addr);
-    const conn_rc = std.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
-    const conn_err = std.posix.errno(conn_rc);
+    const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+
+    var conn_err: std.posix.E = .SUCCESS;
+    while (true) {
+        const conn_rc = std.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
+        conn_err = std.posix.errno(conn_rc);
+        if (conn_err == .INTR) {
+            if (timer.nowMs() >= deadline_ms) return error.ConnectionTimedOut;
+            continue;
+        }
+        break;
+    }
 
     if (conn_err != .SUCCESS) {
-        if (conn_err == .INPROGRESS) {
-            // Await connection completion via poll for writeability
-            var pfd = [_]std.posix.pollfd{
-                .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 },
-            };
+        if (conn_err == .INPROGRESS or conn_err == .AGAIN) {
+            while (true) {
+                const rem = deadline_ms - timer.nowMs();
+                if (rem <= 0) return error.ConnectionTimedOut;
 
-            const poll_res = try std.posix.poll(&pfd, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-            if (poll_res == 0) return error.ConnectionTimedOut;
+                // Await connection completion via poll for writeability
+                var pfd = [_]std.posix.pollfd{
+                    .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 },
+                };
 
-            if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) {
-                return error.ConnectionRefused;
-            }
+                const poll_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    return err;
+                };
+                if (poll_res == 0) return error.ConnectionTimedOut;
 
-            // Check SO_ERROR
-            var sock_err: c_int = 0;
-            var opt_len: std.posix.socklen_t = @sizeOf(c_int);
-            const opt_rc = std.posix.system.getsockopt(
-                fd,
-                std.posix.SOL.SOCKET,
-                std.posix.SO.ERROR,
-                &sock_err,
-                &opt_len,
-            );
-            if (std.posix.errno(opt_rc) != .SUCCESS or sock_err != 0) {
-                return error.ConnectionRefused;
+                if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) {
+                    return error.ConnectionRefused;
+                }
+
+                // Check SO_ERROR
+                var sock_err: c_int = 0;
+                var opt_len: std.posix.socklen_t = @sizeOf(c_int);
+                const opt_rc = std.posix.system.getsockopt(
+                    fd,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.ERROR,
+                    &sock_err,
+                    &opt_len,
+                );
+                if (std.posix.errno(opt_rc) != .SUCCESS or sock_err != 0) {
+                    return error.ConnectionRefused;
+                }
+                break;
             }
         } else {
             return error.ConnectionFailed;
@@ -148,13 +167,21 @@ pub fn connectNonBlocking(
 /// Pool managing connections for a single upstream destination.
 pub const SingleUpstreamPool = struct {
     max_conns: usize,
+    active_leases: usize,
     conns: std.ArrayList(TcpConnection),
     lock: timer.SpinLock,
     allocator: std.mem.Allocator,
 
+    pub const AcquireResult = union(enum) {
+        reused: TcpConnection,
+        create_slot: void,
+        limit_reached: void,
+    };
+
     pub fn init(allocator: std.mem.Allocator, max_conns: usize) SingleUpstreamPool {
         return .{
             .max_conns = max_conns,
+            .active_leases = 0,
             .conns = .empty,
             .lock = .{},
             .allocator = allocator,
@@ -179,6 +206,7 @@ pub const SingleUpstreamPool = struct {
         while (self.conns.items.len > 0) {
             const conn = self.conns.pop() orelse break;
             if (!conn.isDead()) {
+                self.active_leases += 1;
                 return conn;
             } else {
                 conn.close();
@@ -187,18 +215,62 @@ pub const SingleUpstreamPool = struct {
         return null;
     }
 
+    /// Atomically acquire a pooled alive connection or reserve a slot for a new connection
+    /// up to `max_conns` active leases.
+    pub fn acquireOrReserve(self: *SingleUpstreamPool) AcquireResult {
+        self.lock.lock();
+        defer self.lock.unlock();
+
+        while (self.conns.items.len > 0) {
+            const conn = self.conns.pop() orelse break;
+            if (!conn.isDead()) {
+                self.active_leases += 1;
+                return .{ .reused = conn };
+            } else {
+                conn.close();
+            }
+        }
+
+        if (self.active_leases >= self.max_conns) {
+            return .limit_reached;
+        }
+        self.active_leases += 1;
+        return .create_slot;
+    }
+
+    /// Release a reserved slot when establishing a new connection fails or when discarding.
+    pub fn releaseSlot(self: *SingleUpstreamPool) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.active_leases > 0) {
+            self.active_leases -= 1;
+        }
+    }
+
+    /// Discard a broken leased connection without returning it to the pool.
+    pub fn discard(self: *SingleUpstreamPool, conn: TcpConnection) void {
+        conn.close();
+        self.releaseSlot();
+    }
+
     /// Return a connection to the pool, or close it if the pool is full or dead.
     pub fn release(self: *SingleUpstreamPool, conn: TcpConnection, max_idle_ms: u64) void {
         const now = timer.nowMs();
-        if (now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)) or conn.isDead()) {
-            conn.close();
-            return;
-        }
+        const unusable = now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)) or conn.isDead();
 
         self.lock.lock();
         defer self.lock.unlock();
 
-        if (self.conns.items.len < self.max_conns) {
+        if (self.active_leases > 0) {
+            self.active_leases -= 1;
+        }
+
+        if (unusable) {
+            conn.close();
+            return;
+        }
+
+        if (self.active_leases + self.conns.items.len < self.max_conns) {
             var updated = conn;
             updated.last_used_ms = now;
             self.conns.append(self.allocator, updated) catch {
@@ -344,12 +416,40 @@ pub const ConnectionPool = struct {
     ) !TcpConnection {
         const pool = try self.getOrCreatePool(addr, mark);
 
-        if (pool.acquire()) |conn| {
-            return conn;
+        switch (pool.acquireOrReserve()) {
+            .reused => |conn| return conn,
+            .limit_reached => return error.ConnectionLimitReached,
+            .create_slot => {
+                errdefer pool.releaseSlot();
+                return try connectNonBlocking(addr, mark, connect_timeout_ms);
+            },
         }
+    }
 
-        // Establish a new connection
-        return connectNonBlocking(addr, mark, connect_timeout_ms);
+    /// Discard a broken leased connection without returning it to the pool.
+    pub fn discard(
+        self: *ConnectionPool,
+        addr: net.IpAddress,
+        mark: ?u32,
+        conn: TcpConnection,
+    ) void {
+        var key_buf: [128]u8 = undefined;
+        const key_str = formatKey(&key_buf, addr, mark) catch {
+            conn.close();
+            return;
+        };
+
+        const pool_opt = p: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :p self.pools.get(key_str);
+        };
+
+        if (pool_opt) |pool| {
+            pool.discard(conn);
+        } else {
+            conn.close();
+        }
     }
 
     /// Return a borrowed connection back to the pool.
@@ -528,4 +628,45 @@ test "connection_pool: dead connection detection" {
     const dead_reused = single_pool.acquire();
     // Dead connection was purged, so acquire returns null!
     try std.testing.expect(dead_reused == null);
+}
+
+test "connection_pool: enforces max_conns across active leases" {
+    const allocator = std.testing.allocator;
+
+    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
+    defer _ = std.posix.system.close(server_fd);
+
+    var sa_in = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
+    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = std.posix.system.listen(server_fd, 8);
+    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+
+    var bound_sa: std.posix.sockaddr.in = undefined;
+    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    const server_port = std.mem.bigToNative(u16, bound_sa.port);
+
+    const target_addr = net.IpAddress{
+        .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = server_port },
+    };
+
+    var pool = ConnectionPool.init(allocator, 2, 5000);
+    defer pool.deinit();
+
+    const c1 = try pool.lease(target_addr, null, 1000);
+    const c2 = try pool.lease(target_addr, null, 1000);
+    try std.testing.expectError(error.ConnectionLimitReached, pool.lease(target_addr, null, 1000));
+
+    pool.discard(target_addr, null, c1);
+    const c3 = try pool.lease(target_addr, null, 1000);
+    pool.release(target_addr, null, c2);
+    pool.release(target_addr, null, c3);
 }

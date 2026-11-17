@@ -60,35 +60,202 @@ pub const RwLock = struct {
 };
 
 pub const MatchLogger = struct {
+    const Entry = struct {
+        len: usize = 0,
+        inline_buf: [512]u8 = undefined,
+        heap_buf: ?[]u8 = null,
+
+        fn slice(self: *const Entry) []const u8 {
+            if (self.heap_buf) |hb| return hb[0..self.len];
+            return self.inline_buf[0..self.len];
+        }
+
+        fn freeBuf(self: *Entry, allocator: std.mem.Allocator) void {
+            if (self.heap_buf) |hb| {
+                allocator.free(hb);
+                self.heap_buf = null;
+            }
+            self.len = 0;
+        }
+    };
+    const QUEUE_CAP: usize = 4096;
+
     path: []const u8,
     fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1),
-    lock: RwLock = .{},
+    file_lock: RwLock = .{},
+    queue_lock: RwLock = .{},
+    queue: []Entry,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    wake_fd: i32 = -1,
+    stop_fd: i32 = -1,
+    thread: ?std.Thread = null,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) !*MatchLogger {
         const owned_path = try allocator.dupe(u8, path);
         errdefer allocator.free(owned_path);
 
+        const queue = try allocator.alloc(Entry, QUEUE_CAP);
+        errdefer allocator.free(queue);
+        for (queue) |*e| {
+            e.* = .{};
+        }
+
+        const wfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const signed_wfd: isize = @bitCast(wfd_res);
+        if (signed_wfd < 0) return error.EventfdInitFailed;
+        const wake_fd: i32 = @intCast(signed_wfd);
+        errdefer _ = std.os.linux.close(wake_fd);
+
+        const sfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const signed_sfd: isize = @bitCast(sfd_res);
+        if (signed_sfd < 0) return error.EventfdInitFailed;
+        const stop_fd: i32 = @intCast(signed_sfd);
+        errdefer _ = std.os.linux.close(stop_fd);
+
         const self = try allocator.create(MatchLogger);
         errdefer allocator.destroy(self);
         self.* = .{
             .path = owned_path,
             .fd = std.atomic.Value(i32).init(-1),
+            .file_lock = .{},
+            .queue_lock = .{},
+            .queue = queue,
+            .head = 0,
+            .tail = 0,
+            .count = 0,
+            .wake_fd = wake_fd,
+            .stop_fd = stop_fd,
+            .thread = null,
+            .running = std.atomic.Value(bool).init(false),
             .allocator = allocator,
         };
 
         try self.openFile();
+
+        self.running.store(true, .release);
+        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+
         return self;
     }
 
+    fn workerLoop(self: *MatchLogger) void {
+        var poll_fds = [_]std.os.linux.pollfd{
+            .{ .fd = self.wake_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
+            .{ .fd = self.stop_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
+        };
+
+        while (self.running.load(.acquire)) {
+            poll_fds[0].revents = 0;
+            poll_fds[1].revents = 0;
+
+            const rc = std.os.linux.poll(&poll_fds, 2, 50);
+            const signed_rc: isize = @bitCast(rc);
+            if (signed_rc <= 0) {
+                self.queue_lock.lock();
+                const has_pending = self.count > 0;
+                self.queue_lock.unlock();
+                if (has_pending) {
+                    self.flushPending();
+                }
+                continue;
+            }
+
+            if (poll_fds[1].revents & std.os.linux.POLL.IN != 0) {
+                break;
+            }
+
+            if (poll_fds[0].revents & std.os.linux.POLL.IN != 0) {
+                var val: u64 = 0;
+                _ = std.os.linux.read(self.wake_fd, std.mem.asBytes(&val), 8);
+            }
+
+            self.flushPending();
+        }
+    }
+
+    fn drainPendingLocked(self: *MatchLogger) void {
+        while (true) {
+            var local_entries: [32]Entry = undefined;
+            var batch_count: usize = 0;
+            {
+                self.queue_lock.lock();
+                defer self.queue_lock.unlock();
+
+                while (self.count > 0 and batch_count < local_entries.len) {
+                    local_entries[batch_count] = self.queue[self.head];
+                    self.queue[self.head].heap_buf = null;
+                    self.queue[self.head].len = 0;
+                    self.head = (self.head + 1) % QUEUE_CAP;
+                    self.count -= 1;
+                    batch_count += 1;
+                }
+            }
+
+            if (batch_count == 0) break;
+
+            const fd = self.fd.load(.acquire);
+            for (local_entries[0..batch_count]) |*entry| {
+                defer entry.freeBuf(self.allocator);
+                if (fd >= 0) {
+                    const s = entry.slice();
+                    var written: usize = 0;
+                    while (written < s.len) {
+                        const rc = std.os.linux.write(fd, s[written..].ptr, s.len - written);
+                        const signed: isize = @bitCast(rc);
+                        if (signed < 0) {
+                            if (std.os.linux.errno(rc) == .INTR) continue;
+                            break;
+                        }
+                        if (signed == 0) break;
+                        written += @intCast(signed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn flushPending(self: *MatchLogger) void {
+        self.file_lock.lock();
+        defer self.file_lock.unlock();
+        self.drainPendingLocked();
+    }
+
+    pub fn flush(self: *MatchLogger) void {
+        self.flushPending();
+    }
+
+    pub fn stop(self: *MatchLogger) void {
+        if (!self.running.swap(false, .acq_rel)) return;
+        if (self.stop_fd >= 0) {
+            const val: u64 = 1;
+            _ = std.os.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
+        }
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
     pub fn deinit(self: *MatchLogger) void {
+        self.stop();
+        self.flushPending();
         self.closeFile();
+        for (self.queue) |*entry| {
+            entry.freeBuf(self.allocator);
+        }
+        if (self.wake_fd >= 0) _ = std.os.linux.close(self.wake_fd);
+        if (self.stop_fd >= 0) _ = std.os.linux.close(self.stop_fd);
+        self.allocator.free(self.queue);
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
 
     fn openFile(self: *MatchLogger) !void {
-        var path_z: [512:0]u8 = undefined;
+        var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
         if (self.path.len >= path_z.len) return error.NameTooLong;
         @memcpy(path_z[0..self.path.len], self.path);
         path_z[self.path.len] = 0;
@@ -109,30 +276,54 @@ pub const MatchLogger = struct {
     }
 
     pub fn reopen(self: *MatchLogger) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.file_lock.lock();
+        defer self.file_lock.unlock();
+
+        // Drain pending entries to the old file before closing
+        self.drainPendingLocked();
 
         self.closeFile();
         try self.openFile();
     }
 
     pub fn log(self: *MatchLogger, domain: []const u8, tag: Tag, rule: []const u8) void {
-        const fd = self.fd.load(.acquire);
-        if (fd < 0) return;
-
-        var buf: [512]u8 = undefined;
         const tag_name = tag.name();
-        const line = std.fmt.bufPrint(&buf, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
+        const total_len = domain.len + 1 + tag_name.len + 1 + rule.len + 1;
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        var inline_tmp: [512]u8 = undefined;
+        var heap_tmp: ?[]u8 = null;
+        const formatted: []const u8 = if (total_len <= inline_tmp.len) blk: {
+            break :blk std.fmt.bufPrint(&inline_tmp, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
+        } else blk: {
+            const alloc_buf = std.fmt.allocPrint(self.allocator, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
+            heap_tmp = alloc_buf;
+            break :blk alloc_buf;
+        };
 
-        var written: usize = 0;
-        while (written < line.len) {
-            const rc = std.os.linux.write(fd, line[written..].ptr, line.len - written);
-            const signed: isize = @bitCast(rc);
-            if (signed <= 0) break;
-            written += @intCast(signed);
+        self.queue_lock.lock();
+        if (self.count < QUEUE_CAP) {
+            const entry = &self.queue[self.tail];
+            entry.freeBuf(self.allocator);
+            if (heap_tmp) |hb| {
+                entry.heap_buf = hb;
+                entry.len = hb.len;
+                heap_tmp = null;
+            } else {
+                @memcpy(entry.inline_buf[0..formatted.len], formatted);
+                entry.len = formatted.len;
+            }
+            self.tail = (self.tail + 1) % QUEUE_CAP;
+            self.count += 1;
+
+            if (self.wake_fd >= 0) {
+                const val: u64 = 1;
+                _ = std.os.linux.write(self.wake_fd, std.mem.asBytes(&val), 8);
+            }
+        }
+        self.queue_lock.unlock();
+
+        if (heap_tmp) |hb| {
+            self.allocator.free(hb);
         }
     }
 };
@@ -140,6 +331,8 @@ pub const MatchLogger = struct {
 pub const RuleEngine = struct {
     allocator: std.mem.Allocator,
     lock: RwLock = .{},
+    stdin_lock: RwLock = .{},
+    cached_stdin: ?[]u8 = null,
     adblock: DnlMatcher,
     routing: DnlMatcher,
     logger: ?*MatchLogger = null,
@@ -159,6 +352,10 @@ pub const RuleEngine = struct {
 
         self.adblock.deinit();
         self.routing.deinit();
+        if (self.cached_stdin) |cs| {
+            self.allocator.free(cs);
+            self.cached_stdin = null;
+        }
         if (self.logger) |lg| {
             lg.deinit();
             self.logger = null;
@@ -253,8 +450,35 @@ pub const RuleEngine = struct {
         else
             false;
 
-        // Read file contents
-        var path_z: [512:0]u8 = undefined;
+        if (std.mem.eql(u8, clean_path, "-")) {
+            self.stdin_lock.lock();
+            if (self.cached_stdin) |cached| {
+                self.stdin_lock.unlock();
+                try self.parseContent(matcher, cached, target_tag, is_yaml, is_adblock);
+                return;
+            }
+            var stdin_content = std.ArrayListUnmanaged(u8).empty;
+            defer stdin_content.deinit(self.allocator);
+            var stdin_chunk: [4096]u8 = undefined;
+            while (true) {
+                const rc = std.os.linux.read(0, &stdin_chunk, stdin_chunk.len);
+                const n_signed: isize = @bitCast(rc);
+                if (n_signed < 0) {
+                    if (std.os.linux.errno(rc) == .INTR) continue;
+                    self.stdin_lock.unlock();
+                    return error.ReadFailed;
+                }
+                if (n_signed == 0) break;
+                const n: usize = @intCast(n_signed);
+                try stdin_content.appendSlice(self.allocator, stdin_chunk[0..n]);
+            }
+            self.cached_stdin = self.allocator.dupe(u8, stdin_content.items) catch null;
+            self.stdin_lock.unlock();
+            try self.parseContent(matcher, stdin_content.items, target_tag, is_yaml, is_adblock);
+            return;
+        }
+
+        var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
         if (clean_path.len >= path_z.len) return error.NameTooLong;
         @memcpy(path_z[0..clean_path.len], clean_path);
         path_z[clean_path.len] = 0;
@@ -265,37 +489,41 @@ pub const RuleEngine = struct {
         const fd: i32 = @intCast(signed_res);
         defer _ = std.os.linux.close(fd);
 
-        var buf: [131072]u8 = undefined;
-        var total_read: usize = 0;
+        var content = std.ArrayListUnmanaged(u8).empty;
+        defer content.deinit(self.allocator);
+
+        var chunk: [4096]u8 = undefined;
         while (true) {
-            const rc = std.os.linux.read(fd, buf[total_read..].ptr, buf.len - total_read);
-            const signed: isize = @bitCast(rc);
-            if (signed <= 0) break;
-            total_read += @intCast(signed);
-            if (total_read >= buf.len) break;
+            const rc = std.os.linux.read(fd, &chunk, chunk.len);
+            const n_signed: isize = @bitCast(rc);
+            if (n_signed < 0) {
+                if (std.os.linux.errno(rc) == .INTR) continue;
+                return error.ReadFailed;
+            }
+            if (n_signed == 0) break;
+            const n: usize = @intCast(n_signed);
+            try content.appendSlice(self.allocator, chunk[0..n]);
         }
 
-        try self.parseContent(matcher, buf[0..total_read], target_tag, is_yaml, is_adblock);
+        try self.parseContent(matcher, content.items, target_tag, is_yaml, is_adblock);
     }
 
     pub fn parseContent(self: *RuleEngine, matcher: *DnlMatcher, content: []const u8, default_tag: Tag, is_yaml_hint: bool, is_adblock: bool) !void {
         _ = is_adblock;
         var in_rule_array = false;
-        var is_yaml = if (enable_yaml) is_yaml_hint else false;
+        const is_yaml = if (enable_yaml) is_yaml_hint else false;
 
         var line_it = std.mem.splitScalar(u8, content, '\n');
-        while (line_it.next()) |raw_line| {
-            var line = stripComment(raw_line);
+        while (line_it.next()) |line_raw| {
+            var line = stripComment(line_raw);
             line = std.mem.trim(u8, line, " \t\r\n");
             if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
 
-            if (enable_yaml and (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:"))) {
-                is_yaml = true;
-                in_rule_array = true;
-                continue;
-            }
-
             if (enable_yaml and is_yaml) {
+                if (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:")) {
+                    in_rule_array = true;
+                    continue;
+                }
                 if (in_rule_array and line[0] == '-') {
                     var item = std.mem.trim(u8, line[1..], " \t\r\n");
                     item = stripQuotes(item);
@@ -306,6 +534,7 @@ pub const RuleEngine = struct {
             }
         }
     }
+
 
     fn parseRuleItem(self: *RuleEngine, matcher: *DnlMatcher, raw_item: []const u8, default_tag: Tag) !void {
         _ = self;
@@ -349,6 +578,10 @@ pub const RuleEngine = struct {
                     const pat = firstField(rest);
                     try matcher.addClassicalWildcard(pat, tag);
                     return;
+                } else if (std.mem.eql(u8, type_upper, "DOMAIN-REGEX")) {
+                    const regex_pat = stripTrailingTarget(rest);
+                    try matcher.addRegex(regex_pat, tag, item);
+                    return;
                 } else if (isNonDomainRuleType(type_upper)) {
                     // Non-domain Clash types (IP-CIDR, GEOIP, PROCESS-NAME, etc.): ignore
                     return;
@@ -356,8 +589,10 @@ pub const RuleEngine = struct {
             }
         }
 
-        // Check if there are whitespace separated fields
-        var tok_it = std.mem.tokenizeAny(u8, item, " \t");
+        // Classical bare comma-separated rule (e.g. "bare.com,PROXY" or "+.example.com,DIRECT"):
+        // extract the first comma field before tokenizing.
+        const field = firstField(item);
+        var tok_it = std.mem.tokenizeAny(u8, field, " \t");
         const first_tok = tok_it.next() orelse return;
 
         // Skip standalone IP CIDR blocks (e.g. 10.0.0.0/8)
@@ -405,7 +640,40 @@ fn stripQuotes(value: []const u8) []const u8 {
     return value;
 }
 
+fn isTargetToken(value: []const u8) bool {
+    const val = std.mem.trim(u8, value, " \t\r\n");
+    if (val.len == 0) return false;
+    for (val) |b| {
+        if (!std.ascii.isAlphanumeric(b) and b != '-' and b != '_') return false;
+    }
+    return true;
+}
+
+fn stripTrailingTarget(value: []const u8) []const u8 {
+    const cur = std.mem.trim(u8, value, " \t\r\n");
+    if (std.mem.lastIndexOfScalar(u8, cur, ',')) |last_comma| {
+        const target = std.mem.trim(u8, cur[last_comma + 1 ..], " \t\r\n");
+        if (target.len > 0 and isTargetToken(target)) {
+            return std.mem.trim(u8, cur[0..last_comma], " \t\r\n");
+        }
+    }
+    return cur;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 fn stripComment(line: []const u8) []const u8 {
+    if (containsIgnoreCase(line, "DOMAIN-REGEX,")) {
+        return line;
+    }
     if (std.mem.indexOfScalar(u8, line, '#')) |idx| {
         return line[0..idx];
     }
@@ -607,4 +875,65 @@ test "rule_engine match logging and reopen" {
 
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "google.com,proxy,google.com") != null);
+}
+
+test "rule_engine DOMAIN-REGEX parsing and matching" {
+    const allocator = std.testing.allocator;
+    var engine = try RuleEngine.init(allocator);
+    defer engine.deinit();
+
+    const rules =
+        \\DOMAIN-REGEX,^abc.*xyz\.com$,PROXY
+        \\DOMAIN-REGEX,^abc#123.*\.xyz$,MY_GROUP
+        \\DOMAIN-REGEX,^bad-tracker\d+\.com$ @adblock
+    ;
+    // File-assigned tag (Tag.Direct) is preserved; trailing target token is stripped without overwriting tag.
+    try engine.parseContent(&engine.routing, rules, Tag.Direct, false, false);
+
+    try std.testing.expect(engine.getTag("abc123xyz.com", Tag.Proxy).eql(Tag.Direct));
+    try std.testing.expect(engine.getTag("abxyz.com", Tag.Proxy).eql(Tag.Proxy));
+    try std.testing.expect(engine.getTag("abc#123xyz.xyz", Tag.Proxy).eql(Tag.Direct));
+    try std.testing.expect(engine.getTag("bad-tracker99.com", Tag.Proxy).eql(Tag.Adblock));
+}
+
+test "rule_engine bare comma classical rules, non-YAML guard, and >512B MatchLogger" {
+    const allocator = std.testing.allocator;
+    var engine = try RuleEngine.init(allocator);
+    defer engine.deinit();
+
+    // 1. Bare comma classical rules + non-YAML file ignoring YAML list mode
+    const classical_content =
+        \\payload:
+        \\  - not-parsed-as-yaml.com
+        \\bare.com,PROXY
+        \\+.subbare.com,DIRECT
+        \\10.0.0.0/8,DIRECT
+    ;
+    try engine.parseContent(&engine.routing, classical_content, Tag.Proxy, false, false);
+    try std.testing.expect(engine.getTag("bare.com", Tag.Direct).eql(Tag.Proxy));
+    try std.testing.expect(engine.getTag("a.subbare.com", Tag.Direct).eql(Tag.Proxy));
+    try std.testing.expect(engine.getTag("not-parsed-as-yaml.com", Tag.Direct).eql(Tag.Direct));
+
+    // 2. MatchLogger >512B entry without truncation or drop
+    const log_path = "/tmp/test_polardns_long_match.log";
+    const log_path_z = "/tmp/test_polardns_long_match.log\x00";
+    defer _ = std.os.linux.unlink(log_path_z.ptr);
+
+    const logger = try MatchLogger.init(allocator, log_path);
+    engine.setLogger(logger);
+
+    const a100 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const long_rule = "DOMAIN-REGEX," ++ a100 ++ a100 ++ a100 ++ a100 ++ a100 ++ a100;
+    logger.log("long.example.com", Tag.Proxy, long_rule);
+    logger.flush();
+
+    const fd_res = std.os.linux.open(log_path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd: i32 = @intCast(fd_res);
+    try std.testing.expect(fd >= 0);
+    defer _ = std.os.linux.close(fd);
+    var buf: [1024]u8 = undefined;
+    const n_raw = std.os.linux.read(fd, &buf, buf.len);
+    const n: usize = @intCast(n_raw);
+    try std.testing.expect(n > 600);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], long_rule) != null);
 }

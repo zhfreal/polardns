@@ -1,11 +1,17 @@
 //! Upstream group management (direct, proxy, fallback bootstrap resolver, custom groups, all-mode racing).
 
 const std = @import("std");
+const build_options = @import("build_options");
 const tag_mod = @import("../tag.zig");
 const transport = @import("transport.zig");
 const rtt = @import("rtt.zig");
 const udp_mux = @import("udp_mux.zig");
 const connection_pool = @import("connection_pool.zig");
+const tls = @import("tls.zig");
+const quic_client = @import("quic_client.zig");
+const dns = @import("../dns.zig");
+const hosts_mod = @import("../hosts.zig");
+const cache_mod = @import("../cache.zig");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
 const net = utils.net;
@@ -41,7 +47,40 @@ pub const PoolOptions = struct {
     max_conns_per_upstream: usize = 16,
     idle_timeout_ms: u64 = 10000,
     repeat_times: u8 = 1,
+    cert_verify: bool = false,
+    ca_certs: ?[]const u8 = null,
+    user_agent: []const u8 = "PolarDNS/1.23.0",
+    rtt_samples: u32 = 5,
+    rtt_failure_penalty: u32 = 1000,
+    h3_profile: ?[]const u8 = null,
+    h3_low_memory: bool = false,
+    quic_idle_timeout_ms: u64 = 30000,
+    socket_buffer_size: usize = 65536,
 };
+
+fn isPlainDnsProtocol(up: UpstreamProtocol) bool {
+    return switch (up) {
+        .udp, .tcp, .udp_and_tcp => true,
+        else => false,
+    };
+}
+
+fn checkProtocolEnabled(up: UpstreamProtocol) !void {
+    switch (up) {
+        .dot => {
+            if (!build_options.enable_tls) return error.TlsDisabled;
+        },
+        .doh => |h| {
+            if (!build_options.enable_tls and std.mem.startsWith(u8, h.url, "https://")) {
+                return error.TlsDisabled;
+            }
+        },
+        .doq, .doh_h3 => {
+            if (!build_options.enable_quic) return error.QuicDisabled;
+        },
+        .udp, .tcp, .udp_and_tcp => {},
+    }
+}
 
 /// Upstream Pool Manager coordinating Direct, Proxy, Fallback, and Custom groups.
 pub const UpstreamPoolManager = struct {
@@ -50,6 +89,9 @@ pub const UpstreamPoolManager = struct {
     udp_mux_v4: ?*udp_mux.UdpMultiplexer,
     udp_mux_v6: ?*udp_mux.UdpMultiplexer,
     conn_pool: *connection_pool.ConnectionPool,
+    doh_pool: transport.DohClientPool,
+    dot_pool: tls.DotConnectionPool,
+    quic_pool: ?*quic_client.QuicClientPool = null,
 
     direct_group: UpstreamGroup,
     proxy_group: UpstreamGroup,
@@ -57,6 +99,10 @@ pub const UpstreamPoolManager = struct {
     fallback_all_mode: bool,
     custom_groups: std.AutoHashMapUnmanaged(u8, UpstreamGroup),
 
+    hosts_inst: ?*hosts_mod.Hosts = null,
+    dns_cache: ?*cache_mod.DnsCache = null,
+
+    options: PoolOptions,
     timeout_ms: u64,
     out_mark: ?u32,
     repeat_times: u8,
@@ -71,25 +117,59 @@ pub const UpstreamPoolManager = struct {
             opt.max_conns_per_upstream,
             opt.idle_timeout_ms,
         );
+        errdefer conn_pool.deinit();
 
-        // Optional multiplexers
-        const mux_v4 = udp_mux.UdpMultiplexer.init(allocator, false, 65536, opt.out_mark) catch null;
-        const mux_v6 = udp_mux.UdpMultiplexer.init(allocator, true, 65536, opt.out_mark) catch null;
+        const mux_buf_size = if (opt.socket_buffer_size > 0) opt.socket_buffer_size else 65536;
+        const mux_v4 = udp_mux.UdpMultiplexer.init(allocator, false, mux_buf_size, opt.out_mark) catch null;
+        errdefer if (mux_v4) |m| m.deinit();
+        const mux_v6 = udp_mux.UdpMultiplexer.init(allocator, true, mux_buf_size, opt.out_mark) catch null;
+        errdefer if (mux_v6) |m| m.deinit();
+
+        var doh_pool = transport.DohClientPool.initWithOptions(
+            allocator,
+            opt.max_conns_per_upstream,
+            opt.idle_timeout_ms,
+        );
+        errdefer doh_pool.deinit();
+
+        var dot_pool = tls.DotConnectionPool.init(allocator, opt.max_conns_per_upstream, opt.idle_timeout_ms);
+        errdefer dot_pool.deinit();
+
+        var quic_pool: ?*quic_client.QuicClientPool = null;
+        if (build_options.enable_quic) {
+            const limits = quic_client.H3ResourceLimits.fromProfile(opt.h3_profile, opt.h3_low_memory);
+            quic_pool = try quic_client.QuicClientPool.initWithOptions(
+                allocator,
+                limits,
+                opt.max_conns_per_upstream,
+                opt.quic_idle_timeout_ms,
+            );
+        }
+        errdefer if (quic_pool) |qp| qp.deinit();
 
         const self = try allocator.create(UpstreamPoolManager);
         errdefer allocator.destroy(self);
 
+        var tracker = rtt.RttTracker.init(allocator);
+        tracker.setTuning(opt.rtt_samples, opt.rtt_failure_penalty);
+
         self.* = .{
             .allocator = allocator,
-            .rtt_tracker = rtt.RttTracker.init(allocator),
+            .rtt_tracker = tracker,
             .udp_mux_v4 = mux_v4,
             .udp_mux_v6 = mux_v6,
             .conn_pool = conn_pool,
+            .doh_pool = doh_pool,
+            .dot_pool = dot_pool,
+            .quic_pool = quic_pool,
             .direct_group = UpstreamGroup.init(allocator, Tag.Direct, false),
             .proxy_group = UpstreamGroup.init(allocator, Tag.Proxy, false),
             .fallback_upstreams = .empty,
             .fallback_all_mode = false,
             .custom_groups = .empty,
+            .hosts_inst = null,
+            .dns_cache = null,
+            .options = opt,
             .timeout_ms = opt.timeout_ms,
             .out_mark = opt.out_mark,
             .repeat_times = @min(16, @max(1, opt.repeat_times)),
@@ -98,6 +178,19 @@ pub const UpstreamPoolManager = struct {
         };
 
         return self;
+    }
+
+    pub const initWithOptions = init;
+
+    pub fn setBootstrapSources(
+        self: *UpstreamPoolManager,
+        hosts_ptr: ?*hosts_mod.Hosts,
+        cache_ptr: ?*cache_mod.DnsCache,
+    ) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.hosts_inst = hosts_ptr;
+        self.dns_cache = cache_ptr;
     }
 
     pub fn deinit(self: *UpstreamPoolManager) void {
@@ -120,6 +213,13 @@ pub const UpstreamPoolManager = struct {
         if (self.udp_mux_v4) |m| m.deinit();
         if (self.udp_mux_v6) |m| m.deinit();
 
+        self.doh_pool.deinit();
+        self.dot_pool.deinit();
+        if (self.quic_pool) |qp| {
+            qp.deinit();
+            self.quic_pool = null;
+        }
+
         self.conn_pool.deinit();
         self.allocator.destroy(self.conn_pool);
 
@@ -131,6 +231,8 @@ pub const UpstreamPoolManager = struct {
 
     /// Add an upstream resolver to a specified group tag.
     pub fn addGroupUpstream(self: *UpstreamPoolManager, group_tag: Tag, up: UpstreamProtocol) !void {
+        try checkProtocolEnabled(up);
+
         self.lock.lock();
         defer self.lock.unlock();
 
@@ -150,8 +252,12 @@ pub const UpstreamPoolManager = struct {
         }
     }
 
-    /// Add a fallback bootstrap resolver (used to resolve DoT/DoH hostnames).
+    /// Add a fallback bootstrap resolver (must be plain UDP/TCP to avoid circular hostname resolution).
     pub fn addFallbackUpstream(self: *UpstreamPoolManager, up: UpstreamProtocol) !void {
+        if (!isPlainDnsProtocol(up)) {
+            return error.InvalidFallbackProtocol;
+        }
+
         self.lock.lock();
         defer self.lock.unlock();
 
@@ -218,15 +324,10 @@ pub const UpstreamPoolManager = struct {
                 for (grp.upstreams.items) |u| {
                     try upstreams_copy.append(self.allocator, u);
                 }
-            } else if (self.fallback_upstreams.items.len > 0) {
-                all_mode = self.fallback_all_mode;
-                for (self.fallback_upstreams.items) |u| {
-                    try upstreams_copy.append(self.allocator, u);
-                }
             }
         }
 
-        if (upstreams_copy.items.len == 0) return null;
+        if (upstreams_copy.items.len == 0) return error.NoUpstreamsAvailable;
 
         if (all_mode and upstreams_copy.items.len > 1) {
             return self.resolveAllMode(query, upstreams_copy.items, is_udp);
@@ -242,32 +343,31 @@ pub const UpstreamPoolManager = struct {
         targets: []UpstreamProtocol,
         is_udp: bool,
     ) !?[]u8 {
-        // Sort upstreams by estimated RTT
         const KeyExtractor = struct {
-            pub fn getKey(item: UpstreamProtocol) []const u8 {
-                var buf: [64]u8 = undefined;
-                return item.format(&buf) catch "unknown";
+            pub fn getKey(item: UpstreamProtocol, buf: []u8) []const u8 {
+                return item.format(buf) catch "unknown";
             }
         };
 
-        // Create a copy of targets for sorting
         const sorted = try self.allocator.dupe(UpstreamProtocol, targets);
         defer self.allocator.free(sorted);
 
         if (sorted.len > 1) {
-            self.rtt_tracker.sortByRtt(UpstreamProtocol, sorted, KeyExtractor.getKey, null);
+            const seed: u64 = @as(u64, @bitCast(timer.nowMs())) ^ @as(u64, @intFromPtr(&sorted));
+            var prng = std.Random.DefaultPrng.init(seed);
+            self.rtt_tracker.sortByRttWithBuf(UpstreamProtocol, sorted, KeyExtractor.getKey, prng.random());
         }
 
         var fallback_resp: ?[]u8 = null;
         defer if (fallback_resp) |fb| self.allocator.free(fb);
 
         for (sorted) |up| {
-            var key_buf: [64]u8 = undefined;
+            var key_buf: [256]u8 = undefined;
             const up_key = up.format(&key_buf) catch "unknown";
 
             const start = timer.nowMs();
             const res = if (self.repeat_times > 1)
-                try self.resolveAllMode(query, &[_]UpstreamProtocol{up}, is_udp)
+                try self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false)
             else
                 try self.resolveSingleUpstream(query, up, is_udp, self.timeout_ms);
 
@@ -276,13 +376,16 @@ pub const UpstreamPoolManager = struct {
                     const elapsed = @as(u32, @intCast(@max(1, timer.nowMs() - start)));
                     self.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
                     return resp;
-                } else {
+                } else if (UpstreamProtocol.isAcceptableResponse(resp)) {
                     self.rtt_tracker.recordFailure(up_key) catch {};
                     if (fallback_resp == null) {
                         fallback_resp = resp;
                     } else {
                         self.allocator.free(resp);
                     }
+                } else {
+                    self.rtt_tracker.recordFailure(up_key) catch {};
+                    self.allocator.free(resp);
                 }
             } else {
                 self.rtt_tracker.recordFailure(up_key) catch {};
@@ -298,12 +401,22 @@ pub const UpstreamPoolManager = struct {
     }
 
     /// All-mode racing: queries all upstreams concurrently and takes the fastest good response.
-    /// Returns immediately as soon as any upstream yields a good response, without waiting for slow or timing-out upstreams.
     pub fn resolveAllMode(
         self: *UpstreamPoolManager,
         query: []const u8,
         targets: []const UpstreamProtocol,
         is_udp: bool,
+    ) !?[]u8 {
+        return self.resolveAllModeInner(query, targets, is_udp, self.timeout_ms, true);
+    }
+
+    fn resolveAllModeInner(
+        self: *UpstreamPoolManager,
+        query: []const u8,
+        targets: []const UpstreamProtocol,
+        is_udp: bool,
+        timeout_ms: u64,
+        record_rtt: bool,
     ) !?[]u8 {
         if (targets.len == 0) return null;
 
@@ -452,7 +565,7 @@ pub const UpstreamPoolManager = struct {
                 .shared = shared,
                 .target = target,
                 .is_udp = is_udp,
-                .timeout_ms = self.timeout_ms,
+                .timeout_ms = timeout_ms,
                 .worker_id = i,
             };
             _ = self.active_race_threads.fetchAdd(1, .release);
@@ -481,21 +594,22 @@ pub const UpstreamPoolManager = struct {
         while (completed_count < spawned_count and winning_resp == null) {
             const now = timer.nowMs();
             const elapsed = now - start_time;
-            if (elapsed >= @as(i64, @intCast(self.timeout_ms))) break;
-            const remaining_ms = @as(u64, @intCast(@as(i64, @intCast(self.timeout_ms)) - elapsed));
+            if (elapsed >= @as(i64, @intCast(timeout_ms))) break;
+            const remaining_ms = @as(u64, @intCast(@as(i64, @intCast(timeout_ms)) - elapsed));
 
             var pfd = [_]std.posix.pollfd{
                 .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
             };
 
-            const poll_res = std.posix.poll(&pfd, @intCast(@min(remaining_ms, std.math.maxInt(i32)))) catch break;
-            if (poll_res == 0) break; // timeout
+            const poll_res = std.posix.poll(&pfd, @intCast(@min(remaining_ms, std.math.maxInt(i32)))) catch |err| {
+                if (err == error.Interrupted) continue;
+                break;
+            };
+            if (poll_res == 0) break;
 
-            // Drain eventfd
             var drain_buf: [8]u8 = undefined;
             _ = std.posix.system.read(wake_fd, &drain_buf, 8);
 
-            // Check newly finished workers
             shared.mutex.lock();
             for (0..total_workers) |i| {
                 if (shared.results[i].done and threads[i] != null) {
@@ -507,16 +621,20 @@ pub const UpstreamPoolManager = struct {
 
                     if (shared.results[i].resp) |resp| {
                         const target = targets[i % targets.len];
-                        var key_buf: [64]u8 = undefined;
+                        var key_buf: [256]u8 = undefined;
                         const up_key = target.format(&key_buf) catch "unknown";
 
                         if (UpstreamProtocol.isGoodResponse(resp)) {
-                            self.rtt_tracker.recordSuccess(up_key, shared.results[i].elapsed_ms) catch {};
+                            if (record_rtt) {
+                                self.rtt_tracker.recordSuccess(up_key, shared.results[i].elapsed_ms) catch {};
+                            }
                             winning_resp = resp;
                             shared.results[i].resp = null;
                             break;
-                        } else {
-                            self.rtt_tracker.recordFailure(up_key) catch {};
+                        } else if (UpstreamProtocol.isAcceptableResponse(resp)) {
+                            if (record_rtt) {
+                                self.rtt_tracker.recordFailure(up_key) catch {};
+                            }
                             if (fallback_resp == null) {
                                 fallback_resp = resp;
                                 shared.results[i].resp = null;
@@ -524,6 +642,12 @@ pub const UpstreamPoolManager = struct {
                                 self.allocator.free(resp);
                                 shared.results[i].resp = null;
                             }
+                        } else {
+                            if (record_rtt) {
+                                self.rtt_tracker.recordFailure(up_key) catch {};
+                            }
+                            self.allocator.free(resp);
+                            shared.results[i].resp = null;
                         }
                     }
                 }
@@ -531,12 +655,10 @@ pub const UpstreamPoolManager = struct {
             shared.mutex.unlock();
         }
 
-        // Notify in-flight workers that main has concluded
         shared.mutex.lock();
         shared.main_done.store(true, .release);
         shared.mutex.unlock();
 
-        // Detach any still-running threads immediately to NEVER block caller
         for (0..total_workers) |i| {
             if (threads[i]) |t| {
                 t.detach();
@@ -553,6 +675,17 @@ pub const UpstreamPoolManager = struct {
         shared.release();
         return fallback_resp;
     }
+
+    fn selectMuxForMark(self: *UpstreamPoolManager, is_ipv6: bool, per_up_mark: ?u32) ?*udp_mux.UdpMultiplexer {
+        // Only bypass the shared UdpMultiplexer when a per-upstream mark explicitly differs from out_mark.
+        if (per_up_mark) |pm| {
+            if (self.out_mark == null or self.out_mark.? != pm) {
+                return null;
+            }
+        }
+        return if (is_ipv6) self.udp_mux_v6 else self.udp_mux_v4;
+    }
+
     /// Resolve query over a single upstream endpoint.
     pub fn resolveSingleUpstream(
         self: *UpstreamPoolManager,
@@ -561,72 +694,295 @@ pub const UpstreamPoolManager = struct {
         is_udp: bool,
         timeout_ms: u64,
     ) !?[]u8 {
-        const opts = up.options();
-        const mark = opts.mark orelse self.out_mark;
+        try checkProtocolEnabled(up);
 
-        switch (up) {
-            .udp => |u| {
-                const mux = if (u.addr == .ip6) self.udp_mux_v6 else self.udp_mux_v4;
-                return transport.resolveViaUdp(query, u.addr, mux, mark, timeout_ms, self.allocator);
+        var up_opts = up.options();
+        const per_up_mark = up_opts.mark;
+        const effective_mark = per_up_mark orelse self.out_mark;
+        up_opts.mark = effective_mark;
+
+        if (!up_opts.cert_verify) {
+            up_opts.cert_verify = self.options.cert_verify;
+        }
+        if (up_opts.ca_certs == null) {
+            up_opts.ca_certs = self.options.ca_certs;
+        }
+        if (up_opts.user_agent == null) {
+            up_opts.user_agent = self.options.user_agent;
+        }
+
+        const resp_opt: ?[]u8 = switch (up) {
+            .udp => |u| blk: {
+                const mux = self.selectMuxForMark(u.addr == .ip6, per_up_mark);
+                break :blk try transport.resolveViaUdp(query, u.addr, mux, effective_mark, timeout_ms, self.allocator);
             },
-            .tcp => |t| {
-                return transport.resolveViaTcp(query, t.addr, self.conn_pool, mark, timeout_ms, self.allocator);
-            },
-            .udp_and_tcp => |ut| {
+            .tcp => |t| try transport.resolveViaTcp(query, t.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator),
+            .udp_and_tcp => |ut| blk: {
                 if (is_udp) {
-                    const mux = if (ut.addr == .ip6) self.udp_mux_v6 else self.udp_mux_v4;
-                    const udp_res = try transport.resolveViaUdp(query, ut.addr, mux, mark, timeout_ms, self.allocator);
+                    const mux = self.selectMuxForMark(ut.addr == .ip6, per_up_mark);
+                    const udp_res = try transport.resolveViaUdp(query, ut.addr, mux, effective_mark, timeout_ms, self.allocator);
                     if (udp_res) |resp| {
                         if (UpstreamProtocol.isTruncated(resp)) {
                             self.allocator.free(resp);
-                            // Retry over TCP
-                            return transport.resolveViaTcp(query, ut.addr, self.conn_pool, mark, timeout_ms, self.allocator);
-                        } else {
-                            return resp;
+                            break :blk try transport.resolveViaTcp(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator);
                         }
+                        break :blk resp;
                     }
-                    return null;
+                    break :blk null;
                 } else {
-                    return transport.resolveViaTcp(query, ut.addr, self.conn_pool, mark, timeout_ms, self.allocator);
+                    break :blk try transport.resolveViaTcp(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator);
                 }
             },
-            .dot => |d| {
-                if (d.addr) |addr| {
-                    return transport.resolveViaTcp(query, addr, self.conn_pool, mark, timeout_ms, self.allocator);
+            .dot => |d| blk: {
+                const target_addr = d.addr orelse (try self.resolveHostname(d.hostname, d.port, up_opts.bootstrap)) orelse return null;
+                break :blk try self.dot_pool.resolve(self.allocator, query, target_addr, d.hostname, up_opts, timeout_ms);
+            },
+            .doh => |h| blk: {
+                var resolved_ip_opt: ?net.IpAddress = null;
+                if (std.Uri.parse(h.url)) |uri| {
+                    if (uri.host) |h_comp| {
+                        const host_str = switch (h_comp) {
+                            .raw => |r| r,
+                            .percent_encoded => |p| p,
+                        };
+                        const is_https = std.mem.startsWith(u8, h.url, "https://");
+                        const default_p: u16 = if (is_https) transport.DEFAULT_DOH_PORT else transport.DEFAULT_HTTP_PORT;
+                        const port_num: u16 = uri.port orelse default_p;
+                        resolved_ip_opt = self.resolveHostname(host_str, port_num, up_opts.bootstrap) catch null;
+                    }
+                } else |_| {}
+                break :blk try self.doh_pool.resolveWithIp(self.allocator, h.url, resolved_ip_opt, query, up_opts, timeout_ms);
+            },
+            .doq => |q| blk: {
+                const target_addr = q.addr orelse (try self.resolveHostname(q.hostname, q.port, up_opts.bootstrap)) orelse return null;
+                if (self.quic_pool) |qp| {
+                    break :blk try qp.resolveDoq(self.allocator, query, target_addr, q.hostname, up_opts, timeout_ms);
+                } else {
+                    break :blk try quic_client.resolveViaDoq(self.allocator, query, target_addr, q.hostname, up_opts, timeout_ms);
                 }
+            },
+            .doh_h3 => |h3| blk: {
+                var resolved_ip_opt: ?net.IpAddress = null;
+                if (std.Uri.parse(h3.url)) |uri| {
+                    if (uri.host) |h_comp| {
+                        const host_str = switch (h_comp) {
+                            .raw => |r| r,
+                            .percent_encoded => |p| p,
+                        };
+                        const port_num: u16 = uri.port orelse 443;
+                        resolved_ip_opt = self.resolveHostname(host_str, port_num, up_opts.bootstrap) catch null;
+                    }
+                } else |_| {}
+                if (self.quic_pool) |qp| {
+                    break :blk try qp.resolveDoh3(self.allocator, query, h3.url, resolved_ip_opt, up_opts, timeout_ms);
+                } else {
+                    break :blk try quic_client.resolveViaDoh3(self.allocator, query, h3.url, up_opts, timeout_ms);
+                }
+            },
+        };
+
+        if (resp_opt) |resp| {
+            if (!transport.validateUpstreamResponse(query, resp)) {
+                self.allocator.free(resp);
                 return null;
-            },
-            .doh => return null,
-            .doq => return null,
+            }
+            return resp;
         }
+        return null;
     }
 
-    /// Resolve a hostname to an IP address using fallback bootstrap resolvers.
+    fn pickRandomIpFromResponse(resp: []const u8, port: u16, seed: u64) ?net.IpAddress {
+        const CollectCtx = struct {
+            ips: [16]net.IpAddress = undefined,
+            count: usize = 0,
+            port: u16,
+
+            pub fn cb(ctx: *@This(), ip: dns.IpAddr) bool {
+                if (ctx.count >= ctx.ips.len) return false;
+                ctx.ips[ctx.count] = switch (ip) {
+                    .v4 => |b| net.IpAddress{ .ip4 = .{ .bytes = b, .port = ctx.port } },
+                    .v6 => |b| net.IpAddress{ .ip6 = .{ .bytes = b, .port = ctx.port } },
+                };
+                ctx.count += 1;
+                return true;
+            }
+        };
+
+        var collect = CollectCtx{ .port = port };
+        _ = dns.parser.forEachIp(resp, &collect, CollectCtx.cb);
+        if (collect.count == 0) return null;
+        if (collect.count == 1) return collect.ips[0];
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const idx = prng.random().intRangeLessThan(usize, 0, collect.count);
+        return collect.ips[idx];
+    }
+
+    /// Resolve a hostname to an IP address without calling getaddrinfo (preventing DNS resolution loops).
+    /// Check order: IP literal -> hosts_inst -> dns_cache -> bootstrap / fallback_upstreams (UDP/TCP only).
     pub fn resolveHostname(
         self: *UpstreamPoolManager,
         hostname: []const u8,
         port: u16,
-    ) !?net.IpAddress {
-        _ = port;
-        if (net.IpAddress.parse(hostname, 0)) |ip| {
+        bootstrap: ?[]const u8,
+    ) anyerror!?net.IpAddress {
+        var host_only = hostname;
+        var effective_port = port;
+
+        // Strip IPv6 brackets [2001:db8::1]:53 or [2001:db8::1]
+        if (host_only.len > 0 and host_only[0] == '[') {
+            if (std.mem.indexOfScalar(u8, host_only, ']')) |close| {
+                if (host_only.len > close + 1 and host_only[close + 1] == ':') {
+                    if (utils.parsePort(host_only[close + 2 ..])) |p| {
+                        effective_port = p;
+                    }
+                }
+                host_only = host_only[1..close];
+            }
+        } else if (std.mem.indexOfScalar(u8, host_only, ':')) |colon| {
+            if (std.mem.lastIndexOfScalar(u8, host_only, ':') == colon) {
+                if (utils.parsePort(host_only[colon + 1 ..])) |p| {
+                    effective_port = p;
+                    host_only = host_only[0..colon];
+                }
+            }
+        }
+
+        // 1. Check if IP literal
+        if (net.IpAddress.parse(host_only, effective_port)) |ip| {
             return ip;
         } else |_| {}
 
-        // Build A query for hostname
-        // If fallback upstreams are configured, resolve through fallback
-        self.lock.lock();
-        const fb_len = self.fallback_upstreams.items.len;
-        self.lock.unlock();
+        host_only = std.mem.trim(u8, host_only, " \t\r\n");
+        const domain_clean = std.mem.trimEnd(u8, host_only, ".");
+        if (domain_clean.len == 0) return null;
 
-        if (fb_len == 0) return null;
+        // 2. Check hosts_inst
+        if (self.hosts_inst) |h| {
+            var ips: [4]@import("../hosts.zig").IpAddr = undefined;
+            const n_v4 = h.getIps(domain_clean, 1, &ips);
+            if (n_v4 > 0) {
+                switch (ips[0]) {
+                    .v4 => |b| return net.IpAddress{ .ip4 = .{ .bytes = b, .port = effective_port } },
+                    .v6 => |b| return net.IpAddress{ .ip6 = .{ .bytes = b, .port = effective_port } },
+                }
+            }
+            const n_v6 = h.getIps(domain_clean, 28, &ips);
+            if (n_v6 > 0) {
+                switch (ips[0]) {
+                    .v4 => |b| return net.IpAddress{ .ip4 = .{ .bytes = b, .port = effective_port } },
+                    .v6 => |b| return net.IpAddress{ .ip6 = .{ .bytes = b, .port = effective_port } },
+                }
+            }
+        }
 
-        // Dummy resolution stub returning null if unresolvable
+        const rand_seed: u64 = @as(u64, @bitCast(timer.nowMs())) ^ @as(u64, @intFromPtr(&domain_clean));
+
+        // 3. Check dns_cache
+        if (self.dns_cache) |c| {
+            var key_buf: [260]u8 = undefined;
+            if (std.fmt.bufPrint(&key_buf, "{s}:1", .{domain_clean})) |key| {
+                if (try c.getCloned(self.allocator, key)) |cached| {
+                    defer cached.deinit(self.allocator);
+                    if (pickRandomIpFromResponse(cached.dataSlice(), effective_port, rand_seed)) |resolved| {
+                        return resolved;
+                    }
+                }
+            } else |_| {}
+
+            if (std.fmt.bufPrint(&key_buf, "{s}:28", .{domain_clean})) |key| {
+                if (try c.getCloned(self.allocator, key)) |cached| {
+                    defer cached.deinit(self.allocator);
+                    if (pickRandomIpFromResponse(cached.dataSlice(), effective_port, rand_seed)) |resolved| {
+                        return resolved;
+                    }
+                }
+            } else |_| {}
+        }
+
+        // 4. Collect thread-safe plain UDP/TCP bootstrap/fallback targets
+        var targets_list: std.ArrayList(UpstreamProtocol) = .empty;
+        defer targets_list.deinit(self.allocator);
+        var use_all_mode = false;
+
+        if (bootstrap) |bs| {
+            if (transport.parseUpstream(bs)) |parsed_bs| {
+                if (isPlainDnsProtocol(parsed_bs)) {
+                    try targets_list.append(self.allocator, parsed_bs);
+                }
+            }
+        }
+        if (targets_list.items.len == 0) {
+            self.lock.lock();
+            use_all_mode = self.fallback_all_mode;
+            for (self.fallback_upstreams.items) |fb| {
+                if (isPlainDnsProtocol(fb)) {
+                    try targets_list.append(self.allocator, fb);
+                }
+            }
+            self.lock.unlock();
+        }
+
+        if (targets_list.items.len == 0) return null;
+
+        if (!use_all_mode and targets_list.items.len > 1) {
+            var prng = std.Random.DefaultPrng.init(rand_seed);
+            prng.random().shuffle(UpstreamProtocol, targets_list.items);
+        }
+
+        var q_buf: [512]u8 = undefined;
+        const rand_id: u16 = @truncate(rand_seed);
+        const query_types = [_]u16{ 1, 28 }; // A, then AAAA
+
+        for (query_types) |qtype| {
+            const txid: u16 = if (qtype == 1) rand_id else rand_id +% 1;
+            const q_pkt = dns.builder.buildQuery(domain_clean, qtype, txid, &q_buf) orelse continue;
+
+            if (use_all_mode and targets_list.items.len > 1) {
+                if (self.resolveAllModeInner(q_pkt, targets_list.items, true, 2000, false) catch null) |resp| {
+                    defer self.allocator.free(resp);
+                    if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
+                        const ttl = @max(dns.parser.getMinTtl(resp), 60);
+                        if (self.dns_cache) |c| {
+                            var kbuf: [260]u8 = undefined;
+                            if (std.fmt.bufPrint(&kbuf, "{s}:{d}", .{ domain_clean, qtype })) |key| {
+                                c.insert(key, resp, ttl) catch {};
+                            } else |_| {}
+                        }
+                        return resolved_ip;
+                    }
+                }
+            } else {
+                for (targets_list.items) |target| {
+                    if (self.resolveSingleUpstream(q_pkt, target, true, 2000) catch null) |resp| {
+                        defer self.allocator.free(resp);
+                        if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
+                            const ttl = @max(dns.parser.getMinTtl(resp), 60);
+                            if (self.dns_cache) |c| {
+                                var kbuf: [260]u8 = undefined;
+                                if (std.fmt.bufPrint(&kbuf, "{s}:{d}", .{ domain_clean, qtype })) |key| {
+                                    c.insert(key, resp, ttl) catch {};
+                                } else |_| {}
+                            }
+                            return resolved_ip;
+                        }
+                    }
+                }
+            }
+        }
+
         return null;
     }
 
-    /// Prune idle connections across connection pool.
+    /// Prune idle or dead connections across TCP, DoH, DoT, and QUIC pools.
     pub fn pruneIdle(self: *UpstreamPoolManager) usize {
-        return self.conn_pool.pruneIdle();
+        var total: usize = self.conn_pool.pruneIdle();
+        total += self.doh_pool.pruneIdle();
+        total += self.dot_pool.pruneIdle();
+        if (self.quic_pool) |qp| {
+            qp.pruneIdle(self.options.quic_idle_timeout_ms);
+        }
+        return total;
     }
 };
 
@@ -657,10 +1013,35 @@ test "pool: group management and configuration" {
     try std.testing.expect(!mgr.proxy_group.all_mode);
 }
 
+test "pool: feature guards reject disabled TLS/QUIC and non-UDP/TCP fallback" {
+    const allocator = std.testing.allocator;
+    const mgr = try UpstreamPoolManager.init(allocator, .{});
+    defer mgr.deinit();
+
+    const dot_up = transport.parseUpstream("tls://1.1.1.1:853").?;
+    const doh_up = transport.parseUpstream("https://dns.google/dns-query").?;
+    const doq_up = transport.parseUpstream("doq://dns.adguard-dns.com:853").?;
+    const h3_up = transport.parseUpstream("h3://dns.google/dns-query").?;
+
+    // Non-UDP/TCP fallback is always rejected to prevent circular resolution
+    try std.testing.expectError(error.InvalidFallbackProtocol, mgr.addFallbackUpstream(dot_up));
+    try std.testing.expectError(error.InvalidFallbackProtocol, mgr.addFallbackUpstream(doh_up));
+    try std.testing.expectError(error.InvalidFallbackProtocol, mgr.addFallbackUpstream(doq_up));
+    try std.testing.expectError(error.InvalidFallbackProtocol, mgr.addFallbackUpstream(h3_up));
+
+    if (!build_options.enable_tls) {
+        try std.testing.expectError(error.TlsDisabled, mgr.addGroupUpstream(Tag.Direct, dot_up));
+        try std.testing.expectError(error.TlsDisabled, mgr.addGroupUpstream(Tag.Direct, doh_up));
+    }
+    if (!build_options.enable_quic) {
+        try std.testing.expectError(error.QuicDisabled, mgr.addGroupUpstream(Tag.Direct, doq_up));
+        try std.testing.expectError(error.QuicDisabled, mgr.addGroupUpstream(Tag.Direct, h3_up));
+    }
+}
+
 test "pool: sequential resolution with loopback mock" {
     const allocator = std.testing.allocator;
 
-    // Local mock server
     const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
     try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
     const server_fd: std.posix.system.fd_t = @intCast(s_rc);
@@ -688,7 +1069,6 @@ test "pool: sequential resolution with loopback mock" {
             const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
             if (std.posix.errno(n) != .SUCCESS) return;
 
-            // Synthesize NOERROR response (QR=1, byte 2 |= 0x80)
             if (n >= 12) {
                 buf[2] |= 0x80;
                 buf[3] = 0x80; // NOERROR, RA=1
@@ -718,7 +1098,6 @@ test "pool: sequential resolution with loopback mock" {
 test "pool: all-mode racing with mock responders" {
     const allocator = std.testing.allocator;
 
-    // Server 1 (fast responder)
     const s1_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
     const fd1: std.posix.system.fd_t = @intCast(s1_rc);
     defer _ = std.posix.system.close(fd1);
@@ -734,7 +1113,6 @@ test "pool: all-mode racing with mock responders" {
     _ = std.posix.system.getsockname(fd1, @as(*std.posix.sockaddr, @ptrCast(&bound1)), &len1);
     const port1 = std.mem.bigToNative(u16, bound1.port);
 
-    // Responder 1 responds immediately with good response
     const FastResp = struct {
         fn run(fd: std.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
@@ -761,9 +1139,7 @@ test "pool: all-mode racing with mock responders" {
     const str1 = try std.fmt.bufPrint(&buf1, "127.0.0.1:{d}", .{port1});
     const up1 = transport.parseUpstream(str1).?;
 
-    // Add up1 to Proxy group with all-mode racing
     try mgr.addGroupUpstream(Tag.Proxy, up1);
-    // Add blackhole upstream as second contestant in the race
     const up_blackhole = transport.parseUpstream("192.0.2.1:5353").?;
     try mgr.addGroupUpstream(Tag.Proxy, up_blackhole);
 
@@ -776,7 +1152,6 @@ test "pool: all-mode racing with mock responders" {
     try std.testing.expect(resp != null);
     defer allocator.free(resp.?);
 
-    // Verify fastest response won immediately without waiting for blackhole timeout
     try std.testing.expect(elapsed < 200);
     try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
 }
@@ -835,4 +1210,205 @@ test "pool: repeat_times dispatches duplicate queries for loss resilience" {
     defer allocator.free(resp.?);
 
     try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
+}
+
+test "pool: resolveHostname resolves IP literal and fallback DNS without getaddrinfo" {
+    const allocator = std.testing.allocator;
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 500 });
+    defer mgr.deinit();
+
+    // 1. IP literal parsing works without fallback
+    const ip_lit = try mgr.resolveHostname("1.1.1.1", 53, null);
+    try std.testing.expect(ip_lit != null);
+    try std.testing.expectEqual(@as(u16, 53), ip_lit.?.ip4.port);
+    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, ip_lit.?.ip4.bytes);
+
+    // 2. Hostname with no hosts and no fallback returns null (getaddrinfo loop removed)
+    const no_fb = try mgr.resolveHostname("localhost", 853, null);
+    try std.testing.expect(no_fb == null);
+
+    // 3. Configure mock loopback fallback UDP DNS server answering dns.example -> 93.184.216.34 (TTL=10, clamped to 60)
+    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
+    const fd: std.posix.system.fd_t = @intCast(s_rc);
+    defer _ = std.posix.system.close(fd);
+    var sa = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    _ = std.posix.system.bind(fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
+    var bound: std.posix.sockaddr.in = undefined;
+    var blen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    _ = std.posix.system.getsockname(fd, @as(*std.posix.sockaddr, @ptrCast(&bound)), &blen);
+    const fb_port = std.mem.bigToNative(u16, bound.port);
+
+    const FallbackMock = struct {
+        fn run(lfd: std.posix.system.fd_t) void {
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = std.posix.system.recvfrom(lfd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (std.posix.errno(n) != .SUCCESS or n < 12) return;
+            const qlen: usize = @intCast(n);
+
+            var rbuf: [512]u8 = undefined;
+            @memcpy(rbuf[0..qlen], qbuf[0..qlen]);
+            rbuf[2] = 0x81;
+            rbuf[3] = 0x80; // QR=1, NOERROR
+            rbuf[6] = 0x00;
+            rbuf[7] = 0x01; // ANCOUNT=1
+            // Answer RR: pointer 0xC00C, Type A (1), Class IN (1), TTL=10s, RDLENGTH=4, 93.184.216.34
+            const ans = [_]u8{
+                0xC0, 0x0C,
+                0x00, 0x01,
+                0x00, 0x01,
+                0x00, 0x00,
+                0x00, 0x0A,
+                0x00, 0x04,
+                93,   184,
+                216,  34,
+            };
+            @memcpy(rbuf[qlen .. qlen + ans.len], &ans);
+            _ = std.posix.system.sendto(lfd, &rbuf, qlen + ans.len, 0, &csa.any, clen);
+        }
+    };
+    const fb_thread = try std.Thread.spawn(.{}, FallbackMock.run, .{fd});
+    defer fb_thread.join();
+
+    const my_cache = try cache_mod.DnsCache.init(allocator, 100, 60, 50, 60);
+    defer my_cache.deinit();
+    mgr.setBootstrapSources(null, my_cache);
+
+    var fb_str_buf: [64]u8 = undefined;
+    const fb_str = try std.fmt.bufPrint(&fb_str_buf, "127.0.0.1:{d}", .{fb_port});
+    try mgr.addFallbackUpstream(transport.parseUpstream(fb_str).?);
+
+    const resolved = try mgr.resolveHostname("dns.example:8443", 853, null);
+    try std.testing.expect(resolved != null);
+    try std.testing.expectEqual([4]u8{ 93, 184, 216, 34 }, resolved.?.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 8443), resolved.?.ip4.port);
+
+    // Cached entry should persist cleanly with TTL >= 60
+    const cached = (try my_cache.getCloned(allocator, "dns.example:1")).?;
+    defer cached.deinit(allocator);
+}
+
+test "pool: resolve returns error.NoUpstreamsAvailable when group has no upstreams" {
+    const allocator = std.testing.allocator;
+    const mgr = try UpstreamPoolManager.init(allocator, .{});
+    defer mgr.deinit();
+
+    const up_fb = transport.parseUpstream("1.1.1.1:53").?;
+    try mgr.addFallbackUpstream(up_fb);
+
+    const dummy_query = [_]u8{ 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectError(error.NoUpstreamsAvailable, mgr.resolve(&dummy_query, Tag.Direct, true));
+}
+
+test "pool: resolveHostname uses hosts_inst and dns_cache" {
+    const allocator = std.testing.allocator;
+    const mgr = try UpstreamPoolManager.init(allocator, .{});
+    defer mgr.deinit();
+
+    var my_hosts = hosts_mod.Hosts.init(allocator);
+    defer my_hosts.deinit();
+    try my_hosts.addRecord("custom.local", .{ .v4 = [4]u8{ 10, 0, 0, 1 } });
+
+    const my_cache = try cache_mod.DnsCache.init(allocator, 100, 60, 50, 60);
+    defer my_cache.deinit();
+
+    mgr.setBootstrapSources(&my_hosts, my_cache);
+
+    const hosts_ip = try mgr.resolveHostname("custom.local", 53, null);
+    try std.testing.expect(hosts_ip != null);
+    try std.testing.expectEqual([4]u8{ 10, 0, 0, 1 }, hosts_ip.?.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 53), hosts_ip.?.ip4.port);
+}
+
+test "pool: resolveSingle dispatches to DoH upstream" {
+    const allocator = std.testing.allocator;
+
+    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = std.posix.system.close(listen_fd);
+
+    var sa = std.posix.sockaddr.in{
+        .family = std.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
+    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = std.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+
+    var bound_sa: std.posix.sockaddr.in = undefined;
+    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    const port = std.mem.bigToNative(u16, bound_sa.port);
+
+    const MockDoh = struct {
+        fn run(lfd: std.posix.system.fd_t) void {
+            const client_rc = std.posix.system.accept(lfd, null, null);
+            if (std.posix.errno(client_rc) != .SUCCESS) return;
+            const cfd: std.posix.system.fd_t = @intCast(client_rc);
+            defer _ = std.posix.system.close(cfd);
+
+            var req_buf: [1024]u8 = undefined;
+            const n_read = std.posix.system.read(cfd, &req_buf, req_buf.len);
+            if (n_read <= 0) return;
+
+            const req = req_buf[0..@intCast(n_read)];
+            if (std.mem.indexOf(u8, req, "POST") == null) return;
+            if (std.mem.indexOf(u8, req, "application/dns-message") == null) return;
+
+            const http_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\x42\x42\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00";
+            _ = std.posix.system.write(cfd, http_resp, http_resp.len);
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, MockDoh.run, .{listen_fd});
+    defer thread.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{});
+    defer mgr.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/dns-query", .{port});
+
+    const up_doh = UpstreamProtocol{
+        .doh = .{
+            .url = url,
+            .opts = .{},
+        },
+    };
+
+    const dummy_query = [_]u8{ 0x42, 0x42, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const resp = try mgr.resolveSingleUpstream(&dummy_query, up_doh, true, 1000);
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+
+    try std.testing.expectEqual(@as(usize, 12), resp.?.len);
+    try std.testing.expectEqual(@as(u8, 0x42), resp.?[0]);
+    try std.testing.expectEqual(@as(u8, 0x42), resp.?[1]);
+    try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
+}
+
+test "pool: UpstreamPoolManager init, pruneIdle, and clean deinit" {
+    const allocator = std.testing.allocator;
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{
+        .max_conns_per_upstream = 4,
+        .idle_timeout_ms = 3000,
+        .h3_profile = "low",
+        .quic_idle_timeout_ms = 15000,
+        .socket_buffer_size = 131072,
+    });
+    defer mgr.deinit();
+
+    const pruned = mgr.pruneIdle();
+    try std.testing.expectEqual(@as(usize, 0), pruned);
+    try std.testing.expect(mgr.conn_pool.max_conns_per_upstream == 4);
 }

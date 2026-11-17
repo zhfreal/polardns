@@ -23,7 +23,14 @@ var custom_tags: [MAX_CUSTOM_TAGS]CustomTagEntry = undefined;
 var custom_tags_count: usize = 0;
 var tag_mutex: std.atomic.Mutex = .unlocked;
 
-threadlocal var user_fmt_buf: [16]u8 = undefined;
+const USER_FALLBACK_NAMES: [256][]const u8 = blk: {
+    @setEvalBranchQuota(100000);
+    var arr: [256][]const u8 = undefined;
+    for (0..256) |i| {
+        arr[i] = std.fmt.comptimePrint("<user-{d}>", .{i});
+    }
+    break :blk arr;
+};
 
 fn lockTagMutex() void {
     while (!tag_mutex.tryLock()) {
@@ -72,10 +79,17 @@ pub const Tag = union(enum) {
                         return custom_tags[idx].slice();
                     }
                 }
-                const formatted = std.fmt.bufPrint(&user_fmt_buf, "<user-{d}>", .{v}) catch "<unknown>";
-                return formatted;
+                return USER_FALLBACK_NAMES[v];
             },
         };
+    }
+
+    /// Format tag name into caller-provided buffer (never aliases shared threadlocal state).
+    pub fn formatName(self: Tag, buf: []u8) []const u8 {
+        const s = self.name();
+        const n = @min(s.len, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        return buf[0..n];
     }
 
     pub inline fn fromInt(v: u8) Tag {
@@ -234,4 +248,17 @@ test "tag custom overflow and reset" {
     resetCustomTags();
     const c = try Tag.register("fresh_tag");
     try std.testing.expectEqual(@as(u8, TAG_USER), c.int());
+}
+
+test "tag unregistered custom name does not alias across calls" {
+    resetCustomTags();
+    defer resetCustomTags();
+
+    const a = Tag.Custom(200).name();
+    const b = Tag.Custom(201).name();
+    try std.testing.expectEqualStrings("<user-200>", a);
+    try std.testing.expectEqualStrings("<user-201>", b);
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("<user-200>", Tag.Custom(200).formatName(&buf));
 }

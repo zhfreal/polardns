@@ -45,6 +45,13 @@ pub const IpAddr = union(enum) {
         };
     }
 
+    pub fn isIpv6LinkLocal(self: IpAddr) bool {
+        return switch (self) {
+            .v6 => |b| b[0] == 0xfe and (b[1] & 0xc0) == 0x80,
+            .v4 => false,
+        };
+    }
+
     pub fn isUniqueLocal(self: IpAddr) bool {
         return switch (self) {
             .v4 => false,
@@ -214,6 +221,20 @@ pub const SocketAddr = struct {
         }
     }
 
+    fn resolveScopeToken(scope_str: []const u8) ?u32 {
+        if (scope_str.len == 0) return null;
+        if (std.fmt.parseInt(u32, scope_str, 10)) |sid| {
+            return sid;
+        } else |_| {}
+        if (scope_str.len < IFNAMSIZ) {
+            var name_z: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+            @memcpy(name_z[0..scope_str.len], scope_str);
+            const idx = if_nametoindex(@ptrCast(&name_z));
+            if (idx > 0) return idx;
+        }
+        return null;
+    }
+
     pub fn parse(text: []const u8, default_port: u16) ?SocketAddr {
         var s = std.mem.trim(u8, text, " \t\r\n");
         var port = default_port;
@@ -224,12 +245,14 @@ pub const SocketAddr = struct {
             var ip_part = s[1..close_idx];
             if (std.mem.indexOfScalar(u8, ip_part, '%')) |pct| {
                 const scope_str = ip_part[pct + 1 ..];
-                scope_id = std.fmt.parseInt(u32, scope_str, 10) catch null;
+                scope_id = resolveScopeToken(scope_str);
                 ip_part = ip_part[0..pct];
             }
             if (close_idx + 1 < s.len) {
                 if (s[close_idx + 1] == ':') {
                     port = std.fmt.parseInt(u16, s[close_idx + 2 ..], 10) catch return null;
+                } else {
+                    return null;
                 }
             }
             const ip = IpAddr.parse(ip_part) orelse return null;
@@ -243,6 +266,10 @@ pub const SocketAddr = struct {
             const port_part = it.next().?;
             port = std.fmt.parseInt(u16, port_part, 10) catch return null;
             s = ip_part;
+        } else if (std.mem.indexOfScalar(u8, s, '%')) |pct| {
+            // Unbracketed IPv6%scope (without port)
+            scope_id = resolveScopeToken(s[pct + 1 ..]);
+            s = s[0..pct];
         }
 
         const ip = IpAddr.parse(s) orelse return null;
@@ -261,12 +288,12 @@ pub const IfaceEvent = union(enum) {
         addr: IpAddr,
         is_deprecated: bool,
 
-        pub fn getIface(self: @This()) []const u8 {
+        pub fn getIface(self: *const @This()) []const u8 {
             return self.iface[0..self.iface_len];
         }
 
-        pub fn getLabel(self: @This()) ?[]const u8 {
-            if (self.iface_label) |lbl| {
+        pub fn getLabel(self: *const @This()) ?[]const u8 {
+            if (self.iface_label) |*lbl| {
                 return lbl[0..self.iface_label_len];
             }
             return null;
@@ -280,12 +307,12 @@ pub const IfaceEvent = union(enum) {
         ifindex: u32,
         addr: IpAddr,
 
-        pub fn getIface(self: @This()) []const u8 {
+        pub fn getIface(self: *const @This()) []const u8 {
             return self.iface[0..self.iface_len];
         }
 
-        pub fn getLabel(self: @This()) ?[]const u8 {
-            if (self.iface_label) |lbl| {
+        pub fn getLabel(self: *const @This()) ?[]const u8 {
+            if (self.iface_label) |*lbl| {
                 return lbl[0..self.iface_label_len];
             }
             return null;
@@ -297,7 +324,7 @@ pub const IfaceEvent = union(enum) {
         ifindex: u32,
         is_up: bool,
 
-        pub fn getIface(self: @This()) []const u8 {
+        pub fn getIface(self: *const @This()) []const u8 {
             return self.iface[0..self.iface_len];
         }
     },
@@ -328,6 +355,10 @@ pub const IfaceEvent = union(enum) {
         generation_id: u64,
     },
 };
+
+pub const NetEvent = IfaceEvent;
+
+pub extern "c" fn if_indextoname(ifindex: c_uint, ifname: [*]u8) ?[*]u8;
 
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
@@ -413,6 +444,12 @@ pub const EventQueue = struct {
     }
 };
 
+pub const CachedIface = struct {
+    ifindex: u32 = 0,
+    name: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8),
+    len: u8 = 0,
+};
+
 /// Watcher instance running in a background thread
 pub const IfaceWatcher = struct {
     running: std.atomic.Value(bool),
@@ -421,6 +458,44 @@ pub const IfaceWatcher = struct {
     filters: [][]const u8,
     except_filters: [][]const u8 = &.{},
     allocator: std.mem.Allocator,
+    cancel_fd: i32 = -1,
+    ifindex_cache: [128]CachedIface = @splat(.{}),
+    ifindex_cache_len: usize = 0,
+
+    pub fn cacheIfIndex(self: *IfaceWatcher, ifindex: u32, name: []const u8) void {
+        if (ifindex == 0 or name.len == 0) return;
+        const copy_len = @min(name.len, IFNAMSIZ - 1);
+        for (self.ifindex_cache[0..self.ifindex_cache_len]) |*entry| {
+            if (entry.ifindex == ifindex) {
+                entry.name = std.mem.zeroes([IFNAMSIZ]u8);
+                @memcpy(entry.name[0..copy_len], name[0..copy_len]);
+                entry.len = @intCast(copy_len);
+                return;
+            }
+        }
+        if (self.ifindex_cache_len < self.ifindex_cache.len) {
+            var entry = CachedIface{ .ifindex = ifindex, .len = @intCast(copy_len) };
+            @memcpy(entry.name[0..copy_len], name[0..copy_len]);
+            self.ifindex_cache[self.ifindex_cache_len] = entry;
+            self.ifindex_cache_len += 1;
+        }
+    }
+
+    pub fn lookupCachedIfName(self: *const IfaceWatcher, ifindex: u32) ?CachedIface {
+        for (self.ifindex_cache[0..self.ifindex_cache_len]) |entry| {
+            if (entry.ifindex == ifindex and entry.len > 0) return entry;
+        }
+        return null;
+    }
+
+    pub fn findIfIndexByName(self: *const IfaceWatcher, name: []const u8) ?u32 {
+        for (self.ifindex_cache[0..self.ifindex_cache_len]) |entry| {
+            if (entry.len > 0 and std.mem.eql(u8, entry.name[0..entry.len], name)) {
+                return entry.ifindex;
+            }
+        }
+        return null;
+    }
 
     pub fn init(allocator: std.mem.Allocator, queue: *EventQueue, filters: []const []const u8, except_filters: []const []const u8) !*IfaceWatcher {
         const self = try allocator.create(IfaceWatcher);
@@ -441,6 +516,12 @@ pub const IfaceWatcher = struct {
             except_copies[i] = try allocator.dupe(u8, ef);
         }
 
+        const c_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        const signed_c: isize = @bitCast(c_rc);
+        if (signed_c < 0) return error.EventFdCreateFailed;
+        const cancel_fd: i32 = @intCast(signed_c);
+        errdefer _ = linux.close(cancel_fd);
+
         self.* = .{
             .running = std.atomic.Value(bool).init(true),
             .thread = null,
@@ -448,6 +529,7 @@ pub const IfaceWatcher = struct {
             .filters = filter_copies,
             .except_filters = except_copies,
             .allocator = allocator,
+            .cancel_fd = cancel_fd,
         };
 
         self.thread = try std.Thread.spawn(.{}, runThread, .{self});
@@ -456,8 +538,17 @@ pub const IfaceWatcher = struct {
 
     pub fn deinit(self: *IfaceWatcher) void {
         self.running.store(false, .release);
+        if (self.cancel_fd >= 0) {
+            const val: u64 = 1;
+            _ = std.posix.system.write(self.cancel_fd, std.mem.asBytes(&val).ptr, 8);
+        }
         if (self.thread) |t| {
-            t.detach();
+            t.join();
+            self.thread = null;
+        }
+        if (self.cancel_fd >= 0) {
+            _ = linux.close(self.cancel_fd);
+            self.cancel_fd = -1;
         }
         for (self.filters) |f| {
             self.allocator.free(f);
@@ -506,10 +597,10 @@ pub const IfaceWatcher = struct {
     fn openNetlinkSocket() !i32 {
         const fd_raw = linux.socket(
             linux.AF.NETLINK,
-            linux.SOCK.RAW | linux.SOCK.CLOEXEC,
+            linux.SOCK.RAW | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK,
             linux.NETLINK.ROUTE,
         );
-        if (std.posix.errno(fd_raw) != .SUCCESS) {
+        if (linux.errno(fd_raw) != .SUCCESS) {
             return error.SocketFailed;
         }
         const fd: i32 = @intCast(fd_raw);
@@ -525,7 +616,7 @@ pub const IfaceWatcher = struct {
             (1 << (RTNLGRP_IPV6_ROUTE - 1));
 
         const bind_rc = linux.bind(fd, @ptrCast(&nl_addr), @sizeOf(linux.sockaddr.nl));
-        if (std.posix.errno(bind_rc) != .SUCCESS) {
+        if (linux.errno(bind_rc) != .SUCCESS) {
             _ = linux.close(fd);
             return error.BindFailed;
         }
@@ -548,29 +639,198 @@ pub const IfaceWatcher = struct {
         var buf: [8192]u8 align(4) = undefined;
 
         while (self.running.load(.acquire)) {
-            var pfd = [1]linux.pollfd{.{
-                .fd = fd,
-                .events = linux.POLL.IN,
-                .revents = 0,
-            }};
-            const poll_rc = linux.poll(&pfd, 1, 1000);
+            var pfds = [2]linux.pollfd{
+                .{
+                    .fd = fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+                .{
+                    .fd = self.cancel_fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                },
+            };
+            const poll_count: linux.nfds_t = if (self.cancel_fd >= 0) 2 else 1;
+            const poll_rc = linux.poll(&pfds, poll_count, 1000);
             if (poll_rc <= 0) continue;
 
-            const n = linux.recvfrom(fd, &buf, buf.len, 0, null, null);
-            if (std.posix.errno(n) != .SUCCESS or n <= 0) continue;
+            if (self.cancel_fd >= 0 and (pfds[1].revents & linux.POLL.IN != 0)) {
+                break;
+            }
 
-            parseNetlinkBuffer(buf[0..@intCast(n)], self);
+            if (pfds[0].revents & (linux.POLL.IN | linux.POLL.ERR) != 0) {
+                while (self.running.load(.acquire)) {
+                    const n = linux.recvfrom(fd, &buf, buf.len, 0, null, null);
+                    const err = linux.errno(n);
+                    if (err == .AGAIN) break;
+                    if (err == .INTR) continue;
+                    if (err == .NOBUFS) {
+                        self.queue.push(.ResyncRequired);
+                        continue;
+                    }
+                    if (err != .SUCCESS) break;
+                    const signed_n: isize = @bitCast(n);
+                    if (signed_n <= 0) break;
+
+                    parseNetlinkBuffer(buf[0..@intCast(signed_n)], self);
+                }
+            }
         }
     }
 
+    const FallbackEntry = struct {
+        iface: [IFNAMSIZ]u8,
+        iface_len: u8,
+        ifindex: u32,
+        addr: IpAddr,
+        is_up: bool,
+
+        fn getIface(self: *const FallbackEntry) []const u8 {
+            return self.iface[0..self.iface_len];
+        }
+
+        fn sameAddr(self: *const FallbackEntry, other: *const FallbackEntry) bool {
+            return std.mem.eql(u8, self.getIface(), other.getIface()) and self.addr.eql(other.addr);
+        }
+    };
+
+    fn collectFallbackSnapshot(allocator: std.mem.Allocator) ![]FallbackEntry {
+        var list: std.ArrayList(FallbackEntry) = .empty;
+        errdefer list.deinit(allocator);
+
+        var ifap: ?*ifaddrs_t = null;
+        if (getifaddrs(&ifap) != 0) return list.toOwnedSlice(allocator);
+        defer freeifaddrs(ifap);
+
+        var cur = ifap;
+        while (cur) |ifa| : (cur = ifa.ifa_next) {
+            if (ifa.ifa_name == null or ifa.ifa_addr == null) continue;
+            const sa = ifa.ifa_addr.?;
+            const raw_name = std.mem.span(ifa.ifa_name.?);
+            if (raw_name.len == 0 or raw_name.len >= IFNAMSIZ) continue;
+
+            var parsed_ip: ?IpAddr = null;
+            if (sa.family == std.posix.AF.INET) {
+                const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+                const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
+                parsed_ip = IpAddr{ .v4 = bytes };
+            } else if (sa.family == std.posix.AF.INET6) {
+                const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+                parsed_ip = IpAddr{ .v6 = in6.addr };
+            }
+
+            if (parsed_ip) |ip| {
+                if (ip.isApipa()) continue;
+                var ifname: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+                @memcpy(ifname[0..raw_name.len], raw_name);
+                const ifindex = if_nametoindex(ifa.ifa_name.?);
+                const is_up = (ifa.ifa_flags & IFF_UP) != 0;
+
+                try list.append(allocator, .{
+                    .iface = ifname,
+                    .iface_len = @intCast(raw_name.len),
+                    .ifindex = ifindex,
+                    .addr = ip,
+                    .is_up = is_up,
+                });
+            }
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
     fn runFallbackLoop(self: *IfaceWatcher) void {
-        var last_ips = std.AutoHashMap([16]u8, [4]u8).init(self.allocator);
-        defer last_ips.deinit();
+        var prev_entries: []FallbackEntry = collectFallbackSnapshot(self.allocator) catch &.{};
+        defer self.allocator.free(prev_entries);
+
+        for (prev_entries) |e| {
+            self.cacheIfIndex(e.ifindex, e.getIface());
+        }
 
         while (self.running.load(.acquire)) {
-            sleepMs(2000);
-            // In fallback mode, resync is periodic
-            self.queue.push(.ResyncRequired);
+            if (self.cancel_fd >= 0) {
+                var pfd = [1]linux.pollfd{.{
+                    .fd = self.cancel_fd,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                }};
+                const poll_rc = linux.poll(&pfd, 1, 2000);
+                if (!self.running.load(.acquire)) break;
+                if (poll_rc > 0 and (pfd[0].revents & linux.POLL.IN != 0)) break;
+            } else {
+                sleepMs(2000);
+                if (!self.running.load(.acquire)) break;
+            }
+
+            const curr_entries = collectFallbackSnapshot(self.allocator) catch {
+                self.queue.push(.ResyncRequired);
+                continue;
+            };
+
+            // Detect added addresses
+            for (curr_entries) |curr| {
+                self.cacheIfIndex(curr.ifindex, curr.getIface());
+                const ifname = curr.getIface();
+                if (!self.isWatched(ifname)) continue;
+
+                var existed = false;
+                var prev_up = curr.is_up;
+                for (prev_entries) |prev| {
+                    if (std.mem.eql(u8, prev.getIface(), ifname)) {
+                        prev_up = prev.is_up;
+                    }
+                    if (curr.sameAddr(&prev)) {
+                        existed = true;
+                        break;
+                    }
+                }
+                if (prev_up != curr.is_up) {
+                    self.queue.push(.{ .InterfaceStateChanged = .{
+                        .iface = curr.iface,
+                        .iface_len = curr.iface_len,
+                        .ifindex = curr.ifindex,
+                        .is_up = curr.is_up,
+                    } });
+                }
+                if (!existed) {
+                    self.queue.push(.{ .AddressAdded = .{
+                        .iface = curr.iface,
+                        .iface_len = curr.iface_len,
+                        .iface_label = curr.iface,
+                        .iface_label_len = curr.iface_len,
+                        .ifindex = curr.ifindex,
+                        .addr = curr.addr,
+                        .is_deprecated = false,
+                    } });
+                }
+            }
+
+            // Detect removed addresses
+            for (prev_entries) |prev| {
+                const ifname = prev.getIface();
+                if (!self.isWatched(ifname)) continue;
+
+                var still_present = false;
+                for (curr_entries) |curr| {
+                    if (prev.sameAddr(&curr)) {
+                        still_present = true;
+                        break;
+                    }
+                }
+                if (!still_present) {
+                    self.queue.push(.{ .AddressRemoved = .{
+                        .iface = prev.iface,
+                        .iface_len = prev.iface_len,
+                        .iface_label = prev.iface,
+                        .iface_label_len = prev.iface_len,
+                        .ifindex = prev.ifindex,
+                        .addr = prev.addr,
+                    } });
+                }
+            }
+
+            self.allocator.free(prev_entries);
+            prev_entries = curr_entries;
         }
     }
 };
@@ -584,6 +844,134 @@ fn sleepMs(ms: u64) void {
     _ = std.posix.system.nanosleep(&req, &rem);
 }
 
+pub fn parseIfAddrMsg(
+    buffer: []const u8,
+    offset: usize,
+    msg_len: usize,
+    msg_type: u16,
+    watcher: *IfaceWatcher,
+) void {
+    const ifa_offset = offset + @sizeOf(linux.nlmsghdr);
+    if (ifa_offset + @sizeOf(ifaddrmsg) > offset + msg_len) return;
+
+    const ifa: *const ifaddrmsg = @ptrCast(@alignCast(buffer[ifa_offset..].ptr));
+    const attr_start = ifa_offset + @sizeOf(ifaddrmsg);
+    const attr_len = msg_len - (@sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg));
+
+    var ifa_address: ?IpAddr = null;
+    var ifa_local: ?IpAddr = null;
+    var parsed_label: ?[IFNAMSIZ]u8 = null;
+    var parsed_label_len: u8 = 0;
+    var ext_flags: u32 = 0;
+
+    var a_off: usize = 0;
+    const rta_slice = buffer[attr_start .. attr_start + attr_len];
+    while (a_off + @sizeOf(linux.rtattr) <= rta_slice.len) {
+        const rta: *const linux.rtattr = @ptrCast(@alignCast(rta_slice[a_off..].ptr));
+        const rta_len = rta.len;
+        if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
+
+        const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
+        const rta_type = @backingInt(rta.type.addr);
+
+        // IFA_ADDRESS = 1, IFA_LOCAL = 2, IFA_LABEL = 3, IFA_FLAGS = 8
+        if (rta_type == 1 or rta_type == 2) {
+            var addr_opt: ?IpAddr = null;
+            if (ifa.ifa_family == linux.AF.INET and payload.len >= 4) {
+                var ip_bytes: [4]u8 = undefined;
+                @memcpy(&ip_bytes, payload[0..4]);
+                addr_opt = IpAddr{ .v4 = ip_bytes };
+            } else if (ifa.ifa_family == linux.AF.INET6 and payload.len >= 16) {
+                var ip_bytes: [16]u8 = undefined;
+                @memcpy(&ip_bytes, payload[0..16]);
+                addr_opt = IpAddr{ .v6 = ip_bytes };
+            }
+            if (addr_opt) |a| {
+                if (rta_type == 2) {
+                    ifa_local = a;
+                } else {
+                    ifa_address = a;
+                }
+            }
+        } else if (rta_type == 3 and payload.len > 0) {
+            var lbl: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+            const c_len = @min(payload.len, IFNAMSIZ - 1);
+            @memcpy(lbl[0..c_len], payload[0..c_len]);
+            parsed_label = lbl;
+            parsed_label_len = @intCast(std.mem.sliceTo(&lbl, 0).len);
+        } else if (rta_type == 8 and payload.len >= 4) {
+            ext_flags = std.mem.readInt(u32, payload[0..4], .little);
+        }
+
+        a_off += (rta_len + 3) & ~@as(usize, 3);
+    }
+
+    const parsed_ip = ifa_local orelse ifa_address;
+    if (parsed_ip) |ip| {
+        if (!ip.isApipa()) {
+            const combined_flags = @as(u32, ifa.ifa_flags) | ext_flags;
+            const is_tentative = (combined_flags & IFA_F_TENTATIVE) != 0;
+            const is_deprecated = (combined_flags & IFA_F_DEPRECATED) != 0;
+
+            if (!(is_tentative and msg_type == RTM_NEWADDR)) {
+                var ifname: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+                var ifname_len: u8 = 0;
+
+                // Resolve ifindex to name (prioritize label -> if_indextoname -> cached -> fallback)
+                if (parsed_label) |lbl| {
+                    ifname = lbl;
+                    ifname_len = parsed_label_len;
+                    watcher.cacheIfIndex(ifa.ifa_index, ifname[0..ifname_len]);
+                } else {
+                    var resolved = false;
+                    if (if_indextoname(ifa.ifa_index, &ifname)) |_| {
+                        const n_len = std.mem.sliceTo(&ifname, 0).len;
+                        if (n_len > 0 and n_len <= IFNAMSIZ) {
+                            ifname_len = @intCast(n_len);
+                            resolved = true;
+                            watcher.cacheIfIndex(ifa.ifa_index, ifname[0..ifname_len]);
+                        }
+                    }
+                    if (!resolved) {
+                        if (watcher.lookupCachedIfName(ifa.ifa_index)) |cached| {
+                            ifname = cached.name;
+                            ifname_len = cached.len;
+                            resolved = true;
+                        }
+                    }
+                    if (!resolved) {
+                        const ifn_slice = std.fmt.bufPrint(&ifname, "ifindex_{d}", .{ifa.ifa_index}) catch "unknown";
+                        ifname_len = @intCast(ifn_slice.len);
+                    }
+                }
+
+                if (watcher.isWatched(ifname[0..ifname_len])) {
+                    if (msg_type == RTM_NEWADDR) {
+                        watcher.queue.push(.{ .AddressAdded = .{
+                            .iface = ifname,
+                            .iface_len = ifname_len,
+                            .iface_label = parsed_label,
+                            .iface_label_len = parsed_label_len,
+                            .ifindex = ifa.ifa_index,
+                            .addr = ip,
+                            .is_deprecated = is_deprecated,
+                        } });
+                    } else {
+                        watcher.queue.push(.{ .AddressRemoved = .{
+                            .iface = ifname,
+                            .iface_len = ifname_len,
+                            .iface_label = parsed_label,
+                            .iface_label_len = parsed_label_len,
+                            .ifindex = ifa.ifa_index,
+                            .addr = ip,
+                        } });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Parses a raw Netlink packet buffer and pushes events into watcher queue
 pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
     var offset: usize = 0;
@@ -595,96 +983,7 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
         const msg_type: u16 = @backingInt(nlh.type);
 
         if (msg_type == RTM_NEWADDR or msg_type == RTM_DELADDR) {
-            const ifa_offset = offset + @sizeOf(linux.nlmsghdr);
-            if (ifa_offset + @sizeOf(ifaddrmsg) <= offset + msg_len) {
-                const ifa: *const ifaddrmsg = @ptrCast(@alignCast(buffer[ifa_offset..].ptr));
-                const attr_start = ifa_offset + @sizeOf(ifaddrmsg);
-                const attr_len = msg_len - (@sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg));
-
-                var parsed_ip: ?IpAddr = null;
-                var parsed_label: ?[IFNAMSIZ]u8 = null;
-                var parsed_label_len: u8 = 0;
-                var ext_flags: u32 = 0;
-
-                var a_off: usize = 0;
-                const rta_slice = buffer[attr_start .. attr_start + attr_len];
-                while (a_off + @sizeOf(linux.rtattr) <= rta_slice.len) {
-                    const rta: *const linux.rtattr = @ptrCast(@alignCast(rta_slice[a_off..].ptr));
-                    const rta_len = rta.len;
-                    if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
-
-                    const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
-                    const rta_type = @backingInt(rta.type.addr);
-
-                    // IFA_ADDRESS = 1, IFA_LOCAL = 2, IFA_LABEL = 3, IFA_FLAGS = 8
-                    if (rta_type == 1 or rta_type == 2) {
-                        if (ifa.ifa_family == linux.AF.INET and payload.len >= 4) {
-                            var ip_bytes: [4]u8 = undefined;
-                            @memcpy(&ip_bytes, payload[0..4]);
-                            parsed_ip = IpAddr{ .v4 = ip_bytes };
-                        } else if (ifa.ifa_family == linux.AF.INET6 and payload.len >= 16) {
-                            var ip_bytes: [16]u8 = undefined;
-                            @memcpy(&ip_bytes, payload[0..16]);
-                            parsed_ip = IpAddr{ .v6 = ip_bytes };
-                        }
-                    } else if (rta_type == 3 and payload.len > 0) {
-                        var lbl: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
-                        const c_len = @min(payload.len, IFNAMSIZ - 1);
-                        @memcpy(lbl[0..c_len], payload[0..c_len]);
-                        parsed_label = lbl;
-                        parsed_label_len = @intCast(std.mem.sliceTo(&lbl, 0).len);
-                    } else if (rta_type == 8 and payload.len >= 4) {
-                        ext_flags = std.mem.readInt(u32, payload[0..4], .little);
-                    }
-
-                    a_off += (rta_len + 3) & ~@as(usize, 3);
-                }
-
-                if (parsed_ip) |ip| {
-                    if (!ip.isApipa()) {
-                        const combined_flags = @as(u32, ifa.ifa_flags) | ext_flags;
-                        const is_tentative = (combined_flags & IFA_F_TENTATIVE) != 0;
-                        const is_deprecated = (combined_flags & IFA_F_DEPRECATED) != 0;
-
-                        if (!(is_tentative and msg_type == RTM_NEWADDR)) {
-                            var ifname: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
-                            var ifname_len: u8 = 0;
-
-                            // Resolve ifindex to name
-                            if (parsed_label) |lbl| {
-                                ifname = lbl;
-                                ifname_len = parsed_label_len;
-                            } else {
-                                const ifn_slice = std.fmt.bufPrint(&ifname, "ifindex_{d}", .{ifa.ifa_index}) catch "unknown";
-                                ifname_len = @intCast(ifn_slice.len);
-                            }
-
-                            if (watcher.isWatched(ifname[0..ifname_len])) {
-                                if (msg_type == RTM_NEWADDR) {
-                                    watcher.queue.push(.{ .AddressAdded = .{
-                                        .iface = ifname,
-                                        .iface_len = ifname_len,
-                                        .iface_label = parsed_label,
-                                        .iface_label_len = parsed_label_len,
-                                        .ifindex = ifa.ifa_index,
-                                        .addr = ip,
-                                        .is_deprecated = is_deprecated,
-                                    } });
-                                } else {
-                                    watcher.queue.push(.{ .AddressRemoved = .{
-                                        .iface = ifname,
-                                        .iface_len = ifname_len,
-                                        .iface_label = parsed_label,
-                                        .iface_label_len = parsed_label_len,
-                                        .ifindex = ifa.ifa_index,
-                                        .addr = ip,
-                                    } });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            parseIfAddrMsg(buffer, offset, msg_len, msg_type, watcher);
         } else if (msg_type == RTM_NEWLINK or msg_type == RTM_DELLINK) {
             const ifi_offset = offset + @sizeOf(linux.nlmsghdr);
             if (ifi_offset + @sizeOf(linux.ifinfomsg) <= offset + msg_len) {
@@ -716,16 +1015,37 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
                     a_off += (rta_len + 3) & ~@as(usize, 3);
                 }
 
+                const ifi_index: u32 = @intCast(ifi.index);
                 if (parsed_ifname_len == 0) {
-                    const ifn_slice = std.fmt.bufPrint(&parsed_ifname, "ifindex_{d}", .{ifi.index}) catch "unknown";
-                    parsed_ifname_len = @intCast(ifn_slice.len);
+                    if (watcher.lookupCachedIfName(ifi_index)) |cached| {
+                        parsed_ifname = cached.name;
+                        parsed_ifname_len = cached.len;
+                    } else {
+                        const ifn_slice = std.fmt.bufPrint(&parsed_ifname, "ifindex_{d}", .{ifi.index}) catch "unknown";
+                        parsed_ifname_len = @intCast(ifn_slice.len);
+                    }
+                } else {
+                    const name_slice = parsed_ifname[0..parsed_ifname_len];
+                    if (msg_type == RTM_NEWLINK) {
+                        if (watcher.findIfIndexByName(name_slice)) |old_idx| {
+                            if (old_idx != ifi_index and watcher.isWatched(name_slice)) {
+                                watcher.queue.push(.{ .InterfaceIndexChanged = .{
+                                    .iface = parsed_ifname,
+                                    .iface_len = parsed_ifname_len,
+                                    .old_ifindex = old_idx,
+                                    .new_ifindex = ifi_index,
+                                } });
+                            }
+                        }
+                    }
+                    watcher.cacheIfIndex(ifi_index, name_slice);
                 }
 
                 if (watcher.isWatched(parsed_ifname[0..parsed_ifname_len])) {
                     watcher.queue.push(.{ .InterfaceStateChanged = .{
                         .iface = parsed_ifname,
                         .iface_len = parsed_ifname_len,
-                        .ifindex = @intCast(ifi.index),
+                        .ifindex = ifi_index,
                         .is_up = is_up,
                     } });
                 }
@@ -733,50 +1053,301 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
         } else if (msg_type == RTM_NEWROUTE or msg_type == RTM_DELROUTE) {
             const rtm_offset = offset + @sizeOf(linux.nlmsghdr);
             if (rtm_offset + @sizeOf(rtmsg) <= offset + msg_len) {
-                const attr_start = rtm_offset + @sizeOf(rtmsg);
-                const attr_len = msg_len - (@sizeOf(linux.nlmsghdr) + @sizeOf(rtmsg));
+                const rtm: *const rtmsg = @ptrCast(@alignCast(buffer[rtm_offset..].ptr));
+                if (rtm.rtm_dst_len == 0) {
+                    const attr_start = rtm_offset + @sizeOf(rtmsg);
+                    const attr_len = msg_len - (@sizeOf(linux.nlmsghdr) + @sizeOf(rtmsg));
 
-                var oif: u32 = 0;
-                var pref_src: ?IpAddr = null;
+                    var oif: u32 = 0;
+                    var pref_src: ?IpAddr = null;
 
-                var a_off: usize = 0;
-                const rta_slice = buffer[attr_start .. attr_start + attr_len];
-                while (a_off + @sizeOf(linux.rtattr) <= rta_slice.len) {
-                    const rta: *const linux.rtattr = @ptrCast(@alignCast(rta_slice[a_off..].ptr));
-                    const rta_len = rta.len;
-                    if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
+                    var a_off: usize = 0;
+                    const rta_slice = buffer[attr_start .. attr_start + attr_len];
+                    while (a_off + @sizeOf(linux.rtattr) <= rta_slice.len) {
+                        const rta: *const linux.rtattr = @ptrCast(@alignCast(rta_slice[a_off..].ptr));
+                        const rta_len = rta.len;
+                        if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
 
-                    const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
-                    const rta_type: u16 = @backingInt(rta.type.link);
+                        const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
+                        const rta_type: u16 = @backingInt(rta.type.link);
 
-                    // RTA_OIF = 4, RTA_PREFSRC = 7
-                    if (rta_type == 4 and payload.len >= 4) {
-                        oif = std.mem.readInt(u32, payload[0..4], .little);
-                    } else if (rta_type == 7) {
-                        if (payload.len == 4) {
-                            var ip_bytes: [4]u8 = undefined;
-                            @memcpy(&ip_bytes, payload[0..4]);
-                            pref_src = IpAddr{ .v4 = ip_bytes };
-                        } else if (payload.len == 16) {
-                            var ip_bytes: [16]u8 = undefined;
-                            @memcpy(&ip_bytes, payload[0..16]);
-                            pref_src = IpAddr{ .v6 = ip_bytes };
+                        // RTA_OIF = 4, RTA_PREFSRC = 7
+                        if (rta_type == 4 and payload.len >= 4) {
+                            oif = std.mem.readInt(u32, payload[0..4], .little);
+                        } else if (rta_type == 7) {
+                            if (payload.len == 4) {
+                                var ip_bytes: [4]u8 = undefined;
+                                @memcpy(&ip_bytes, payload[0..4]);
+                                pref_src = IpAddr{ .v4 = ip_bytes };
+                            } else if (payload.len == 16) {
+                                var ip_bytes: [16]u8 = undefined;
+                                @memcpy(&ip_bytes, payload[0..16]);
+                                pref_src = IpAddr{ .v6 = ip_bytes };
+                            }
                         }
+                        a_off += (rta_len + 3) & ~@as(usize, 3);
                     }
-                    a_off += (rta_len + 3) & ~@as(usize, 3);
-                }
 
-                if (oif > 0) {
-                    watcher.queue.push(.{ .DefaultRouteChanged = .{
-                        .ifindex = oif,
-                        .preferred_src = pref_src,
-                    } });
+                    if (oif > 0) {
+                        watcher.queue.push(.{ .DefaultRouteChanged = .{
+                            .ifindex = oif,
+                            .preferred_src = pref_src,
+                        } });
+                    }
                 }
             }
         }
 
         offset += (msg_len + 3) & ~@as(usize, 3);
     }
+}
+
+const ifaddrs_t = extern struct {
+    ifa_next: ?*ifaddrs_t,
+    ifa_name: ?[*:0]const u8,
+    ifa_flags: c_uint,
+    ifa_addr: ?*std.posix.sockaddr,
+    ifa_netmask: ?*std.posix.sockaddr,
+    ifa_ifu: extern union {
+        ifu_broadaddr: ?*std.posix.sockaddr,
+        ifu_dstaddr: ?*std.posix.sockaddr,
+    },
+    ifa_data: ?*anyopaque,
+};
+
+extern "c" fn getifaddrs(ifap: *?*ifaddrs_t) c_int;
+extern "c" fn freeifaddrs(ifa: ?*ifaddrs_t) void;
+extern "c" fn if_nametoindex(ifname: [*:0]const u8) c_uint;
+
+/// Enumerate existing non-APIPA IPv4/IPv6 addresses with interface names and deprecated flags at startup.
+pub fn queryInitialAddresses(allocator: std.mem.Allocator) ![]NetEvent {
+    if (builtin.os.tag == .linux) {
+        if (queryInitialAddressesNetlink(allocator)) |events| {
+            if (events.len > 0) return events;
+            allocator.free(events);
+        } else |_| {}
+    }
+    return queryInitialAddressesFallback(allocator);
+}
+
+fn queryInitialAddressesNetlink(allocator: std.mem.Allocator) ![]NetEvent {
+    const fd_raw = linux.socket(
+        linux.AF.NETLINK,
+        linux.SOCK.RAW | linux.SOCK.CLOEXEC,
+        linux.NETLINK.ROUTE,
+    );
+    if (linux.errno(fd_raw) != .SUCCESS) {
+        return error.SocketFailed;
+    }
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = linux.close(fd);
+
+    var tv = std.posix.timeval{ .sec = 1, .usec = 0 };
+    _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+
+    const DumpRequest = extern struct {
+        hdr: linux.nlmsghdr,
+        ifa: ifaddrmsg,
+    };
+    const NLM_F_REQUEST_VAL: u16 = 1;
+    const NLM_F_DUMP_VAL: u16 = 0x300;
+    const RTM_GETADDR_VAL: u16 = 22;
+    const NLMSG_DONE_VAL: u16 = 3;
+    const NLMSG_ERROR_VAL: u16 = 2;
+
+    var req = DumpRequest{
+        .hdr = .{
+            .len = @sizeOf(DumpRequest),
+            .type = @fromBackingInt(RTM_GETADDR_VAL),
+            .flags = NLM_F_REQUEST_VAL | NLM_F_DUMP_VAL,
+            .seq = 1,
+            .pid = 0,
+        },
+        .ifa = .{
+            .ifa_family = linux.AF.UNSPEC,
+            .ifa_prefixlen = 0,
+            .ifa_flags = 0,
+            .ifa_scope = 0,
+            .ifa_index = 0,
+        },
+    };
+
+    const send_rc = linux.sendto(fd, @ptrCast(&req), @sizeOf(DumpRequest), 0, null, 0);
+    if (linux.errno(send_rc) != .SUCCESS) {
+        return error.SendFailed;
+    }
+
+    var events: std.ArrayList(NetEvent) = .empty;
+    errdefer events.deinit(allocator);
+
+    var buf: [8192]u8 align(4) = undefined;
+    var done = false;
+    while (!done) {
+        const recv_rc = linux.recvfrom(fd, &buf, buf.len, 0, null, null);
+        if (linux.errno(recv_rc) != .SUCCESS) break;
+        const n: usize = @intCast(recv_rc);
+        if (n == 0) break;
+
+        var offset: usize = 0;
+        while (offset + @sizeOf(linux.nlmsghdr) <= n) {
+            const nlh: *const linux.nlmsghdr = @ptrCast(@alignCast(buf[offset..].ptr));
+            const msg_len = nlh.len;
+            if (msg_len < @sizeOf(linux.nlmsghdr) or offset + msg_len > n) break;
+
+            const msg_type: u16 = @backingInt(nlh.type);
+            if (msg_type == NLMSG_DONE_VAL or msg_type == NLMSG_ERROR_VAL) {
+                done = true;
+                break;
+            }
+
+            if (msg_type == RTM_NEWADDR) {
+                const ifa_offset = offset + @sizeOf(linux.nlmsghdr);
+                if (ifa_offset + @sizeOf(ifaddrmsg) <= offset + msg_len) {
+                    const ifa: *const ifaddrmsg = @ptrCast(@alignCast(buf[ifa_offset..].ptr));
+                    const attr_start = ifa_offset + @sizeOf(ifaddrmsg);
+                    const attr_len = msg_len - (@sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg));
+
+                    var ifa_address: ?IpAddr = null;
+                    var ifa_local: ?IpAddr = null;
+                    var parsed_label: ?[IFNAMSIZ]u8 = null;
+                    var parsed_label_len: u8 = 0;
+                    var ext_flags: u32 = 0;
+
+                    var a_off: usize = 0;
+                    const rta_slice = buf[attr_start .. attr_start + attr_len];
+                    while (a_off + @sizeOf(linux.rtattr) <= rta_slice.len) {
+                        const rta: *const linux.rtattr = @ptrCast(@alignCast(rta_slice[a_off..].ptr));
+                        const rta_len = rta.len;
+                        if (rta_len < @sizeOf(linux.rtattr) or a_off + rta_len > rta_slice.len) break;
+
+                        const payload = rta_slice[a_off + @sizeOf(linux.rtattr) .. a_off + rta_len];
+                        const rta_type = @backingInt(rta.type.addr);
+
+                        if (rta_type == 1 or rta_type == 2) {
+                            var addr_opt: ?IpAddr = null;
+                            if (ifa.ifa_family == linux.AF.INET and payload.len >= 4) {
+                                var ip_bytes: [4]u8 = undefined;
+                                @memcpy(&ip_bytes, payload[0..4]);
+                                addr_opt = IpAddr{ .v4 = ip_bytes };
+                            } else if (ifa.ifa_family == linux.AF.INET6 and payload.len >= 16) {
+                                var ip_bytes: [16]u8 = undefined;
+                                @memcpy(&ip_bytes, payload[0..16]);
+                                addr_opt = IpAddr{ .v6 = ip_bytes };
+                            }
+                            if (addr_opt) |a| {
+                                if (rta_type == 2) {
+                                    ifa_local = a;
+                                } else {
+                                    ifa_address = a;
+                                }
+                            }
+                        } else if (rta_type == 3 and payload.len > 0) {
+                            var lbl: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+                            const c_len = @min(payload.len, IFNAMSIZ - 1);
+                            @memcpy(lbl[0..c_len], payload[0..c_len]);
+                            parsed_label = lbl;
+                            parsed_label_len = @intCast(std.mem.sliceTo(&lbl, 0).len);
+                        } else if (rta_type == 8 and payload.len >= 4) {
+                            ext_flags = std.mem.readInt(u32, payload[0..4], .little);
+                        }
+
+                        a_off += (rta_len + 3) & ~@as(usize, 3);
+                    }
+
+                    const parsed_ip = ifa_local orelse ifa_address;
+                    if (parsed_ip) |ip| {
+                        if (!ip.isApipa()) {
+                            const combined_flags = @as(u32, ifa.ifa_flags) | ext_flags;
+                            const is_tentative = (combined_flags & IFA_F_TENTATIVE) != 0;
+                            const is_deprecated = (combined_flags & IFA_F_DEPRECATED) != 0;
+
+                            if (!is_tentative) {
+                                var ifname: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+                                var ifname_len: u8 = 0;
+
+                                if (parsed_label) |lbl| {
+                                    ifname = lbl;
+                                    ifname_len = parsed_label_len;
+                                } else {
+                                    var resolved = false;
+                                    if (if_indextoname(ifa.ifa_index, &ifname)) |_| {
+                                        const n_len = std.mem.sliceTo(&ifname, 0).len;
+                                        if (n_len > 0 and n_len <= IFNAMSIZ) {
+                                            ifname_len = @intCast(n_len);
+                                            resolved = true;
+                                        }
+                                    }
+                                    if (!resolved) {
+                                        const ifn_slice = std.fmt.bufPrint(&ifname, "ifindex_{d}", .{ifa.ifa_index}) catch "unknown";
+                                        ifname_len = @intCast(ifn_slice.len);
+                                    }
+                                }
+
+                                try events.append(allocator, .{ .AddressAdded = .{
+                                    .iface = ifname,
+                                    .iface_len = ifname_len,
+                                    .iface_label = parsed_label,
+                                    .iface_label_len = parsed_label_len,
+                                    .ifindex = ifa.ifa_index,
+                                    .addr = ip,
+                                    .is_deprecated = is_deprecated,
+                                } });
+                            }
+                        }
+                    }
+                }
+            }
+            offset += (msg_len + 3) & ~@as(usize, 3);
+        }
+    }
+
+    return events.toOwnedSlice(allocator);
+}
+
+fn queryInitialAddressesFallback(allocator: std.mem.Allocator) ![]NetEvent {
+    var events: std.ArrayList(NetEvent) = .empty;
+    errdefer events.deinit(allocator);
+
+    var ifap: ?*ifaddrs_t = null;
+    if (getifaddrs(&ifap) != 0) return events.toOwnedSlice(allocator);
+    defer freeifaddrs(ifap);
+
+    var cur = ifap;
+    while (cur) |ifa| : (cur = ifa.ifa_next) {
+        if (ifa.ifa_name == null or ifa.ifa_addr == null) continue;
+        const sa = ifa.ifa_addr.?;
+        const raw_name = std.mem.span(ifa.ifa_name.?);
+        if (raw_name.len == 0 or raw_name.len >= IFNAMSIZ) continue;
+
+        var parsed_ip: ?IpAddr = null;
+        if (sa.family == std.posix.AF.INET) {
+            const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
+            parsed_ip = IpAddr{ .v4 = bytes };
+        } else if (sa.family == std.posix.AF.INET6) {
+            const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+            parsed_ip = IpAddr{ .v6 = in6.addr };
+        }
+
+        if (parsed_ip) |ip| {
+            if (!ip.isApipa()) {
+                var ifname: [IFNAMSIZ]u8 = std.mem.zeroes([IFNAMSIZ]u8);
+                @memcpy(ifname[0..raw_name.len], raw_name);
+                const ifindex = if_nametoindex(ifa.ifa_name.?);
+
+                try events.append(allocator, .{ .AddressAdded = .{
+                    .iface = ifname,
+                    .iface_len = @intCast(raw_name.len),
+                    .iface_label = ifname,
+                    .iface_label_len = @intCast(raw_name.len),
+                    .ifindex = ifindex,
+                    .addr = ip,
+                    .is_deprecated = false,
+                } });
+            }
+        }
+    }
+    return events.toOwnedSlice(allocator);
 }
 
 // --------------------------------------------------------------------------------
@@ -910,4 +1481,180 @@ test "APIPA address is ignored by parser" {
 
     parseNetlinkBuffer(buf[0..nlh.len], &watcher);
     try std.testing.expect(q.pop() == null);
+}
+
+test "IfaceWatcher init and clean deinit" {
+    const allocator = std.testing.allocator;
+    var q: EventQueue = .{};
+    const watcher = try IfaceWatcher.init(allocator, &q, &.{}, &.{});
+    watcher.deinit();
+}
+
+test "isIpv6LinkLocal" {
+    const v6_ll = IpAddr.parse("fe80::1").?;
+    try std.testing.expect(v6_ll.isIpv6LinkLocal());
+    try std.testing.expect(v6_ll.isLinkLocal());
+
+    const v6_ll_max = IpAddr.parse("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff").?;
+    try std.testing.expect(v6_ll_max.isIpv6LinkLocal());
+
+    const v6_global = IpAddr.parse("2001:db8::1").?;
+    try std.testing.expect(!v6_global.isIpv6LinkLocal());
+
+    const v6_lo = IpAddr.parse("::1").?;
+    try std.testing.expect(!v6_lo.isIpv6LinkLocal());
+
+    const v4_apipa = IpAddr.parse("169.254.1.1").?;
+    try std.testing.expect(!v4_apipa.isIpv6LinkLocal());
+    try std.testing.expect(v4_apipa.isLinkLocal());
+}
+
+test "IPv6 parseIfAddrMsg interface name resolution via if_indextoname" {
+    var q: EventQueue = .{};
+    var watcher: IfaceWatcher = .{
+        .running = std.atomic.Value(bool).init(false),
+        .thread = null,
+        .queue = &q,
+        .filters = &.{},
+        .allocator = std.testing.allocator,
+    };
+
+    // Construct a synthetic RTM_NEWADDR message for IPv6 2001:db8::1 without IFA_LABEL on ifindex 1 (lo)
+    var buf: [128]u8 align(4) = std.mem.zeroes([128]u8);
+    const nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&buf[0]));
+    nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg) + 20; // nlmsghdr + ifaddrmsg + rta(v6 addr: 4 header + 16 ip)
+    nlh.type = @fromBackingInt(@intCast(RTM_NEWADDR));
+    nlh.flags = 0;
+    nlh.seq = 1;
+    nlh.pid = 0;
+
+    const ifa: *ifaddrmsg = @ptrCast(@alignCast(&buf[@sizeOf(linux.nlmsghdr)]));
+    ifa.ifa_family = linux.AF.INET6;
+    ifa.ifa_prefixlen = 64;
+    ifa.ifa_flags = 0;
+    ifa.ifa_scope = 0;
+    ifa.ifa_index = 1; // ifindex 1 is loopback interface 'lo' on Linux
+
+    const off = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg);
+    const rta_addr: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
+    rta_addr.len = 4 + 16;
+    rta_addr.type = .{ .addr = @fromBackingInt(@intCast(1)) }; // IFA_ADDRESS
+    // 2001:db8::1
+    buf[off + 4] = 0x20;
+    buf[off + 5] = 0x01;
+    buf[off + 6] = 0x0d;
+    buf[off + 7] = 0xb8;
+    buf[off + 19] = 0x01;
+
+    parseNetlinkBuffer(buf[0..nlh.len], &watcher);
+
+    const evt = q.pop();
+    try std.testing.expect(evt != null);
+    switch (evt.?) {
+        .AddressAdded => |add| {
+            // Should resolve ifindex 1 to "lo" via if_indextoname
+            try std.testing.expectEqualStrings("lo", add.getIface());
+            try std.testing.expectEqual(@as(u32, 1), add.ifindex);
+            try std.testing.expect(add.addr.isIpv6());
+            try std.testing.expect(!add.is_deprecated);
+        },
+        else => try std.testing.expect(false),
+    }
+}
+
+test "SocketAddr.parse supports named scope IDs (bracketed and unbracketed)" {
+    const lo_idx = if_nametoindex("lo");
+    try std.testing.expect(lo_idx > 0);
+
+    const sa_bracket = SocketAddr.parse("[fe80::1%lo]:853", 53).?;
+    try std.testing.expectEqual(@as(u16, 853), sa_bracket.port);
+    try std.testing.expectEqual(@as(?u32, lo_idx), sa_bracket.scope_id);
+    try std.testing.expect(sa_bracket.ip.isIpv6LinkLocal());
+
+    const sa_bare = SocketAddr.parse("fe80::2%lo", 5353).?;
+    try std.testing.expectEqual(@as(u16, 5353), sa_bare.port);
+    try std.testing.expectEqual(@as(?u32, lo_idx), sa_bare.scope_id);
+}
+
+test "IFA_LOCAL prioritizes over IFA_ADDRESS, ifindex_cache resolves deleted iface, and rtm_dst_len filters routes" {
+    var q: EventQueue = .{};
+    var watcher: IfaceWatcher = .{
+        .running = std.atomic.Value(bool).init(false),
+        .thread = null,
+        .queue = &q,
+        .filters = &.{},
+        .allocator = std.testing.allocator,
+    };
+
+    // 1. PPPoE-style RTM_NEWADDR where IFA_LOCAL appears BEFORE IFA_ADDRESS
+    var buf: [160]u8 align(4) = std.mem.zeroes([160]u8);
+    const nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&buf[0]));
+    nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg) + 8 + 8 + 8;
+    nlh.type = @fromBackingInt(@intCast(RTM_NEWADDR));
+
+    const ifa: *ifaddrmsg = @ptrCast(@alignCast(&buf[@sizeOf(linux.nlmsghdr)]));
+    ifa.ifa_family = linux.AF.INET;
+    ifa.ifa_index = 42;
+
+    var off: usize = @sizeOf(linux.nlmsghdr) + @sizeOf(ifaddrmsg);
+    const rta_local: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
+    rta_local.len = 8;
+    rta_local.type = .{ .addr = @fromBackingInt(@intCast(2)) }; // IFA_LOCAL = 10.0.0.2
+    buf[off + 4] = 10;
+    buf[off + 5] = 0;
+    buf[off + 6] = 0;
+    buf[off + 7] = 2;
+    off += 8;
+
+    const rta_peer: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
+    rta_peer.len = 8;
+    rta_peer.type = .{ .addr = @fromBackingInt(@intCast(1)) }; // IFA_ADDRESS = 10.0.0.1 (peer)
+    buf[off + 4] = 10;
+    buf[off + 5] = 0;
+    buf[off + 6] = 0;
+    buf[off + 7] = 1;
+    off += 8;
+
+    const rta_lbl: *linux.rtattr = @ptrCast(@alignCast(&buf[off]));
+    rta_lbl.len = 8;
+    rta_lbl.type = .{ .addr = @fromBackingInt(@intCast(3)) }; // IFA_LABEL = "ppp0"
+    @memcpy(buf[off + 4 .. off + 8], "ppp0");
+
+    parseNetlinkBuffer(buf[0..nlh.len], &watcher);
+    const add_evt = q.pop().?;
+    try std.testing.expectEqualStrings("ppp0", add_evt.AddressAdded.getIface());
+    try std.testing.expect(add_evt.AddressAdded.addr.eql(IpAddr{ .v4 = .{ 10, 0, 0, 2 } }));
+
+    // 2. Deleted link without IFLA_IFNAME falls back to ifindex_cache ("ppp0")
+    var del_buf: [64]u8 align(4) = std.mem.zeroes([64]u8);
+    const d_nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&del_buf[0]));
+    d_nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(linux.ifinfomsg);
+    d_nlh.type = @fromBackingInt(@intCast(RTM_DELLINK));
+    const ifi: *linux.ifinfomsg = @ptrCast(@alignCast(&del_buf[@sizeOf(linux.nlmsghdr)]));
+    ifi.index = 42;
+    parseNetlinkBuffer(del_buf[0..d_nlh.len], &watcher);
+    const del_evt = q.pop().?;
+    try std.testing.expectEqualStrings("ppp0", del_evt.InterfaceStateChanged.getIface());
+    try std.testing.expect(!del_evt.InterfaceStateChanged.is_up);
+
+    // 3. Non-default route (rtm_dst_len = 24) must NOT emit DefaultRouteChanged
+    var r_buf: [64]u8 align(4) = std.mem.zeroes([64]u8);
+    const r_nlh: *linux.nlmsghdr = @ptrCast(@alignCast(&r_buf[0]));
+    r_nlh.len = @sizeOf(linux.nlmsghdr) + @sizeOf(rtmsg) + 8;
+    r_nlh.type = @fromBackingInt(@intCast(RTM_NEWROUTE));
+    const rtm: *rtmsg = @ptrCast(@alignCast(&r_buf[@sizeOf(linux.nlmsghdr)]));
+    rtm.rtm_dst_len = 24;
+    const rta_oif: *linux.rtattr = @ptrCast(@alignCast(&r_buf[@sizeOf(linux.nlmsghdr) + @sizeOf(rtmsg)]));
+    rta_oif.len = 8;
+    rta_oif.type = .{ .link = @fromBackingInt(@intCast(4)) }; // RTA_OIF
+    std.mem.writeInt(u32, r_buf[@sizeOf(linux.nlmsghdr) + @sizeOf(rtmsg) + 4 ..][0..4], 1, .little);
+
+    parseNetlinkBuffer(r_buf[0..r_nlh.len], &watcher);
+    try std.testing.expect(q.pop() == null);
+
+    // Default route (rtm_dst_len = 0) emits DefaultRouteChanged
+    rtm.rtm_dst_len = 0;
+    parseNetlinkBuffer(r_buf[0..r_nlh.len], &watcher);
+    const route_evt = q.pop().?;
+    try std.testing.expectEqual(@as(u32, 1), route_evt.DefaultRouteChanged.ifindex);
 }

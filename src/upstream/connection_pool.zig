@@ -1,6 +1,7 @@
 //! TCP persistent connection pool with keepalive and dead connection detection.
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
 const net = utils.net;
@@ -9,43 +10,43 @@ pub const DEFAULT_MAX_CONNS_PER_UPSTREAM: usize = 16;
 pub const DEFAULT_TCP_IDLE_TIMEOUT_MS: u64 = 10000;
 pub const DEFAULT_TCP_CONNECT_TIMEOUT_MS: u64 = 2000;
 
-pub const TCP_NODELAY: u32 = 1;
-pub const TCP_KEEPIDLE: u32 = 4;
-pub const TCP_KEEPINTVL: u32 = 5;
-pub const TCP_KEEPCNT: u32 = 6;
+pub const TCP_NODELAY: u32 = os_compat.linux.TCP.NODELAY;
+pub const TCP_KEEPIDLE: u32 = os_compat.linux.TCP.KEEPIDLE;
+pub const TCP_KEEPINTVL: u32 = os_compat.linux.TCP.KEEPINTVL;
+pub const TCP_KEEPCNT: u32 = os_compat.linux.TCP.KEEPCNT;
 
 /// Represents an active TCP socket connection.
 pub const TcpConnection = struct {
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     last_used_ms: i64,
 
     /// Check if the remote peer has closed or reset the connection,
     /// or if unexpected unread bytes are pending on an idle socket.
     pub fn isDead(self: TcpConnection) bool {
-        var pfd = [_]std.posix.pollfd{
+        var pfd = [_]os_compat.posix.pollfd{
             .{
                 .fd = self.fd,
-                .events = std.posix.POLL.IN | std.posix.POLL.ERR | std.posix.POLL.HUP,
+                .events = os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP,
                 .revents = 0,
             },
         };
 
-        const poll_res = std.posix.poll(&pfd, 0) catch return true;
+        const poll_res = os_compat.posix.poll(&pfd, 0) catch return true;
         if (poll_res > 0) {
             // Connection reset or hangup
-            if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) {
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) {
                 return true;
             }
             // Readable: check if EOF or stray data
-            if (pfd[0].revents & std.posix.POLL.IN != 0) {
+            if (pfd[0].revents & os_compat.posix.POLL.IN != 0) {
                 var buf: [1]u8 = undefined;
-                const rc = std.posix.system.recv(
+                const rc = os_compat.posix.system.recv(
                     self.fd,
                     &buf,
                     1,
-                    std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT,
+                    os_compat.posix.MSG.PEEK | os_compat.posix.MSG.DONTWAIT,
                 );
-                const err = std.posix.errno(rc);
+                const err = os_compat.posix.errno(rc);
                 if (err != .SUCCESS) return true;
                 if (rc == 0) return true; // EOF received
                 if (rc > 0) return true; // Unexpected unread bytes on idle connection
@@ -56,13 +57,13 @@ pub const TcpConnection = struct {
 
     /// Safely close the underlying socket.
     pub fn close(self: TcpConnection) void {
-        _ = std.posix.system.close(self.fd);
+        _ = os_compat.posix.system.close(self.fd);
     }
 };
 
 /// Configure TCP socket with NODELAY, non-blocking, and keepalive.
 pub fn configureTcpSocket(
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     is_ipv6: bool,
     mark: ?u32,
     enable_keepalive: bool,
@@ -71,19 +72,19 @@ pub fn configureTcpSocket(
 
     const one: c_int = 1;
     // Set TCP_NODELAY
-    _ = std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_NODELAY, std.mem.asBytes(&one)) catch {};
+    _ = os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.TCP, TCP_NODELAY, std.mem.asBytes(&one)) catch {};
 
     if (enable_keepalive) {
         // Enable SO_KEEPALIVE
-        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
 
         // 60s keepalive idle, 10s interval, 3 probes
         const idle: c_int = 60;
         const intvl: c_int = 10;
         const cnt: c_int = 3;
-        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_KEEPIDLE, std.mem.asBytes(&idle)) catch {};
-        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
-        _ = std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_KEEPCNT, std.mem.asBytes(&cnt)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.TCP, TCP_KEEPIDLE, std.mem.asBytes(&idle)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.TCP, TCP_KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.TCP, TCP_KEEPCNT, std.mem.asBytes(&cnt)) catch {};
     }
 }
 
@@ -94,22 +95,22 @@ pub fn connectNonBlocking(
     timeout_ms: u64,
 ) !TcpConnection {
     const is_ipv6 = (addr == .ip6);
-    const family: u32 = if (is_ipv6) std.posix.AF.INET6 else std.posix.AF.INET;
+    const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
 
-    const sock_rc = std.posix.system.socket(family, std.posix.SOCK.STREAM, 0);
-    if (std.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
-    const fd: std.posix.system.fd_t = @intCast(sock_rc);
-    errdefer _ = std.posix.system.close(fd);
+    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.STREAM, 0);
+    if (os_compat.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
+    const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    errdefer _ = os_compat.posix.system.close(fd);
 
     try configureTcpSocket(fd, is_ipv6, mark, true);
 
     const sa_res = utils.toSockaddr(addr);
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
 
-    var conn_err: std.posix.E = .SUCCESS;
+    var conn_err: os_compat.posix.E = .SUCCESS;
     while (true) {
-        const conn_rc = std.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
-        conn_err = std.posix.errno(conn_rc);
+        const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
+        conn_err = os_compat.posix.errno(conn_rc);
         if (conn_err == .INTR) {
             if (timer.nowMs() >= deadline_ms) return error.ConnectionTimedOut;
             continue;
@@ -124,31 +125,30 @@ pub fn connectNonBlocking(
                 if (rem <= 0) return error.ConnectionTimedOut;
 
                 // Await connection completion via poll for writeability
-                var pfd = [_]std.posix.pollfd{
-                    .{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 },
+                var pfd = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = os_compat.posix.POLL.OUT, .revents = 0 },
                 };
 
-                const poll_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+                const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
                     if (err == error.Interrupted) continue;
                     return err;
                 };
                 if (poll_res == 0) return error.ConnectionTimedOut;
 
-                if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) {
-                    return error.ConnectionRefused;
-                }
-
-                // Check SO_ERROR
+                // Read SO_ERROR first so pending socket errors are retrieved/cleared even on POLLERR/POLLHUP
                 var sock_err: c_int = 0;
-                var opt_len: std.posix.socklen_t = @sizeOf(c_int);
-                const opt_rc = std.posix.system.getsockopt(
+                var opt_len: os_compat.posix.socklen_t = @sizeOf(c_int);
+                const opt_rc = os_compat.posix.system.getsockopt(
                     fd,
-                    std.posix.SOL.SOCKET,
-                    std.posix.SO.ERROR,
+                    os_compat.posix.SOL.SOCKET,
+                    os_compat.posix.SO.ERROR,
                     &sock_err,
                     &opt_len,
                 );
-                if (std.posix.errno(opt_rc) != .SUCCESS or sock_err != 0) {
+                if (os_compat.posix.errno(opt_rc) != .SUCCESS or sock_err != 0) {
+                    return error.ConnectionRefused;
+                }
+                if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) {
                     return error.ConnectionRefused;
                 }
                 break;
@@ -190,52 +190,79 @@ pub const SingleUpstreamPool = struct {
 
     pub fn deinit(self: *SingleUpstreamPool) void {
         self.lock.lock();
-        defer self.lock.unlock();
+        var conns = self.conns;
+        self.conns = .empty;
+        self.lock.unlock();
 
-        for (self.conns.items) |conn| {
+        for (conns.items) |conn| {
             conn.close();
         }
-        self.conns.deinit(self.allocator);
+        conns.deinit(self.allocator);
     }
 
     /// Try to acquire an existing alive connection from the pool.
     pub fn acquire(self: *SingleUpstreamPool) ?TcpConnection {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var holding_slot = false;
+        while (true) {
+            const popped: ?TcpConnection = blk: {
+                self.lock.lock();
+                defer self.lock.unlock();
 
-        while (self.conns.items.len > 0) {
-            const conn = self.conns.pop() orelse break;
+                if (self.conns.items.len > 0) {
+                    if (!holding_slot) {
+                        if (self.active_leases >= self.max_conns) break :blk null;
+                        self.active_leases += 1;
+                        holding_slot = true;
+                    }
+                    break :blk self.conns.pop();
+                } else {
+                    if (holding_slot and self.active_leases > 0) {
+                        self.active_leases -= 1;
+                    }
+                    break :blk null;
+                }
+            };
+
+            const conn = popped orelse return null;
             if (!conn.isDead()) {
-                self.active_leases += 1;
                 return conn;
-            } else {
-                conn.close();
             }
+            conn.close();
         }
-        return null;
     }
 
     /// Atomically acquire a pooled alive connection or reserve a slot for a new connection
     /// up to `max_conns` active leases.
     pub fn acquireOrReserve(self: *SingleUpstreamPool) AcquireResult {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var holding_slot = false;
+        while (true) {
+            const popped: ?TcpConnection = blk: {
+                self.lock.lock();
+                defer self.lock.unlock();
 
-        while (self.conns.items.len > 0) {
-            const conn = self.conns.pop() orelse break;
-            if (!conn.isDead()) {
-                self.active_leases += 1;
-                return .{ .reused = conn };
-            } else {
+                if (self.conns.items.len > 0) {
+                    if (!holding_slot) {
+                        if (self.active_leases >= self.max_conns) return .limit_reached;
+                        self.active_leases += 1;
+                        holding_slot = true;
+                    }
+                    break :blk self.conns.pop();
+                } else {
+                    if (!holding_slot) {
+                        if (self.active_leases >= self.max_conns) return .limit_reached;
+                        self.active_leases += 1;
+                    }
+                    return .create_slot;
+                }
+            };
+
+            if (popped) |conn| {
+                if (!conn.isDead()) {
+                    return .{ .reused = conn };
+                }
                 conn.close();
             }
         }
-
-        if (self.active_leases >= self.max_conns) {
-            return .limit_reached;
-        }
-        self.active_leases += 1;
-        return .create_slot;
     }
 
     /// Release a reserved slot when establishing a new connection fails or when discarding.
@@ -258,49 +285,82 @@ pub const SingleUpstreamPool = struct {
         const now = timer.nowMs();
         const unusable = now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)) or conn.isDead();
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        var should_close = unusable;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
 
-        if (self.active_leases > 0) {
-            self.active_leases -= 1;
+            if (self.active_leases > 0) {
+                self.active_leases -= 1;
+            }
+
+            if (!unusable) {
+                if (self.active_leases + self.conns.items.len < self.max_conns) {
+                    var updated = conn;
+                    updated.last_used_ms = now;
+                    self.conns.append(self.allocator, updated) catch {
+                        should_close = true;
+                    };
+                } else {
+                    should_close = true;
+                }
+            }
         }
-
-        if (unusable) {
-            conn.close();
-            return;
-        }
-
-        if (self.active_leases + self.conns.items.len < self.max_conns) {
-            var updated = conn;
-            updated.last_used_ms = now;
-            self.conns.append(self.allocator, updated) catch {
-                conn.close();
-            };
-        } else {
+        if (should_close) {
             conn.close();
         }
     }
 
     /// Prune connections that are dead or exceeded idle timeout.
     pub fn pruneIdle(self: *SingleUpstreamPool, max_idle_ms: u64) usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var candidates: std.ArrayList(TcpConnection) = .empty;
+        defer candidates.deinit(self.allocator);
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            candidates = self.conns;
+            self.conns = .empty;
+        }
 
         const now = timer.nowMs();
         var pruned: usize = 0;
-        var i: usize = 0;
+        var survivors: std.ArrayList(TcpConnection) = .empty;
+        defer survivors.deinit(self.allocator);
 
-        while (i < self.conns.items.len) {
-            const conn = self.conns.items[i];
+        for (candidates.items) |conn| {
             const is_expired = (now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)));
-
             if (is_expired or conn.isDead()) {
                 conn.close();
-                _ = self.conns.swapRemove(i);
                 pruned += 1;
             } else {
-                i += 1;
+                survivors.append(self.allocator, conn) catch {
+                    conn.close();
+                    pruned += 1;
+                };
             }
+        }
+
+        var excess: std.ArrayList(TcpConnection) = .empty;
+        defer excess.deinit(self.allocator);
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            for (survivors.items) |conn| {
+                if (self.active_leases + self.conns.items.len < self.max_conns) {
+                    self.conns.append(self.allocator, conn) catch {
+                        excess.append(self.allocator, conn) catch conn.close();
+                    };
+                } else {
+                    excess.append(self.allocator, conn) catch conn.close();
+                }
+            }
+        }
+
+        for (excess.items) |conn| {
+            conn.close();
+            pruned += 1;
         }
         return pruned;
     }
@@ -330,15 +390,17 @@ pub const ConnectionPool = struct {
 
     pub fn deinit(self: *ConnectionPool) void {
         self.lock.lock();
-        defer self.lock.unlock();
+        var pools = self.pools;
+        self.pools = .empty;
+        self.lock.unlock();
 
-        var it = self.pools.iterator();
+        var it = pools.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
         }
-        self.pools.deinit(self.allocator);
+        pools.deinit(self.allocator);
     }
 
     fn formatKey(buf: []u8, addr: net.IpAddress, mark: ?u32) ![]const u8 {
@@ -355,6 +417,37 @@ pub const ConnectionPool = struct {
                 }
             },
             .ip6 => |ip6| {
+                const scope_id = ip6.interface.index;
+                if (scope_id != 0) {
+                    if (mark) |m| {
+                        return std.fmt.bufPrint(buf, "[{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}%{d}]:{d}|mark={d}", .{
+                            (@as(u16, ip6.bytes[0]) << 8) | ip6.bytes[1],
+                            (@as(u16, ip6.bytes[2]) << 8) | ip6.bytes[3],
+                            (@as(u16, ip6.bytes[4]) << 8) | ip6.bytes[5],
+                            (@as(u16, ip6.bytes[6]) << 8) | ip6.bytes[7],
+                            (@as(u16, ip6.bytes[8]) << 8) | ip6.bytes[9],
+                            (@as(u16, ip6.bytes[10]) << 8) | ip6.bytes[11],
+                            (@as(u16, ip6.bytes[12]) << 8) | ip6.bytes[13],
+                            (@as(u16, ip6.bytes[14]) << 8) | ip6.bytes[15],
+                            scope_id,
+                            ip6.port,
+                            m,
+                        });
+                    } else {
+                        return std.fmt.bufPrint(buf, "[{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}%{d}]:{d}", .{
+                            (@as(u16, ip6.bytes[0]) << 8) | ip6.bytes[1],
+                            (@as(u16, ip6.bytes[2]) << 8) | ip6.bytes[3],
+                            (@as(u16, ip6.bytes[4]) << 8) | ip6.bytes[5],
+                            (@as(u16, ip6.bytes[6]) << 8) | ip6.bytes[7],
+                            (@as(u16, ip6.bytes[8]) << 8) | ip6.bytes[9],
+                            (@as(u16, ip6.bytes[10]) << 8) | ip6.bytes[11],
+                            (@as(u16, ip6.bytes[12]) << 8) | ip6.bytes[13],
+                            (@as(u16, ip6.bytes[14]) << 8) | ip6.bytes[15],
+                            scope_id,
+                            ip6.port,
+                        });
+                    }
+                }
                 if (mark) |m| {
                     return std.fmt.bufPrint(buf, "[{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}]:{d}|mark={d}", .{
                         (@as(u16, ip6.bytes[0]) << 8) | ip6.bytes[1],
@@ -480,13 +573,34 @@ pub const ConnectionPool = struct {
 
     /// Prune idle or dead connections across all managed upstreams.
     pub fn pruneIdle(self: *ConnectionPool) usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var stack_pools: [64]*SingleUpstreamPool = undefined;
+        var heap_pools: ?[]*SingleUpstreamPool = null;
+        defer if (heap_pools) |hp| self.allocator.free(hp);
+        var slice: []*SingleUpstreamPool = &.{};
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            const count = self.pools.count();
+            if (count == 0) return 0;
+
+            if (count <= stack_pools.len) {
+                slice = stack_pools[0..count];
+            } else {
+                const hp = self.allocator.alloc(*SingleUpstreamPool, count) catch return 0;
+                heap_pools = hp;
+                slice = hp;
+            }
+            var it = self.pools.valueIterator();
+            var idx: usize = 0;
+            while (it.next()) |p| : (idx += 1) {
+                slice[idx] = p.*;
+            }
+        }
 
         var total_pruned: usize = 0;
-        var it = self.pools.iterator();
-        while (it.next()) |entry| {
-            total_pruned += entry.value_ptr.*.pruneIdle(self.idle_timeout_ms);
+        for (slice) |pool| {
+            total_pruned += pool.pruneIdle(self.idle_timeout_ms);
         }
         return total_pruned;
     }
@@ -500,26 +614,26 @@ test "connection_pool: create, lease and return" {
     const allocator = std.testing.allocator;
 
     // 1. Create a dummy TCP echo server on 127.0.0.1
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
 
-    const listen_rc = std.posix.system.listen(server_fd, 128);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(server_fd, 128);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const target_addr = net.IpAddress{
@@ -531,17 +645,17 @@ test "connection_pool: create, lease and return" {
 
     // Background accept thread
     const ServerAcceptor = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
+        fn run(lfd: os_compat.posix.system.fd_t) void {
             while (true) {
-                const conn = std.posix.system.accept(lfd, null, null);
-                if (std.posix.errno(conn) != .SUCCESS) break;
+                const conn = os_compat.posix.system.accept(lfd, null, null);
+                if (os_compat.posix.errno(conn) != .SUCCESS) break;
                 // Keep open until closed by client
             }
         }
     };
     const s_thread = try std.Thread.spawn(.{}, ServerAcceptor.run, .{server_fd});
     defer {
-        _ = std.posix.system.shutdown(server_fd, std.posix.SHUT.RDWR);
+        _ = os_compat.posix.system.shutdown(server_fd, os_compat.posix.SHUT.RDWR);
         s_thread.join();
     }
 
@@ -567,23 +681,23 @@ test "connection_pool: dead connection detection" {
     const allocator = std.testing.allocator;
 
     // Create a local TCP server
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    _ = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    _ = std.posix.system.listen(server_fd, 16);
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    _ = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    _ = os_compat.posix.system.listen(server_fd, 16);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const target_addr = net.IpAddress{
@@ -593,11 +707,11 @@ test "connection_pool: dead connection detection" {
         },
     };
 
-    var server_accepted: std.atomic.Value(std.posix.system.fd_t) = .init(-1);
+    var server_accepted: std.atomic.Value(os_compat.posix.system.fd_t) = .init(-1);
     const AcceptClose = struct {
-        fn run(lfd: std.posix.system.fd_t, out_fd: *std.atomic.Value(std.posix.system.fd_t)) void {
-            const c = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(c) == .SUCCESS) {
+        fn run(lfd: os_compat.posix.system.fd_t, out_fd: *std.atomic.Value(os_compat.posix.system.fd_t)) void {
+            const c = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(c) == .SUCCESS) {
                 out_fd.store(@intCast(c), .release);
             }
         }
@@ -614,14 +728,14 @@ test "connection_pool: dead connection detection" {
 
     // Wait until server accepted, then close server side to simulate peer disconnect
     while (server_accepted.load(.acquire) == -1) {
-        _ = std.posix.system.sched_yield();
+        _ = os_compat.posix.system.sched_yield();
     }
     const accepted_fd = server_accepted.load(.acquire);
-    _ = std.posix.system.close(accepted_fd);
+    _ = os_compat.posix.system.close(accepted_fd);
 
     // Short sleep for FIN packet delivery
-    var req = std.posix.timespec{ .sec = 0, .nsec = 10 * 1000 * 1000 };
-    _ = std.posix.system.nanosleep(&req, null);
+    var req = os_compat.posix.timespec{ .sec = 0, .nsec = 10 * 1000 * 1000 };
+    _ = os_compat.posix.system.nanosleep(&req, null);
 
     // Lease should detect the dead connection, discard it, and fail or establish new
     const single_pool = try pool.getOrCreatePool(target_addr, null);
@@ -633,25 +747,25 @@ test "connection_pool: dead connection detection" {
 test "connection_pool: enforces max_conns across active leases" {
     const allocator = std.testing.allocator;
 
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(server_fd, 8);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(server_fd, 8);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const target_addr = net.IpAddress{
@@ -669,4 +783,24 @@ test "connection_pool: enforces max_conns across active leases" {
     const c3 = try pool.lease(target_addr, null, 1000);
     pool.release(target_addr, null, c2);
     pool.release(target_addr, null, c3);
+}
+
+test "connection_pool: formatKey distinguishes IPv6 scope_id" {
+    const a1 = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .port = 53,
+        .flow = 0,
+        .interface = .{ .index = 2 },
+    } };
+    const a2 = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .port = 53,
+        .flow = 0,
+        .interface = .{ .index = 3 },
+    } };
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    const k1 = try ConnectionPool.formatKey(&b1, a1, null);
+    const k2 = try ConnectionPool.formatKey(&b2, a2, null);
+    try std.testing.expect(!std.mem.eql(u8, k1, k2));
 }

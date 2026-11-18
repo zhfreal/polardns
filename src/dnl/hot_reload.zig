@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const tag_mod = @import("../tag.zig");
 pub const Tag = tag_mod.Tag;
 pub const matcher_mod = @import("matcher.zig");
@@ -82,12 +83,14 @@ fn watchFilePath(spec: []const u8) []const u8 {
 }
 
 fn nowMillis() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    var ts: os_compat.linux.timespec = undefined;
+    _ = os_compat.linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
 }
 
 pub const HotReloadWatcher = struct {
+    pub const ReloadCallback = *const fn (ctx: ?*anyopaque, reloaded_adblock: bool, reloaded_routing: bool) void;
+
     allocator: std.mem.Allocator,
     engine: *RuleEngine,
     inotify_fd: i32,
@@ -102,10 +105,19 @@ pub const HotReloadWatcher = struct {
     inline_adblock_domains: std.ArrayList([]const u8),
     adblock_order: std.ArrayList(AdblockSource),
     routing_order: std.ArrayList(RoutingSource),
+    pending_adblock: bool = false,
+    pending_routing: bool = false,
+    pending_first_ms: i64 = 0,
+    pending_last_ms: i64 = 0,
+    callback_lock: std.Io.Mutex = .init,
+    on_reload_ctx: ?*anyopaque = null,
+    on_reload_fn: ?ReloadCallback = null,
 
     pub const REWATCH_INTERVAL_MS: i64 = 10_000;
-    const DIR_WATCH_MASK: u32 = std.os.linux.IN.CLOSE_WRITE | std.os.linux.IN.MOVED_TO | std.os.linux.IN.ATTRIB | std.os.linux.IN.CREATE;
-    const FILE_WATCH_MASK: u32 = std.os.linux.IN.CLOSE_WRITE | std.os.linux.IN.MOVED_TO | std.os.linux.IN.ATTRIB | std.os.linux.IN.DELETE_SELF | std.os.linux.IN.MOVE_SELF;
+    pub const DEBOUNCE_MS: i64 = 100;
+    pub const MAX_DEBOUNCE_MS: i64 = 500;
+    const DIR_WATCH_MASK: u32 = os_compat.linux.IN.CLOSE_WRITE | os_compat.linux.IN.MOVED_TO | os_compat.linux.IN.ATTRIB | os_compat.linux.IN.CREATE;
+    const FILE_WATCH_MASK: u32 = os_compat.linux.IN.CLOSE_WRITE | os_compat.linux.IN.MOVED_TO | os_compat.linux.IN.ATTRIB | os_compat.linux.IN.DELETE_SELF | os_compat.linux.IN.MOVE_SELF;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -149,17 +161,17 @@ pub const HotReloadWatcher = struct {
             return self;
         }
 
-        const ifd_res = std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK);
+        const ifd_res = os_compat.linux.inotify_init1(os_compat.linux.IN.CLOEXEC | os_compat.linux.IN.NONBLOCK);
         const signed_ifd: isize = @bitCast(ifd_res);
         if (signed_ifd < 0) return error.InotifyInitFailed;
         const inotify_fd: i32 = @intCast(signed_ifd);
-        errdefer _ = std.os.linux.close(inotify_fd);
+        errdefer _ = os_compat.linux.close(inotify_fd);
 
-        const sfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const sfd_res = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
         const signed_sfd: isize = @bitCast(sfd_res);
         if (signed_sfd < 0) return error.EventfdInitFailed;
         const stop_fd: i32 = @intCast(signed_sfd);
-        errdefer _ = std.os.linux.close(stop_fd);
+        errdefer _ = os_compat.linux.close(stop_fd);
 
         const self = try allocator.create(HotReloadWatcher);
         self.* = .{
@@ -182,20 +194,22 @@ pub const HotReloadWatcher = struct {
     }
 
     pub fn addAdblockFile(self: *HotReloadWatcher, path_or_spec: []const u8) !void {
+        try self.adblock_files.ensureUnusedCapacity(self.allocator, 1);
+        try self.adblock_order.ensureUnusedCapacity(self.allocator, 1);
         const owned = try self.allocator.dupe(u8, path_or_spec);
-        errdefer self.allocator.free(owned);
-        try self.adblock_files.append(self.allocator, owned);
-        try self.adblock_order.append(self.allocator, .{ .file = owned });
+        self.adblock_files.appendAssumeCapacity(owned);
+        self.adblock_order.appendAssumeCapacity(.{ .file = owned });
         if (enable_hot_reload and !isVirtualRuleSpec(owned)) {
             self.addWatch(watchFilePath(owned), .adblock, Tag.Adblock);
         }
     }
 
     pub fn addRoutingFile(self: *HotReloadWatcher, path_or_spec: []const u8, tag: Tag) !void {
+        try self.routing_files.ensureUnusedCapacity(self.allocator, 1);
+        try self.routing_order.ensureUnusedCapacity(self.allocator, 1);
         const owned = try self.allocator.dupe(u8, path_or_spec);
-        errdefer self.allocator.free(owned);
-        try self.routing_files.append(self.allocator, .{ .path = owned, .tag = tag });
-        try self.routing_order.append(self.allocator, .{ .file = .{ .path = owned, .tag = tag } });
+        self.routing_files.appendAssumeCapacity(.{ .path = owned, .tag = tag });
+        self.routing_order.appendAssumeCapacity(.{ .file = .{ .path = owned, .tag = tag } });
         if (enable_hot_reload and !isVirtualRuleSpec(owned)) {
             self.addWatch(watchFilePath(owned), .routing, tag);
         }
@@ -203,14 +217,17 @@ pub const HotReloadWatcher = struct {
 
     pub fn addInlineAdblockDomains(self: *HotReloadWatcher, domains: []const []const u8) !void {
         for (domains) |d| {
+            try self.inline_adblock_domains.ensureUnusedCapacity(self.allocator, 1);
+            try self.adblock_order.ensureUnusedCapacity(self.allocator, 1);
             const owned = try self.allocator.dupe(u8, d);
-            errdefer self.allocator.free(owned);
-            try self.inline_adblock_domains.append(self.allocator, owned);
-            try self.adblock_order.append(self.allocator, .{ .inline_domain = owned });
+            self.inline_adblock_domains.appendAssumeCapacity(owned);
+            self.adblock_order.appendAssumeCapacity(.{ .inline_domain = owned });
         }
     }
 
     pub fn addInlineRoutingRule(self: *HotReloadWatcher, rule: InlineRule) !void {
+        try self.inline_routing_rules.ensureUnusedCapacity(self.allocator, 1);
+        try self.routing_order.ensureUnusedCapacity(self.allocator, 1);
         const owned_domains = try self.allocator.alloc([]const u8, rule.domains.len);
         var success_count: usize = 0;
         errdefer {
@@ -225,8 +242,8 @@ pub const HotReloadWatcher = struct {
             .domains = owned_domains,
             .tag = rule.tag,
         };
-        try self.inline_routing_rules.append(self.allocator, owned_rule);
-        try self.routing_order.append(self.allocator, .{ .inline_rule = owned_rule });
+        self.inline_routing_rules.appendAssumeCapacity(owned_rule);
+        self.routing_order.appendAssumeCapacity(.{ .inline_rule = owned_rule });
     }
 
     pub fn setInlineRoutingRules(self: *HotReloadWatcher, rules: []const InlineRule) !void {
@@ -264,10 +281,29 @@ pub const HotReloadWatcher = struct {
         try self.addInlineAdblockDomains(domains);
     }
 
+    pub fn setOnReload(self: *HotReloadWatcher, ctx: ?*anyopaque, cb: ?ReloadCallback) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.callback_lock.lockUncancelable(io);
+        defer self.callback_lock.unlock(io);
+        self.on_reload_ctx = ctx;
+        self.on_reload_fn = cb;
+    }
+
+    fn invokeOnReload(self: *HotReloadWatcher, reloaded_adblock: bool, reloaded_routing: bool) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.callback_lock.lockUncancelable(io);
+        const cb = self.on_reload_fn;
+        const ctx = self.on_reload_ctx;
+        self.callback_lock.unlock(io);
+        if (cb) |f| {
+            f(ctx, reloaded_adblock, reloaded_routing);
+        }
+    }
+
     pub fn start(self: *HotReloadWatcher) !void {
         if (!enable_hot_reload) return;
         self.running.store(true, .release);
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerLoop, .{self});
     }
 
     pub fn stop(self: *HotReloadWatcher) void {
@@ -275,7 +311,7 @@ pub const HotReloadWatcher = struct {
         if (!self.running.swap(false, .acq_rel)) return;
 
         const val: u64 = 1;
-        _ = std.os.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
+        _ = os_compat.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
 
         if (self.thread) |t| {
             t.join();
@@ -286,8 +322,8 @@ pub const HotReloadWatcher = struct {
     pub fn deinit(self: *HotReloadWatcher) void {
         self.stop();
 
-        if (self.inotify_fd >= 0) _ = std.os.linux.close(self.inotify_fd);
-        if (self.stop_fd >= 0) _ = std.os.linux.close(self.stop_fd);
+        if (self.inotify_fd >= 0) _ = os_compat.linux.close(self.inotify_fd);
+        if (self.stop_fd >= 0) _ = os_compat.linux.close(self.stop_fd);
 
         for (self.adblock_files.items) |p| {
             self.allocator.free(p);
@@ -325,6 +361,28 @@ pub const HotReloadWatcher = struct {
         self.allocator.destroy(self);
     }
 
+    fn ensureDirWatch(self: *HotReloadWatcher, dir_path: []const u8) void {
+        for (self.dir_watches.items) |dw| {
+            if (std.mem.eql(u8, dw.dir_path, dir_path)) return;
+        }
+        var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (dir_path.len >= dir_z.len) return;
+        @memcpy(dir_z[0..dir_path.len], dir_path);
+        dir_z[dir_path.len] = 0;
+        const dwd_res = os_compat.linux.inotify_add_watch(self.inotify_fd, &dir_z, DIR_WATCH_MASK);
+        const signed_dwd: isize = @bitCast(dwd_res);
+        if (signed_dwd >= 0) {
+            const owned_dir = self.allocator.dupe(u8, dir_path) catch return;
+            self.dir_watches.append(self.allocator, .{
+                .dir_path = owned_dir,
+                .dir_wd = @intCast(signed_dwd),
+            }) catch {
+                self.allocator.free(owned_dir);
+                return;
+            };
+        }
+    }
+
     fn addWatch(self: *HotReloadWatcher, path: []const u8, kind: WatchKind, tag: Tag) void {
         if (self.inotify_fd < 0) return;
         const split = splitDirAndBase(path);
@@ -332,27 +390,15 @@ pub const HotReloadWatcher = struct {
         const basename = split.base;
 
         // Ensure parent directory is watched
-        var dir_found = false;
-        for (self.dir_watches.items) |dw| {
-            if (std.mem.eql(u8, dw.dir_path, dir_path)) {
-                dir_found = true;
-                break;
-            }
-        }
-        if (!dir_found) {
-            var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
-            if (dir_path.len < dir_z.len) {
-                @memcpy(dir_z[0..dir_path.len], dir_path);
-                dir_z[dir_path.len] = 0;
-                const dwd_res = std.os.linux.inotify_add_watch(self.inotify_fd, &dir_z, DIR_WATCH_MASK);
-                const signed_dwd: isize = @bitCast(dwd_res);
-                if (signed_dwd >= 0) {
-                    const owned_dir = self.allocator.dupe(u8, dir_path) catch return;
-                    self.dir_watches.append(self.allocator, .{
-                        .dir_path = owned_dir,
-                        .dir_wd = @intCast(signed_dwd),
-                    }) catch {};
+        self.ensureDirWatch(dir_path);
+
+        // Skip inotify_add_watch if file is already actively watched (file_wd >= 0)
+        for (self.file_watches.items) |*w| {
+            if (std.mem.eql(u8, w.path, path)) {
+                if (w.file_wd < 0) {
+                    self.readdFileWatch(w);
                 }
+                return;
             }
         }
 
@@ -362,23 +408,18 @@ pub const HotReloadWatcher = struct {
         if (path.len < path_z.len) {
             @memcpy(path_z[0..path.len], path);
             path_z[path.len] = 0;
-            const fwd_res = std.os.linux.inotify_add_watch(self.inotify_fd, &path_z, FILE_WATCH_MASK);
+            const fwd_res = os_compat.linux.inotify_add_watch(self.inotify_fd, &path_z, FILE_WATCH_MASK);
             const signed_fwd: isize = @bitCast(fwd_res);
             if (signed_fwd >= 0) {
                 file_wd = @intCast(signed_fwd);
             }
         }
 
-        // Update existing or append new
-        for (self.file_watches.items) |*w| {
-            if (std.mem.eql(u8, w.path, path)) {
-                if (file_wd >= 0) w.file_wd = file_wd;
-                return;
-            }
-        }
-
         const owned_base = self.allocator.dupe(u8, basename) catch return;
-        const owned_dir_for_file = self.allocator.dupe(u8, dir_path) catch return;
+        const owned_dir_for_file = self.allocator.dupe(u8, dir_path) catch {
+            self.allocator.free(owned_base);
+            return;
+        };
         self.file_watches.append(self.allocator, .{
             .path = path,
             .dir_path = owned_dir_for_file,
@@ -386,17 +427,22 @@ pub const HotReloadWatcher = struct {
             .file_wd = file_wd,
             .kind = kind,
             .tag = tag,
-        }) catch {};
+        }) catch {
+            self.allocator.free(owned_dir_for_file);
+            self.allocator.free(owned_base);
+            return;
+        };
     }
 
     fn readdFileWatch(self: *HotReloadWatcher, w: *WatchedFile) void {
+        w.file_wd = -1;
         if (self.inotify_fd < 0) return;
         var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
         if (w.path.len >= path_z.len) return;
         @memcpy(path_z[0..w.path.len], w.path);
         path_z[w.path.len] = 0;
 
-        const fwd_res = std.os.linux.inotify_add_watch(self.inotify_fd, &path_z, FILE_WATCH_MASK);
+        const fwd_res = os_compat.linux.inotify_add_watch(self.inotify_fd, &path_z, FILE_WATCH_MASK);
         const signed_fwd: isize = @bitCast(fwd_res);
         if (signed_fwd >= 0) {
             w.file_wd = @intCast(signed_fwd);
@@ -418,93 +464,144 @@ pub const HotReloadWatcher = struct {
     }
 
     pub fn pollAndReload(self: *HotReloadWatcher, timeout_ms: i32) !bool {
-        var poll_fds = [_]std.os.linux.pollfd{
-            .{ .fd = self.inotify_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
-            .{ .fd = self.stop_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
+        var poll_fds = [_]os_compat.linux.pollfd{
+            .{ .fd = self.inotify_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
+            .{ .fd = self.stop_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
         };
 
-        var ev_buf: [4096]u8 align(@alignOf(std.os.linux.inotify_event)) = undefined;
-
-        const rc = std.os.linux.poll(&poll_fds, 2, timeout_ms);
-        const signed_rc: isize = @bitCast(rc);
-        if (signed_rc <= 0) return false;
-
-        if (poll_fds[1].revents & std.os.linux.POLL.IN != 0) {
-            return true;
+        var eff_timeout = timeout_ms;
+        if (self.pending_adblock or self.pending_routing) {
+            const now_before = nowMillis();
+            const deadline_ms = @min(self.pending_last_ms + DEBOUNCE_MS, self.pending_first_ms + MAX_DEBOUNCE_MS);
+            const rem_ms = deadline_ms - now_before;
+            if (rem_ms <= 0) {
+                eff_timeout = 0;
+            } else {
+                const rem_i32: i32 = @intCast(@min(rem_ms, @as(i64, std.math.maxInt(i32))));
+                eff_timeout = if (timeout_ms < 0) rem_i32 else @min(timeout_ms, rem_i32);
+            }
         }
 
-        if (poll_fds[0].revents & std.os.linux.POLL.IN != 0) {
-            var reload_adblock = false;
-            var reload_routing = false;
+        var ev_buf: [4096]u8 align(@alignOf(os_compat.linux.inotify_event)) = undefined;
 
-            while (true) {
-                const n = std.os.linux.read(self.inotify_fd, &ev_buf, ev_buf.len);
-                const signed_n: isize = @bitCast(n);
-                if (signed_n <= 0) break;
+        const rc = os_compat.linux.poll(&poll_fds, 2, eff_timeout);
+        const signed_rc: isize = @bitCast(rc);
+        if (signed_rc > 0) {
+            if (poll_fds[1].revents & os_compat.linux.POLL.IN != 0) {
+                return true;
+            }
 
-                var offset: usize = 0;
-                const total_bytes: usize = @intCast(signed_n);
+            if (poll_fds[0].revents & os_compat.linux.POLL.IN != 0) {
+                var reload_adblock = false;
+                var reload_routing = false;
 
-                while (offset + @sizeOf(std.os.linux.inotify_event) <= total_bytes) {
-                    const ev: *const std.os.linux.inotify_event = @ptrCast(@alignCast(&ev_buf[offset]));
-                    const name_start = offset + @sizeOf(std.os.linux.inotify_event);
-                    offset += @sizeOf(std.os.linux.inotify_event) + ev.len;
+                while (true) {
+                    const n = os_compat.linux.read(self.inotify_fd, &ev_buf, ev_buf.len);
+                    const signed_n: isize = @bitCast(n);
+                    if (signed_n <= 0) break;
 
-                    // 1. Check parent directory events
-                    var is_dir_event = false;
-                    for (self.dir_watches.items) |dw| {
-                        if (dw.dir_wd == ev.wd) {
-                            is_dir_event = true;
-                            if (ev.len > 0) {
-                                const name_slice = ev_buf[name_start .. name_start + ev.len];
-                                const event_name = std.mem.sliceTo(name_slice, 0);
+                    var offset: usize = 0;
+                    const total_bytes: usize = @intCast(signed_n);
 
-                                for (self.file_watches.items) |*w| {
-                                    if (std.mem.eql(u8, w.dir_path, dw.dir_path) and std.mem.eql(u8, w.basename, event_name)) {
-                                        switch (w.kind) {
-                                            .adblock => reload_adblock = true,
-                                            .routing => reload_routing = true,
-                                        }
-                                        self.readdFileWatch(w);
-                                    }
-                                }
+                    while (offset + @sizeOf(os_compat.linux.inotify_event) <= total_bytes) {
+                        const ev: *const os_compat.linux.inotify_event = @ptrCast(@alignCast(&ev_buf[offset]));
+                        const name_start = offset + @sizeOf(os_compat.linux.inotify_event);
+                        if (name_start + ev.len > total_bytes) break;
+                        offset = name_start + ev.len;
+
+                        if ((ev.mask & os_compat.linux.IN.Q_OVERFLOW) != 0 or ev.wd < 0) {
+                            reload_adblock = true;
+                            reload_routing = true;
+                            for (self.file_watches.items) |*w| {
+                                w.file_wd = -1;
                             }
-                            break;
+                            continue;
                         }
-                    }
 
-                    // 2. Check direct file events
-                    if (!is_dir_event) {
-                        for (self.file_watches.items) |*w| {
-                            if (w.file_wd == ev.wd) {
-                                switch (w.kind) {
-                                    .adblock => reload_adblock = true,
-                                    .routing => reload_routing = true,
-                                }
-                                if ((ev.mask & (std.os.linux.IN.DELETE_SELF | std.os.linux.IN.MOVE_SELF | std.os.linux.IN.IGNORED)) != 0) {
-                                    self.readdFileWatch(w);
+                        // 1. Check parent directory events
+                        var is_dir_event = false;
+                        for (self.dir_watches.items) |dw| {
+                            if (dw.dir_wd == ev.wd) {
+                                is_dir_event = true;
+                                if (ev.len > 0) {
+                                    const name_slice = ev_buf[name_start .. name_start + ev.len];
+                                    const event_name = std.mem.sliceTo(name_slice, 0);
+
+                                    for (self.file_watches.items) |*w| {
+                                        if (std.mem.eql(u8, w.dir_path, dw.dir_path) and std.mem.eql(u8, w.basename, event_name)) {
+                                            switch (w.kind) {
+                                                .adblock => reload_adblock = true,
+                                                .routing => reload_routing = true,
+                                            }
+                                            self.readdFileWatch(w);
+                                        }
+                                    }
                                 }
                                 break;
                             }
                         }
+
+                        // 2. Check direct file events
+                        if (!is_dir_event) {
+                            for (self.file_watches.items) |*w| {
+                                if (w.file_wd == ev.wd) {
+                                    switch (w.kind) {
+                                        .adblock => reload_adblock = true,
+                                        .routing => reload_routing = true,
+                                    }
+                                    if ((ev.mask & (os_compat.linux.IN.DELETE_SELF | os_compat.linux.IN.MOVE_SELF | os_compat.linux.IN.IGNORED)) != 0) {
+                                        self.readdFileWatch(w);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            if (reload_adblock) {
-                self.reloadAdblock() catch |err| {
-                    std.log.err("DNL Adblock hot-reload failed: {any}", .{err});
-                };
+                if (reload_adblock or reload_routing) {
+                    const now_ev = nowMillis();
+                    if (!self.pending_adblock and !self.pending_routing) {
+                        self.pending_first_ms = now_ev;
+                    }
+                    self.pending_last_ms = now_ev;
+                    if (reload_adblock) self.pending_adblock = true;
+                    if (reload_routing) self.pending_routing = true;
+                }
             }
+        }
 
-            if (reload_routing) {
-                self.reloadRouting() catch |err| {
-                    std.log.err("DNL Routing hot-reload failed: {any}", .{err});
-                };
-            }
+        if (self.pending_adblock or self.pending_routing) {
+            const now_after = nowMillis();
+            if ((now_after - self.pending_last_ms >= DEBOUNCE_MS) or
+                (now_after - self.pending_first_ms >= MAX_DEBOUNCE_MS))
+            {
+                const do_adblock = self.pending_adblock;
+                const do_routing = self.pending_routing;
+                self.pending_adblock = false;
+                self.pending_routing = false;
 
-            if (reload_adblock or reload_routing) {
+                var did_adblock = false;
+                var did_routing = false;
+                if (do_adblock) {
+                    if (self.reloadAdblockInner()) {
+                        did_adblock = true;
+                    } else |err| {
+                        std.log.err("DNL Adblock hot-reload failed: {any}", .{err});
+                    }
+                }
+                if (do_routing) {
+                    if (self.reloadRoutingInner()) {
+                        did_routing = true;
+                    } else |err| {
+                        std.log.err("DNL Routing hot-reload failed: {any}", .{err});
+                    }
+                }
+
                 self.refreshWatches();
+                if (did_adblock or did_routing) {
+                    self.invokeOnReload(did_adblock, did_routing);
+                }
             }
         }
 
@@ -525,7 +622,7 @@ pub const HotReloadWatcher = struct {
         }
     }
 
-    pub fn reloadAdblock(self: *HotReloadWatcher) !void {
+    fn reloadAdblockInner(self: *HotReloadWatcher) !void {
         self.engine.lock.lockShared();
         const store_patterns = (self.engine.logger != null) or self.engine.adblock.store_patterns;
         self.engine.lock.unlockShared();
@@ -540,6 +637,7 @@ pub const HotReloadWatcher = struct {
                 .inline_domain => |d| try self.engine.parseContent(&new_adblock, d, Tag.Adblock, false, true),
             }
         }
+        new_adblock.compact();
 
         self.engine.lock.lock();
         var old_adblock = self.engine.adblock;
@@ -549,7 +647,12 @@ pub const HotReloadWatcher = struct {
         old_adblock.deinit();
     }
 
-    pub fn reloadRouting(self: *HotReloadWatcher) !void {
+    pub fn reloadAdblock(self: *HotReloadWatcher) !void {
+        try self.reloadAdblockInner();
+        self.invokeOnReload(true, false);
+    }
+
+    fn reloadRoutingInner(self: *HotReloadWatcher) !void {
         self.engine.lock.lockShared();
         const store_patterns = (self.engine.logger != null) or self.engine.routing.store_patterns;
         self.engine.lock.unlockShared();
@@ -568,6 +671,7 @@ pub const HotReloadWatcher = struct {
                 },
             }
         }
+        new_routing.compact();
 
         self.engine.lock.lock();
         var old_routing = self.engine.routing;
@@ -575,6 +679,11 @@ pub const HotReloadWatcher = struct {
         self.engine.lock.unlock();
 
         old_routing.deinit();
+    }
+
+    pub fn reloadRouting(self: *HotReloadWatcher) !void {
+        try self.reloadRoutingInner();
+        self.invokeOnReload(false, true);
     }
 };
 
@@ -594,27 +703,28 @@ pub fn startHotReloadWatcher(
     routing_paths: []const RoutingRuleFile,
 ) !*HotReloadWatcher {
     const watcher = try HotReloadWatcher.init(allocator, engine, adblock_paths, routing_paths);
+    errdefer watcher.deinit();
     try watcher.start();
     return watcher;
 }
 
 test "hot reload watcher detects file modification and updates rule engine" {
-    if (!enable_hot_reload) return;
+    if (!enable_hot_reload or !os_compat.is_linux) return;
     const allocator = std.testing.allocator;
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
     const tmp_path = "/tmp/test_hotreload_rule.txt";
     const path_z = "/tmp/test_hotreload_rule.txt\x00";
-    defer _ = std.os.linux.unlink(path_z.ptr);
+    defer _ = os_compat.linux.unlink(path_z.ptr);
 
     // Write initial rule: "baidu.com @direct\n"
     {
-        const fd_res = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "baidu.com @direct\n", 18);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "baidu.com @direct\n", 18);
+        _ = os_compat.linux.close(fd);
     }
 
     try engine.loadRoutingFile(tmp_path, Tag.Direct);
@@ -629,11 +739,11 @@ test "hot reload watcher detects file modification and updates rule engine" {
 
     // Now modify the rule file: change "baidu.com @proxy\n"
     {
-        const fd_res = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0);
+        const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "baidu.com @proxy\n", 17);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "baidu.com @proxy\n", 17);
+        _ = os_compat.linux.close(fd);
     }
 
     // Wait briefly for inotify background thread to detect change and reload
@@ -642,16 +752,16 @@ test "hot reload watcher detects file modification and updates rule engine" {
         if (engine.getTag("baidu.com", Tag.Direct).eql(Tag.Proxy)) {
             break;
         }
-        var req = std.os.linux.timespec{ .sec = 0, .nsec = 20_000_000 };
-        var rem: std.os.linux.timespec = undefined;
-        _ = std.os.linux.nanosleep(&req, &rem);
+        var req = os_compat.linux.timespec{ .sec = 0, .nsec = 20_000_000 };
+        var rem: os_compat.linux.timespec = undefined;
+        _ = os_compat.linux.nanosleep(&req, &rem);
     }
 
     try std.testing.expect(engine.getTag("baidu.com", Tag.Direct).eql(Tag.Proxy));
 }
 
 test "hot reload watcher detects atomic file rename" {
-    if (!enable_hot_reload) return;
+    if (!enable_hot_reload or !os_compat.is_linux) return;
     const allocator = std.testing.allocator;
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
@@ -660,17 +770,17 @@ test "hot reload watcher detects atomic file rename" {
     const target_z = "/tmp/test_hotreload_atomic_target.txt\x00";
     const tmp_z = "/tmp/test_hotreload_atomic_tmp.txt\x00";
     defer {
-        _ = std.os.linux.unlink(target_z.ptr);
-        _ = std.os.linux.unlink(tmp_z.ptr);
+        _ = os_compat.linux.unlink(target_z.ptr);
+        _ = os_compat.linux.unlink(tmp_z.ptr);
     }
 
     // Write initial rule to target: "baidu.com @direct\n"
     {
-        const fd_res = std.os.linux.open(target_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd_res = os_compat.linux.open(target_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "baidu.com @direct\n", 18);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "baidu.com @direct\n", 18);
+        _ = os_compat.linux.close(fd);
     }
 
     try engine.loadRoutingFile(target_path, Tag.Direct);
@@ -685,15 +795,15 @@ test "hot reload watcher detects atomic file rename" {
 
     // Now write to tmp file: "baidu.com @proxy\n"
     {
-        const fd_res = std.os.linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd_res = os_compat.linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "baidu.com @proxy\n", 17);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "baidu.com @proxy\n", 17);
+        _ = os_compat.linux.close(fd);
     }
 
     // Atomically rename tmp to target
-    const rc = std.os.linux.rename(tmp_z.ptr, target_z.ptr);
+    const rc = os_compat.linux.rename(tmp_z.ptr, target_z.ptr);
     try std.testing.expect(rc == 0);
 
     // Wait briefly for inotify background thread to detect atomic rename and reload
@@ -702,9 +812,9 @@ test "hot reload watcher detects atomic file rename" {
         if (engine.getTag("baidu.com", Tag.Direct).eql(Tag.Proxy)) {
             break;
         }
-        var req = std.os.linux.timespec{ .sec = 0, .nsec = 20_000_000 };
-        var rem: std.os.linux.timespec = undefined;
-        _ = std.os.linux.nanosleep(&req, &rem);
+        var req = os_compat.linux.timespec{ .sec = 0, .nsec = 20_000_000 };
+        var rem: os_compat.linux.timespec = undefined;
+        _ = os_compat.linux.nanosleep(&req, &rem);
     }
 
     try std.testing.expect(engine.getTag("baidu.com", Tag.Direct).eql(Tag.Proxy));
@@ -718,14 +828,14 @@ test "hot reload watcher retains inline rules across reload" {
 
     const tmp_path = "/tmp/test_hotreload_inline.txt";
     const path_z = "/tmp/test_hotreload_inline.txt\x00";
-    defer _ = std.os.linux.unlink(path_z.ptr);
+    defer _ = os_compat.linux.unlink(path_z.ptr);
 
     {
-        const fd_res = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "file-domain.com @direct\n", 24);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "file-domain.com @direct\n", 24);
+        _ = os_compat.linux.close(fd);
     }
 
     try engine.loadRoutingFile(tmp_path, Tag.Direct);
@@ -772,16 +882,16 @@ test "hot reload retains inline:base64, preserves store_patterns=false, and pres
 
     const late_file = "/tmp/test_hotreload_late.txt";
     const late_z = "/tmp/test_hotreload_late.txt\x00";
-    _ = std.os.linux.unlink(late_z.ptr);
-    defer _ = std.os.linux.unlink(late_z.ptr);
+    _ = os_compat.linux.unlink(late_z.ptr);
+    defer _ = os_compat.linux.unlink(late_z.ptr);
 
     // "late.example\nshared.example\n"
     {
-        const fd_res = std.os.linux.open(late_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd_res = os_compat.linux.open(late_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
         const fd: i32 = @intCast(fd_res);
         try std.testing.expect(fd >= 0);
-        _ = std.os.linux.write(fd, "late.example\nshared.example\n", 28);
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.write(fd, "late.example\nshared.example\n", 28);
+        _ = os_compat.linux.close(fd);
     }
 
     // "b64.example\n" -> base64 "YjY0LmV4YW1wbGUK"
@@ -817,4 +927,75 @@ test "hot reload retains inline:base64, preserves store_patterns=false, and pres
     // 4. refreshWatches re-watches cleanly
     watcher.refreshWatches();
     try std.testing.expect(watcher.file_watches.items.len == 1);
+}
+
+test "hot reload watcher debounces rapid writes, preserves file_wd in refreshWatches, and fires on_reload" {
+    if (!enable_hot_reload or !os_compat.is_linux) return;
+    const allocator = std.testing.allocator;
+    var engine = try RuleEngine.init(allocator);
+    defer engine.deinit();
+
+    const tmp_path = "/tmp/test_hotreload_debounce.txt";
+    const path_z = "/tmp/test_hotreload_debounce.txt\x00";
+    defer _ = os_compat.linux.unlink(path_z.ptr);
+
+    {
+        const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        const fd: i32 = @intCast(fd_res);
+        try std.testing.expect(fd >= 0);
+        _ = os_compat.linux.write(fd, "first.com @direct\n", 18);
+        _ = os_compat.linux.close(fd);
+    }
+
+    const State = struct {
+        count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        saw_routing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn onReload(ctx: ?*anyopaque, _: bool, routing: bool) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (routing) s.saw_routing.store(true, .release);
+            _ = s.count.fetchAdd(1, .acq_rel);
+        }
+    };
+    var cb_state: State = .{};
+
+    const routing_files = [_]RoutingRuleFile{
+        .{ .path = tmp_path, .tag = Tag.Direct },
+    };
+    var watcher = try HotReloadWatcher.init(allocator, &engine, &.{}, &routing_files);
+    defer watcher.deinit();
+
+    const initial_wd = watcher.file_watches.items[0].file_wd;
+    try std.testing.expect(initial_wd >= 0);
+    watcher.refreshWatches();
+    try std.testing.expectEqual(initial_wd, watcher.file_watches.items[0].file_wd);
+
+    watcher.setOnReload(&cb_state, State.onReload);
+    try watcher.start();
+
+    // Perform 3 rapid writes in < 10ms; debounce should coalesce them into 1 reload callback.
+    for ([_][]const u8{
+        "second.com @proxy\n",
+        "third.com @proxy\n",
+        "debounced.com @proxy\n",
+    }) |content| {
+        const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0);
+        const fd: i32 = @intCast(fd_res);
+        try std.testing.expect(fd >= 0);
+        _ = os_compat.linux.write(fd, content.ptr, content.len);
+        _ = os_compat.linux.close(fd);
+    }
+
+    var attempts: usize = 0;
+    while (attempts < 60) : (attempts += 1) {
+        if (cb_state.count.load(.acquire) >= 1 and engine.getTag("debounced.com", Tag.Direct).eql(Tag.Proxy)) {
+            break;
+        }
+        var req = os_compat.linux.timespec{ .sec = 0, .nsec = 20_000_000 };
+        var rem: os_compat.linux.timespec = undefined;
+        _ = os_compat.linux.nanosleep(&req, &rem);
+    }
+
+    try std.testing.expect(cb_state.saw_routing.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), cb_state.count.load(.acquire));
+    try std.testing.expect(engine.getTag("debounced.com", Tag.Direct).eql(Tag.Proxy));
 }

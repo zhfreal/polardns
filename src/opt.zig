@@ -4,6 +4,7 @@
 //! validates mutual exclusivity, and merges with TOML / YAML configuration files.
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const build_info = @import("build_info");
 const config = @import("config.zig");
 
@@ -97,7 +98,7 @@ pub fn sanitizeServerString(allocator: std.mem.Allocator, input: []const u8) ![]
 pub const Opt = struct {
     config_file: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
-    user_agent: []const u8 = "PolarDNS/1.23.0",
+    user_agent: []const u8 = "PolarDNS/1.23.1",
     user_agent_explicit: bool = false,
     user_agent_owned: bool = false,
 
@@ -185,6 +186,8 @@ pub const Opt = struct {
     cache_nodata_ttl_explicit: bool = false,
 
     // Config-merged path flags (prevent double-prefixing in validate)
+    bind_addr_from_config: bool = false,
+    listen_from_config: bool = false,
     hosts_from_config: bool = false,
     cache_db_from_config: bool = false,
     cert_file_from_config: bool = false,
@@ -194,6 +197,10 @@ pub const Opt = struct {
     log_dir_from_config: bool = false,
     log_dns_match_from_config: bool = false,
     log_dns_result_from_config: bool = false,
+    cert_pairs_from_config: bool = false,
+    direct_dns_from_config: bool = false,
+    proxy_dns_from_config: bool = false,
+    fallback_dns_from_config: bool = false,
 
     // Cache
     cache_size: usize = 0,
@@ -380,7 +387,7 @@ pub const Opt = struct {
     }
 
     fn resolveCliPath(allocator: std.mem.Allocator, path: []const u8, workspace: []const u8) ![]const u8 {
-        if (path.len == 0 or path[0] == '/' or std.mem.startsWith(u8, path, "inline:")) return path;
+        if (path.len == 0 or path[0] == '/' or std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "inline:")) return path;
         var clean_path = path;
         while (std.mem.startsWith(u8, clean_path, "./")) {
             clean_path = clean_path[2..];
@@ -396,6 +403,60 @@ pub const Opt = struct {
     fn resolveCliPathRange(allocator: std.mem.Allocator, paths: [][]const u8, workspace: []const u8) !void {
         for (paths, 0..) |p, i| {
             paths[i] = try resolveCliPath(allocator, p, workspace);
+        }
+    }
+
+    fn resolveCliUpstreamListCaPaths(allocator: std.mem.Allocator, servers_csv: []const u8, workspace: []const u8) ![]const u8 {
+        if (std.mem.indexOf(u8, servers_csv, "ca=") == null and std.mem.indexOf(u8, servers_csv, "ca_certs=") == null) {
+            return servers_csv;
+        }
+        var out = std.ArrayListUnmanaged(u8).empty;
+        defer out.deinit(allocator);
+
+        var idx: usize = 0;
+        var first = true;
+        while (idx < servers_csv.len) {
+            const start = idx;
+            var in_opts = false;
+            while (idx < servers_csv.len) : (idx += 1) {
+                const ch = servers_csv[idx];
+                if (ch == '#' or ch == '|') {
+                    in_opts = true;
+                } else if (ch == ',' and !in_opts) {
+                    break;
+                }
+            }
+            const token = std.mem.trim(u8, servers_csv[start..idx], " \t");
+            if (idx < servers_csv.len and servers_csv[idx] == ',') idx += 1;
+            if (token.len == 0) continue;
+
+            const dup_tok = try allocator.dupe(u8, token);
+            const resolved_tok = config.resolveServerCaPath(allocator, dup_tok, workspace);
+            defer allocator.free(resolved_tok);
+
+            if (!first) try out.append(allocator, ',');
+            first = false;
+            try out.appendSlice(allocator, resolved_tok);
+        }
+        const new_csv = try out.toOwnedSlice(allocator);
+        allocator.free(servers_csv);
+        return new_csv;
+    }
+
+    fn resolveCliGroupUpstreamCaPaths(allocator: std.mem.Allocator, entries: [][]const u8, workspace: []const u8) !void {
+        for (entries, 0..) |entry, i| {
+            if (std.mem.indexOf(u8, entry, "ca=") == null and std.mem.indexOf(u8, entry, "ca_certs=") == null) continue;
+            if (std.mem.indexOfAny(u8, entry, "=:")) |sep| {
+                const gname = entry[0..sep];
+                const sep_ch = entry[sep];
+                const srv_part = try allocator.dupe(u8, entry[sep + 1 ..]);
+                errdefer allocator.free(srv_part);
+                const resolved_srv = try resolveCliUpstreamListCaPaths(allocator, srv_part, workspace);
+                defer allocator.free(resolved_srv);
+                const new_entry = try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ gname, sep_ch, resolved_srv });
+                allocator.free(entry);
+                entries[i] = new_entry;
+            }
         }
     }
 
@@ -468,10 +529,10 @@ pub const Opt = struct {
         if (path.len < buf.len) {
             @memcpy(buf[0..path.len], path);
             buf[path.len] = 0;
-            const res = std.os.linux.open(&buf, .{ .ACCMODE = .RDONLY }, 0);
+            const res = os_compat.linux.open(&buf, .{ .ACCMODE = .RDONLY }, 0);
             const signed: isize = @bitCast(res);
             if (signed >= 0) {
-                _ = std.os.linux.close(@intCast(signed));
+                _ = os_compat.linux.close(@intCast(signed));
                 return true;
             }
             return false;
@@ -479,10 +540,10 @@ pub const Opt = struct {
         const alloc_z = std.heap.c_allocator.allocSentinel(u8, path.len, 0) catch return false;
         defer std.heap.c_allocator.free(alloc_z);
         @memcpy(alloc_z[0..path.len], path);
-        const res = std.os.linux.open(alloc_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        const res = os_compat.linux.open(alloc_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
         const signed: isize = @bitCast(res);
         if (signed >= 0) {
-            _ = std.os.linux.close(@intCast(signed));
+            _ = os_compat.linux.close(@intCast(signed));
             return true;
         }
         return false;
@@ -522,6 +583,16 @@ pub const Opt = struct {
         }
         if (self.tls_bind_interfaces and self.tls_bind_dynamic) {
             return error.MutuallyExclusiveOptions;
+        }
+        if (self.cache_refresh) |r| {
+            if (r > 100) {
+                std.debug.print("Error: --cache-refresh ({d}) must be <= 100\n", .{r});
+                return error.InvalidCacheConfig;
+            }
+        }
+        if (self.cache_min_ttl != null and self.cache_max_ttl != null and self.cache_min_ttl.? > self.cache_max_ttl.?) {
+            std.debug.print("Error: --cache-min-ttl ({d}) cannot exceed --cache-max-ttl ({d})\n", .{ self.cache_min_ttl.?, self.cache_max_ttl.? });
+            return error.InvalidCacheConfig;
         }
 
         // Validate group names
@@ -564,9 +635,51 @@ pub const Opt = struct {
             self.default_tag_owned = false;
         }
 
-        if (std.mem.eql(u8, self.default_tag, "adblock") or std.mem.eql(u8, self.default_tag, "hosts")) {
+        if (std.ascii.eqlIgnoreCase(self.default_tag, "adblock") or
+            std.ascii.eqlIgnoreCase(self.default_tag, "block") or
+            std.ascii.eqlIgnoreCase(self.default_tag, "hosts") or
+            std.ascii.eqlIgnoreCase(self.default_tag, "none"))
+        {
             std.debug.print("Error: '{s}' cannot be used as default_tag\n", .{self.default_tag});
             return error.InvalidDefaultTag;
+        }
+        if (!std.ascii.eqlIgnoreCase(self.default_tag, "direct") and
+            !std.ascii.eqlIgnoreCase(self.default_tag, "proxy"))
+        {
+            var custom_defined = false;
+            var custom_has_upstreams = false;
+            if (self.parsed_config) |cfg_chk| {
+                for (cfg_chk.custom_groups) |cg| {
+                    if (std.mem.eql(u8, cg.name, self.default_tag)) {
+                        custom_defined = true;
+                        if (cg.servers.len > 0) custom_has_upstreams = true;
+                        break;
+                    }
+                }
+            }
+            for (self.groups) |g| {
+                if (std.mem.eql(u8, g, self.default_tag)) {
+                    custom_defined = true;
+                    break;
+                }
+            }
+            for (self.group_upstream) |gu| {
+                if (std.mem.indexOfAny(u8, gu, "=:")) |sep| {
+                    if (std.mem.eql(u8, gu[0..sep], self.default_tag) and gu[sep + 1 ..].len > 0) {
+                        custom_defined = true;
+                        custom_has_upstreams = true;
+                        break;
+                    }
+                }
+            }
+            if (!custom_defined) {
+                std.debug.print("Error: Default tag '{s}' is not a defined upstream group\n", .{self.default_tag});
+                return error.UndefinedRuleTag;
+            }
+            if (!custom_has_upstreams) {
+                std.debug.print("Error: Custom group '{s}' has no upstream servers configured\n", .{self.default_tag});
+                return error.NoUpstreamsConfigured;
+            }
         }
 
         // Structured config validations (matching Rust Opt::parse)
@@ -595,40 +708,65 @@ pub const Opt = struct {
 
             var default_rule_count: usize = 0;
             for (cfg.rules) |r| {
-                if (r.rule_type == .Default) {
-                    default_rule_count += 1;
-                    if (std.mem.eql(u8, r.tag, "adblock") or std.mem.eql(u8, r.tag, "hosts")) {
-                        std.debug.print("Error: '{s}' cannot be used as default tag\n", .{r.tag});
-                        return error.InvalidDefaultTag;
-                    }
-                } else {
-                    const is_builtin = std.mem.eql(u8, r.tag, "direct") or
-                        std.mem.eql(u8, r.tag, "proxy") or
-                        std.mem.eql(u8, r.tag, "adblock") or
-                        std.mem.eql(u8, r.tag, "polar") or
-                        std.mem.eql(u8, r.tag, "chn") or
-                        std.mem.eql(u8, r.tag, "gfw");
-                    var is_custom = false;
-                    if (!is_builtin) {
-                        for (cfg.custom_groups) |cg| {
-                            if (std.mem.eql(u8, cg.name, r.tag)) {
+                const checkGroupTagDefined = struct {
+                    fn check(opt_self: *const Opt, cfg_ref: config.ConfigFile, tname: []const u8, allow_adblock: bool) !void {
+                        const is_builtin = std.mem.eql(u8, tname, "direct") or
+                            std.mem.eql(u8, tname, "proxy") or
+                            (allow_adblock and (std.mem.eql(u8, tname, "adblock") or std.mem.eql(u8, tname, "block"))) or
+                            std.mem.eql(u8, tname, "polar") or
+                            std.mem.eql(u8, tname, "chn") or
+                            std.mem.eql(u8, tname, "gfw") or
+                            std.mem.eql(u8, tname, "trust");
+                        if (is_builtin) return;
+
+                        var is_custom = false;
+                        var has_upstreams = false;
+                        for (cfg_ref.custom_groups) |cg| {
+                            if (std.mem.eql(u8, cg.name, tname)) {
+                                is_custom = true;
+                                if (cg.servers.len > 0) has_upstreams = true;
+                                break;
+                            }
+                        }
+                        for (opt_self.groups) |g| {
+                            if (std.mem.eql(u8, g, tname)) {
                                 is_custom = true;
                                 break;
                             }
                         }
-                        if (!is_custom) {
-                            for (self.groups) |g| {
-                                if (std.mem.eql(u8, g, r.tag)) {
+                        for (opt_self.group_upstream) |gu| {
+                            if (std.mem.indexOfAny(u8, gu, "=:")) |sep| {
+                                if (std.mem.eql(u8, gu[0..sep], tname) and gu[sep + 1 ..].len > 0) {
                                     is_custom = true;
+                                    has_upstreams = true;
                                     break;
                                 }
                             }
                         }
+                        if (!is_custom) {
+                            std.debug.print("Error: Tag '{s}' in rules must be a defined upstream group\n", .{tname});
+                            return error.UndefinedRuleTag;
+                        }
+                        if (!has_upstreams) {
+                            std.debug.print("Error: Custom group '{s}' has no upstream servers configured\n", .{tname});
+                            return error.NoUpstreamsConfigured;
+                        }
                     }
-                    if (!is_builtin and !is_custom) {
-                        std.debug.print("Error: Tag '{s}' in rules must be a defined upstream group\n", .{r.tag});
-                        return error.UndefinedRuleTag;
+                }.check;
+
+                if (r.rule_type == .Default) {
+                    default_rule_count += 1;
+                    if (std.ascii.eqlIgnoreCase(r.tag, "adblock") or
+                        std.ascii.eqlIgnoreCase(r.tag, "block") or
+                        std.ascii.eqlIgnoreCase(r.tag, "hosts") or
+                        std.ascii.eqlIgnoreCase(r.tag, "none"))
+                    {
+                        std.debug.print("Error: '{s}' cannot be used as default tag\n", .{r.tag});
+                        return error.InvalidDefaultTag;
                     }
+                    try checkGroupTagDefined(self, cfg, r.tag, false);
+                } else {
+                    try checkGroupTagDefined(self, cfg, r.tag, true);
                     if (r.url != null and r.path == null) {
                         std.debug.print("Error: Upstream rule referencing URL '{s}' must specify a local path\n", .{r.url.?});
                         return error.RuleUrlWithoutPath;
@@ -663,6 +801,12 @@ pub const Opt = struct {
 
         // Resolve CLI paths against workspace if configured (skip config-merged paths already resolved by ConfigFile)
         if (self.workspace) |ws| {
+            if (!self.bind_addr_from_config) {
+                for (self.bind_addr) |*addr| addr.* = config.resolveUnixEndpointPath(self.allocator, addr.*, ws);
+            }
+            if (!self.listen_from_config) {
+                for (self.listen) |*ep| ep.* = config.resolveUnixEndpointPath(self.allocator, ep.*, ws);
+            }
             try resolveCliPathRange(self.allocator, self.chnlist_file, ws);
             try resolveCliPathRange(self.allocator, self.gfwlist_file, ws);
             const ab_cli_end = @min(self.cli_adblock_count, self.adblock_file.len);
@@ -697,6 +841,24 @@ pub const Opt = struct {
                 if (self.log_dns_result) |ldr| self.log_dns_result = try resolveCliPath(self.allocator, ldr, ws);
             }
             try resolveCliGroupDnl(self.allocator, self.group_dnl, ws);
+            if (!self.direct_dns_from_config) {
+                if (self.direct_dns) |dd| self.direct_dns = try resolveCliUpstreamListCaPaths(self.allocator, dd, ws);
+            }
+            if (!self.proxy_dns_from_config) {
+                if (self.proxy_dns) |pd| self.proxy_dns = try resolveCliUpstreamListCaPaths(self.allocator, pd, ws);
+            }
+            if (!self.fallback_dns_from_config) {
+                if (self.fallback_dns) |fd| self.fallback_dns = try resolveCliUpstreamListCaPaths(self.allocator, fd, ws);
+            }
+            try resolveCliGroupUpstreamCaPaths(self.allocator, self.group_upstream, ws);
+            if (!self.cert_pairs_from_config) {
+                for (self.cert_pairs) |*cp| {
+                    cp.cert = try resolveCliPath(self.allocator, cp.cert, ws);
+                    if (cp.key) |k| {
+                        cp.key = try resolveCliPath(self.allocator, k, ws);
+                    }
+                }
+            }
         }
 
         // Apply defaults if still empty
@@ -752,12 +914,37 @@ pub const Opt = struct {
         return try allocator.dupe(u8, entry);
     }
 
+    fn appendDupedStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8), s: []const u8) !void {
+        const duped = try allocator.dupe(u8, s);
+        errdefer allocator.free(duped);
+        try list.append(allocator, duped);
+    }
+
+    fn appendOwnedStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8), s: []const u8) !void {
+        errdefer allocator.free(s);
+        try list.append(allocator, s);
+    }
+
+    fn dupeStringSlice(allocator: std.mem.Allocator, src: []const []const u8) ![][]const u8 {
+        var arr = try allocator.alloc([]const u8, src.len);
+        var init_count: usize = 0;
+        errdefer {
+            for (arr[0..init_count]) |s| allocator.free(s);
+            allocator.free(arr);
+        }
+        for (src, 0..) |s, idx| {
+            arr[idx] = try allocator.dupe(u8, s);
+            init_count += 1;
+        }
+        return arr;
+    }
+
     fn appendCommaSplit(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8), raw: []const u8) !void {
         var it = std.mem.splitScalar(u8, raw, ',');
         while (it.next()) |item| {
             const trimmed = std.mem.trim(u8, item, " \t");
             if (trimmed.len > 0) {
-                try list.append(allocator, try allocator.dupe(u8, trimmed));
+                try appendDupedStr(allocator, list, trimmed);
             }
         }
     }
@@ -777,13 +964,19 @@ pub const Opt = struct {
                 const cert = std.mem.trim(u8, pair[0..comma], " \t");
                 const key = std.mem.trim(u8, pair[comma + 1 ..], " \t");
                 if (cert.len == 0) continue;
+                const cert_dup = try allocator.dupe(u8, cert);
+                errdefer allocator.free(cert_dup);
+                const key_dup = if (key.len > 0) try allocator.dupe(u8, key) else null;
+                errdefer if (key_dup) |k| allocator.free(k);
                 try list.append(allocator, .{
-                    .cert = try allocator.dupe(u8, cert),
-                    .key = if (key.len > 0) try allocator.dupe(u8, key) else null,
+                    .cert = cert_dup,
+                    .key = key_dup,
                 });
             } else {
+                const cert_dup = try allocator.dupe(u8, pair);
+                errdefer allocator.free(cert_dup);
                 try list.append(allocator, .{
-                    .cert = try allocator.dupe(u8, pair),
+                    .cert = cert_dup,
                     .key = null,
                 });
             }
@@ -822,6 +1015,7 @@ pub const Opt = struct {
 
     pub fn parseArgsRaw(allocator: std.mem.Allocator, args: []const []const u8) !Opt {
         var opt = Opt{ .allocator = allocator };
+        errdefer opt.deinit();
 
         var bind_addrs = std.ArrayListUnmanaged([]const u8).empty;
         defer bind_addrs.deinit(allocator);
@@ -880,6 +1074,24 @@ pub const Opt = struct {
         defer upstream_rule_files_list.deinit(allocator);
         var upstream_rule_entries_list = std.ArrayListUnmanaged([]const u8).empty;
         defer upstream_rule_entries_list.deinit(allocator);
+
+        errdefer {
+            const str_lists = [_]*std.ArrayListUnmanaged([]const u8){
+                &bind_addrs,          &listen_list,               &iface_list,         &except_iface_list,
+                &tls_iface_list,      &tls_except_iface_list,     &tls_bind_addr_list, &adblock_list,
+                &chnlist_list,        &gfwlist_list,              &direct_sets_list,   &proxy_sets_list,
+                &dns_rr_ip_list,      &cache_ignore_list,         &groups_list,        &group_upstream_list,
+                &group_dnl_list,      &group_sets_list,           &upstream_rule_files_list,
+                &upstream_rule_entries_list,
+            };
+            for (str_lists) |lst| {
+                for (lst.items) |item| allocator.free(item);
+            }
+            for (cert_pairs_list.items) |cp| {
+                allocator.free(cp.cert);
+                if (cp.key) |k| allocator.free(k);
+            }
+        }
 
         var warned_noip = false;
         var warned_fair = false;
@@ -1168,7 +1380,14 @@ pub const Opt = struct {
                         i += 1;
                         break :blk args[i];
                     } else null;
-                    if (v) |s| opt.cache_refresh = std.fmt.parseInt(u8, s, 10) catch null;
+                    if (v) |s| {
+                        if (std.fmt.parseInt(u32, s, 10)) |r| {
+                            if (r > 100) return error.InvalidCacheConfig;
+                            opt.cache_refresh = @intCast(r);
+                        } else |_| {
+                            opt.cache_refresh = null;
+                        }
+                    }
                 } else if (std.mem.eql(u8, key, "--cache-nodata-ttl")) {
                     const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
                         i += 1;
@@ -1222,7 +1441,7 @@ pub const Opt = struct {
                         i += 1;
                         break :blk args[i];
                     } else null;
-                    if (v) |s| try dns_rr_ip_list.append(allocator, try allocator.dupe(u8, s));
+                    if (v) |s| try appendDupedStr(allocator, &dns_rr_ip_list, s);
                 } else if (std.mem.eql(u8, key, "--no-ipset-blacklist")) {
                     opt.no_ipset_blacklist = true;
                 } else if (std.mem.eql(u8, key, "--timeout-sec")) {
@@ -1237,7 +1456,7 @@ pub const Opt = struct {
                     if (v) |s| {
                         if (std.fmt.parseInt(u32, s, 10)) |sec| {
                             if (!opt.timeout_ms_flag_explicit) {
-                                opt.timeout_ms = sec * 1000;
+                                opt.timeout_ms = sec *| 1000;
                             }
                             opt.timeout_ms_explicit = true;
                         } else |_| {}
@@ -1304,8 +1523,10 @@ pub const Opt = struct {
                     } else null;
                     if (v) |s| {
                         if (config.parseSize(s)) |sz| {
-                            opt.thread_stack_size = @intCast(sz);
-                            opt.thread_stack_size_explicit = true;
+                            if (std.math.cast(usize, sz)) |usz| {
+                                opt.thread_stack_size = usz;
+                                opt.thread_stack_size_explicit = true;
+                            }
                         }
                     }
                 } else if (std.mem.eql(u8, key, "--h3-profile")) {
@@ -1511,7 +1732,7 @@ pub const Opt = struct {
                         i += 1;
                         break :blk args[i];
                     } else null;
-                    if (v) |g| try groups_list.append(allocator, try allocator.dupe(u8, g));
+                    if (v) |g| try appendDupedStr(allocator, &groups_list, g);
                 } else if (std.mem.eql(u8, key, "--group-upstream")) {
                     const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
                         i += 1;
@@ -1519,7 +1740,7 @@ pub const Opt = struct {
                     } else null;
                     if (v) |gu| {
                         const norm = try normalizeGroupEntry(allocator, gu);
-                        try group_upstream_list.append(allocator, norm);
+                        try appendOwnedStr(allocator, &group_upstream_list, norm);
                     }
                 } else if (std.mem.eql(u8, key, "--group-dnl")) {
                     const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
@@ -1536,11 +1757,12 @@ pub const Opt = struct {
                             while (fit.next()) |f_raw| {
                                 const f_trim = std.mem.trim(u8, f_raw, " \t");
                                 if (f_trim.len > 0) {
-                                    try group_dnl_list.append(allocator, try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_part, f_trim }));
+                                    const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_part, f_trim });
+                                    try appendOwnedStr(allocator, &group_dnl_list, entry);
                                 }
                             }
                         } else {
-                            try group_dnl_list.append(allocator, try allocator.dupe(u8, norm));
+                            try appendDupedStr(allocator, &group_dnl_list, norm);
                         }
                     }
                 } else if (std.mem.eql(u8, key, "--group-sets") or std.mem.eql(u8, key, "--group-ipset")) {
@@ -1550,7 +1772,7 @@ pub const Opt = struct {
                     } else null;
                     if (v) |gs| {
                         const norm = try normalizeGroupEntry(allocator, gs);
-                        try group_sets_list.append(allocator, norm);
+                        try appendOwnedStr(allocator, &group_sets_list, norm);
                     }
                 } else if (std.mem.eql(u8, key, "--group-upstream-all")) {
                     opt.group_upstream_all = true;
@@ -1639,8 +1861,10 @@ pub const Opt = struct {
                     } else null;
                     if (v) |s| {
                         if (config.parseSize(s)) |sz| {
-                            opt.socket_buffer_size = @intCast(sz);
-                            opt.socket_buffer_size_explicit = true;
+                            if (std.math.cast(usize, sz)) |usz| {
+                                opt.socket_buffer_size = usz;
+                                opt.socket_buffer_size_explicit = true;
+                            }
                         }
                     }
                 } else if (std.mem.eql(u8, key, "--upstream-rule")) {
@@ -1650,17 +1874,17 @@ pub const Opt = struct {
                     } else null;
                     if (v) |rule| {
                         opt.has_upstream_rule = true;
-                        try upstream_rule_entries_list.append(allocator, try allocator.dupe(u8, rule));
+                        try appendDupedStr(allocator, &upstream_rule_entries_list, rule);
                         if (std.mem.lastIndexOfScalar(u8, rule, '@')) |at_idx| {
                             const file_spec = rule[0..at_idx];
                             const tag_name = rule[at_idx + 1 ..];
                             const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_name, file_spec });
-                            try group_dnl_list.append(allocator, entry);
+                            try appendOwnedStr(allocator, &group_dnl_list, entry);
                         } else if (std.mem.indexOfScalar(u8, rule, '=') != null or (!std.mem.startsWith(u8, rule, "inline:") and std.mem.indexOfScalar(u8, rule, ':') != null)) {
                             const norm = try normalizeGroupEntry(allocator, rule);
-                            try group_dnl_list.append(allocator, norm);
+                            try appendOwnedStr(allocator, &group_dnl_list, norm);
                         } else {
-                            try upstream_rule_files_list.append(allocator, try allocator.dupe(u8, rule));
+                            try appendDupedStr(allocator, &upstream_rule_files_list, rule);
                         }
                     }
                 } else {
@@ -1708,6 +1932,7 @@ pub const Opt = struct {
 
     pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Opt {
         var opt = try parseArgsRaw(allocator, args);
+        errdefer opt.deinit();
         if (opt.help_requested or opt.version_requested) return opt;
 
         if (opt.workspace == null) {
@@ -1735,6 +1960,7 @@ pub const Opt = struct {
         defer self.allocator.free(content);
 
         var cfg = try config.ConfigFile.parseWithWorkspace(self.allocator, content, config_path, self.workspace);
+        errdefer cfg.deinit();
         try self.mergeConfig(&cfg);
         self.parsed_config = cfg;
     }
@@ -1751,9 +1977,8 @@ pub const Opt = struct {
         }
 
         if (self.bind_addr.len == 0 and cfg.bind_addr.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.bind_addr.len);
-            for (cfg.bind_addr, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.bind_addr = arr;
+            self.bind_addr = try dupeStringSlice(self.allocator, cfg.bind_addr);
+            self.bind_addr_from_config = true;
         }
 
         if (self.bind_port.len == 0 and cfg.bind_port.len > 0) {
@@ -1763,21 +1988,16 @@ pub const Opt = struct {
         }
 
         if (self.listen.len == 0 and cfg.listen.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.listen.len);
-            for (cfg.listen, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.listen = arr;
+            self.listen = try dupeStringSlice(self.allocator, cfg.listen);
+            self.listen_from_config = true;
         }
 
         if (self.interface.len == 0 and cfg.interface.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.interface.len);
-            for (cfg.interface, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.interface = arr;
+            self.interface = try dupeStringSlice(self.allocator, cfg.interface);
         }
 
         if (self.except_interface.len == 0 and cfg.except_interface.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.except_interface.len);
-            for (cfg.except_interface, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.except_interface = arr;
+            self.except_interface = try dupeStringSlice(self.allocator, cfg.except_interface);
         }
 
         if (!self.bind_interfaces and cfg.bind_interfaces) self.bind_interfaces = true;
@@ -1786,24 +2006,18 @@ pub const Opt = struct {
         if (!self.no_ipv6_link_local and cfg.no_ipv6_link_local) self.no_ipv6_link_local = true;
 
         if (self.tls_interface.len == 0 and cfg.tls_interface.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.tls_interface.len);
-            for (cfg.tls_interface, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.tls_interface = arr;
+            self.tls_interface = try dupeStringSlice(self.allocator, cfg.tls_interface);
         }
 
         if (self.tls_except_interface.len == 0 and cfg.tls_except_interface.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.tls_except_interface.len);
-            for (cfg.tls_except_interface, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.tls_except_interface = arr;
+            self.tls_except_interface = try dupeStringSlice(self.allocator, cfg.tls_except_interface);
         }
 
         if (!self.tls_bind_interfaces and cfg.tls_bind_interfaces) self.tls_bind_interfaces = true;
         if (!self.tls_bind_dynamic and cfg.tls_bind_dynamic) self.tls_bind_dynamic = true;
 
         if (self.tls_bind_addr.len == 0 and cfg.tls_bind_addr.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.tls_bind_addr.len);
-            for (cfg.tls_bind_addr, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.tls_bind_addr = arr;
+            self.tls_bind_addr = try dupeStringSlice(self.allocator, cfg.tls_bind_addr);
         }
 
         if (!self.no_tls_ipv6_link_local and cfg.no_tls_ipv6_link_local) self.no_tls_ipv6_link_local = true;
@@ -1811,33 +2025,38 @@ pub const Opt = struct {
 
         if (self.direct_dns == null and cfg.direct_servers.len > 0) {
             self.direct_dns = try joinUpstreamServers(self.allocator, cfg.direct_servers);
+            self.direct_dns_from_config = true;
         }
         if (!self.direct_dns_all and cfg.direct_all) self.direct_dns_all = true;
 
         if (self.proxy_dns == null and cfg.proxy_servers.len > 0) {
             self.proxy_dns = try joinUpstreamServers(self.allocator, cfg.proxy_servers);
+            self.proxy_dns_from_config = true;
         }
         if (!self.proxy_dns_all and cfg.proxy_all) self.proxy_dns_all = true;
 
         if (self.fallback_dns == null and cfg.fallback_servers.len > 0) {
             self.fallback_dns = try joinUpstreamServers(self.allocator, cfg.fallback_servers);
+            self.fallback_dns_from_config = true;
         }
         if (!self.fallback_dns_all and cfg.fallback_all) self.fallback_dns_all = true;
 
         if (self.direct_sets.len == 0 and cfg.direct_sets.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.direct_sets.len);
-            for (cfg.direct_sets, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.direct_sets = arr;
+            self.direct_sets = try dupeStringSlice(self.allocator, cfg.direct_sets);
         }
 
         if (self.proxy_sets.len == 0 and cfg.proxy_sets.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.proxy_sets.len);
-            for (cfg.proxy_sets, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.proxy_sets = arr;
+            self.proxy_sets = try dupeStringSlice(self.allocator, cfg.proxy_sets);
         }
 
         if (cfg.adblock.len > 0) {
             var ab_list = std.ArrayListUnmanaged([]const u8).empty;
+            var added_count: usize = 0;
+            errdefer {
+                const start = ab_list.items.len - added_count;
+                for (ab_list.items[start..]) |s| self.allocator.free(s);
+                ab_list.deinit(self.allocator);
+            }
             try ab_list.appendSlice(self.allocator, self.adblock_file);
             for (cfg.adblock) |cfg_ab| {
                 var exists = false;
@@ -1848,11 +2067,15 @@ pub const Opt = struct {
                     }
                 }
                 if (!exists) {
-                    try ab_list.append(self.allocator, try self.allocator.dupe(u8, cfg_ab));
+                    const dup = try self.allocator.dupe(u8, cfg_ab);
+                    errdefer self.allocator.free(dup);
+                    try ab_list.append(self.allocator, dup);
+                    added_count += 1;
                 }
             }
+            const new_ab = try ab_list.toOwnedSlice(self.allocator);
             if (self.adblock_file.len > 0) self.allocator.free(self.adblock_file);
-            self.adblock_file = try ab_list.toOwnedSlice(self.allocator);
+            self.adblock_file = new_ab;
         }
 
         if (!self.default_tag_explicit and !std.mem.eql(u8, cfg.default_tag, "direct")) {
@@ -1887,9 +2110,7 @@ pub const Opt = struct {
             self.cache_db_from_config = true;
         }
         if (self.cache_ignore.len == 0 and cfg.cache_ignore.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.cache_ignore.len);
-            for (cfg.cache_ignore, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.cache_ignore = arr;
+            self.cache_ignore = try dupeStringSlice(self.allocator, cfg.cache_ignore);
         }
 
         if (self.hosts == null and cfg.hosts_file != null) {
@@ -1897,9 +2118,7 @@ pub const Opt = struct {
             self.hosts_from_config = true;
         }
         if (self.dns_rr_ip.len == 0 and cfg.dns_rr_ip.len > 0) {
-            var arr = try self.allocator.alloc([]const u8, cfg.dns_rr_ip.len);
-            for (cfg.dns_rr_ip, 0..) |s, idx| arr[idx] = try self.allocator.dupe(u8, s);
-            self.dns_rr_ip = arr;
+            self.dns_rr_ip = try dupeStringSlice(self.allocator, cfg.dns_rr_ip);
         }
 
         if (!self.timeout_ms_explicit and cfg.timeout_ms != 1000) self.timeout_ms = cfg.timeout_ms;
@@ -1994,13 +2213,26 @@ pub const Opt = struct {
 
         if (self.cert_pairs.len == 0 and cfg.cert_pairs.len > 0) {
             var arr = try self.allocator.alloc(config.CertPair, cfg.cert_pairs.len);
+            var init_count: usize = 0;
+            errdefer {
+                for (arr[0..init_count]) |cp| {
+                    self.allocator.free(cp.cert);
+                    if (cp.key) |k| self.allocator.free(k);
+                }
+                self.allocator.free(arr);
+            }
             for (cfg.cert_pairs, 0..) |cp, idx| {
+                const cert = try self.allocator.dupe(u8, cp.cert);
+                errdefer self.allocator.free(cert);
+                const key = if (cp.key) |k| try self.allocator.dupe(u8, k) else null;
                 arr[idx] = .{
-                    .cert = try self.allocator.dupe(u8, cp.cert),
-                    .key = if (cp.key) |k| try self.allocator.dupe(u8, k) else null,
+                    .cert = cert,
+                    .key = key,
                 };
+                init_count += 1;
             }
             self.cert_pairs = arr;
+            self.cert_pairs_from_config = true;
         }
         if (!self.cert_verify and cfg.cert_verify) self.cert_verify = true;
         if (self.ca_certs == null and cfg.ca_certs != null) {
@@ -2022,7 +2254,7 @@ pub const Opt = struct {
             \\Options:
             \\  -C, --config <FILE>              Config file path (.toml or .yaml)
             \\  -w, --workspace <DIR>            Workspace base directory for resolving relative paths
-            \\      --user-agent <STR>           User-Agent header string (alias: --user_agent) [default: PolarDNS/1.23.0]
+            \\      --user-agent <STR>           User-Agent header string (alias: --user_agent) [default: PolarDNS/1.23.1]
             \\  -b, -a, --bind-addr <ADDRS>      Bind addresses (aliases: --bind-address, --listen-address) [default: 127.0.0.1]
             \\  -p, -l, --port <PORTS>           DNS listener ports, comma-separated (aliases: --bind-port, --dns-port) [default: 53]
             \\  -L, --listen <ENDPOINT>          Listen on specific endpoint(s), comma-separated (e.g. 127.0.0.1:53, unix:/sock)
@@ -2129,7 +2361,7 @@ pub const Opt = struct {
 
     pub fn printHelp() void {
         const text = helpText();
-        _ = std.posix.system.write(std.posix.STDOUT_FILENO, text.ptr, text.len);
+        _ = os_compat.posix.system.write(os_compat.posix.STDOUT_FILENO, text.ptr, text.len);
     }
 };
 
@@ -2139,18 +2371,18 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
 
-    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.FileNotFound;
     const fd: i32 = @intCast(signed_res);
-    defer _ = std.os.linux.close(fd);
+    defer _ = os_compat.linux.close(fd);
 
     var list = std.ArrayListUnmanaged(u8).empty;
     defer list.deinit(allocator);
 
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const rc = std.os.linux.read(fd, &chunk, chunk.len);
+        const rc = os_compat.linux.read(fd, &chunk, chunk.len);
         const signed: isize = @bitCast(rc);
         if (signed <= 0) break;
         const n: usize = @intCast(signed);
@@ -3001,7 +3233,7 @@ test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no do
         "--user-agent",
         "TempUA",
         "--user-agent",
-        "PolarDNS/1.23.0",
+        "PolarDNS/1.23.1",
         "--doh-path",
         "/dns-query",
         "--filter-qtype",
@@ -3023,7 +3255,7 @@ test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no do
 
     // Explicit CLI defaults preserved
     try std.testing.expectEqualStrings("direct", opt.default_tag);
-    try std.testing.expectEqualStrings("PolarDNS/1.23.0", opt.user_agent);
+    try std.testing.expectEqualStrings("PolarDNS/1.23.1", opt.user_agent);
     try std.testing.expectEqualStrings("/dns-query", opt.doh_path);
     // --timeout-ms always takes precedence over -o
     try std.testing.expectEqual(@as(u32, 750), opt.timeout_ms);
@@ -3179,4 +3411,103 @@ test "opt: helpText includes VERSION once without duplicating commit or features
     try std.testing.expect(std.mem.indexOf(u8, help, "--timeout-sec") != null);
 }
 
+test "opt: custom group empty servers validation and CLI unix socket workspace resolution" {
+    const allocator = std.testing.allocator;
 
+    // 1. Custom group defined in config without servers and without CLI --group-upstream must fail validation
+    {
+        const bad_grp =
+            \\[listeners]
+            \\bind_port = [1054]
+            \\[upstreams.direct]
+            \\servers = ["1.1.1.1"]
+            \\[upstreams.groups.emptygrp]
+            \\no_ipv6 = true
+            \\[[rules]]
+            \\type = "upstream"
+            \\domains = ["example.com"]
+            \\tag = "emptygrp"
+        ;
+        var o = Opt{ .allocator = allocator };
+        defer o.deinit();
+        o.parsed_config = try config.ConfigFile.parse(allocator, bad_grp, "c.toml");
+        try o.mergeConfig(&o.parsed_config.?);
+        try std.testing.expectError(error.NoUpstreamsConfigured, o.validate());
+    }
+
+    // 2. Providing --group-upstream on CLI satisfies upstream requirement for custom group
+    {
+        const grp_toml =
+            \\[listeners]
+            \\bind_port = [1054]
+            \\[upstreams.direct]
+            \\servers = ["1.1.1.1"]
+            \\[[rules]]
+            \\type = "upstream"
+            \\domains = ["example.com"]
+            \\tag = "cligrp"
+        ;
+        var o = try Opt.parseArgsRaw(allocator, &.{ "--group-upstream", "cligrp=8.8.8.8", "-w", "/var/polardns", "-L", "unix:run/q.sock" });
+        defer o.deinit();
+        o.parsed_config = try config.ConfigFile.parse(allocator, grp_toml, "c.toml");
+        try o.mergeConfig(&o.parsed_config.?);
+        try o.validate();
+        try std.testing.expectEqualStrings("unix:/var/polardns/run/q.sock", o.listen[0]);
+    }
+}
+
+test "opt: rule tag aliases block and trust, CLI ca= workspace resolution, and cert_pairs_from_config" {
+    const allocator = std.testing.allocator;
+    const toml_rules =
+        \\workspace = "subws"
+        \\[listeners]
+        \\bind_port = [1054]
+        \\[listeners.tls]
+        \\cert_pairs = [
+        \\    { cert = "server.crt", key = "server.key" }
+        \\]
+        \\[upstreams.direct]
+        \\servers = ["1.1.1.1"]
+        \\[upstreams.proxy]
+        \\servers = ["8.8.8.8"]
+        \\[[rules]]
+        \\type = "upstream"
+        \\domains = ["ads.example.com"]
+        \\tag = "block"
+        \\[[rules]]
+        \\type = "upstream"
+        \\domains = ["video.example.com"]
+        \\tag = "trust"
+    ;
+    var o = try Opt.parseArgsRaw(allocator, &.{
+        "--proxy-dns",
+        "tls://1.1.1.1:853#ca=certs/ca.pem",
+        "--group-upstream",
+        "custom1=https://dns.google/dns-query|ca=certs/grp.pem",
+    });
+    defer o.deinit();
+    o.parsed_config = try config.ConfigFile.parse(allocator, toml_rules, "/etc/polardns/config.toml");
+    try o.mergeConfig(&o.parsed_config.?);
+    try o.validate();
+
+    // cert_pairs from config must be resolved once against /etc/polardns/subws, not double-prefixed
+    try std.testing.expectEqual(@as(usize, 1), o.cert_pairs.len);
+    try std.testing.expectEqualStrings("/etc/polardns/subws/server.crt", o.cert_pairs[0].cert);
+    try std.testing.expectEqualStrings("/etc/polardns/subws/server.key", o.cert_pairs[0].key.?);
+
+    // CLI --proxy-dns and --group-upstream ca= paths resolved against workspace
+    try std.testing.expectEqualStrings("tls://1.1.1.1:853#ca=/etc/polardns/subws/certs/ca.pem", o.proxy_dns.?);
+    try std.testing.expectEqualStrings("custom1=https://dns.google/dns-query|ca=/etc/polardns/subws/certs/grp.pem", o.group_upstream[0]);
+}
+
+test "opt: '-' path exemption, --timeout-sec saturation, and cache TTL/refresh validation" {
+    const allocator = std.testing.allocator;
+
+    var o1 = try Opt.parseArgs(allocator, &.{ "-w", "/var/polardns", "--log-file", "-", "--timeout-sec", "5000000" });
+    defer o1.deinit();
+    try std.testing.expectEqualStrings("-", o1.log_file.?);
+    try std.testing.expectEqual(std.math.maxInt(u32), o1.timeout_ms);
+
+    try std.testing.expectError(error.InvalidCacheConfig, Opt.parseArgs(allocator, &.{ "--cache-refresh", "120" }));
+    try std.testing.expectError(error.InvalidCacheConfig, Opt.parseArgs(allocator, &.{ "--cache-min-ttl", "300", "--cache-max-ttl", "60" }));
+}

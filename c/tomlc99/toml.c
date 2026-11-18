@@ -884,13 +884,13 @@ static toml_array_t *create_array_in_array(context_t *ctx,
     e_outofmemory(ctx, FLINE);
     return 0;
   }
+  parent->item = base;
   toml_array_t *ret = (toml_array_t *)CALLOC(1, sizeof(toml_array_t));
   if (!ret) {
     e_outofmemory(ctx, FLINE);
     return 0;
   }
   base[n].arr = ret;
-  parent->item = base;
   parent->nitem++;
   return ret;
 }
@@ -905,13 +905,13 @@ static toml_table_t *create_table_in_array(context_t *ctx,
     e_outofmemory(ctx, FLINE);
     return 0;
   }
+  parent->item = base;
   toml_table_t *ret = (toml_table_t *)CALLOC(1, sizeof(toml_table_t));
   if (!ret) {
     e_outofmemory(ctx, FLINE);
     return 0;
   }
   base[n].tab = ret;
-  parent->item = base;
   parent->nitem++;
   return ret;
 }
@@ -1288,8 +1288,11 @@ static int walk_tabpath(context_t *ctx) {
       if (0 == (base[n] = (toml_table_t *)CALLOC(1, sizeof(*base[n]))))
         return e_outofmemory(ctx, FLINE);
 
-      if (0 == (base[n]->key = STRDUP(key)))
+      if (0 == (base[n]->key = STRDUP(key))) {
+        xfree(base[n]);
+        base[n] = 0;
         return e_outofmemory(ctx, FLINE);
+      }
 
       nexttab = curtab->tab[curtab->ntab++];
 

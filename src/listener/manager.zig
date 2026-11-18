@@ -8,6 +8,11 @@
 //! - Dynamic interface binding with scope_id/scope_name, family/interface/link-local filtering & wildcard dedup
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
+const build_options = @import("build_options");
+const enable_server_dot: bool = if (@hasDecl(build_options, "enable_server_dot")) build_options.enable_server_dot else build_options.enable_tls;
+const enable_server_doh: bool = if (@hasDecl(build_options, "enable_server_doh")) build_options.enable_server_doh else build_options.enable_tls;
+const enable_server_h3: bool = if (@hasDecl(build_options, "enable_server_h3")) build_options.enable_server_h3 else build_options.enable_quic;
 const iface_watcher = @import("../iface_watcher.zig");
 const IpAddr = iface_watcher.IpAddr;
 const SocketAddr = iface_watcher.SocketAddr;
@@ -253,6 +258,7 @@ pub const ListenerManager = struct {
         handler_ctx: *anyopaque,
     ) !*ListenerManager {
         const self = try allocator.create(ListenerManager);
+        errdefer allocator.destroy(self);
         var targets = std.ArrayListUnmanaged(TargetEntry).empty;
         errdefer targets.deinit(allocator);
         for (configured_targets) |key| {
@@ -335,6 +341,22 @@ pub const ListenerManager = struct {
         excepts: []const []const u8,
         tls_only: bool,
     ) !void {
+        var has_glob = false;
+        for (ifaces) |dev| {
+            if (std.mem.indexOfScalar(u8, dev, '*') != null) {
+                has_glob = true;
+                break;
+            }
+        }
+        const live_ifaces: ?[]utils.InterfaceEntry = if (has_glob)
+            utils.getAllInterfaces(self.allocator) catch null
+        else
+            null;
+        defer if (live_ifaces) |entries| {
+            for (entries) |e| self.allocator.free(e.name);
+            self.allocator.free(entries);
+        };
+
         var i: usize = 0;
         while (i < self.targets.items.len) {
             const t = self.targets.items[i];
@@ -361,6 +383,29 @@ pub const ListenerManager = struct {
                         });
                     }
                 }
+                if (live_ifaces) |entries| {
+                    for (entries) |entry| {
+                        if (utils.isInterfaceExcluded(entry.name, excepts)) continue;
+                        if (!utils.isInterfaceAllowed(entry.name, ifaces)) continue;
+                        const new_key = SocketKey.initIp(base_sa, proto, entry.name);
+                        if (!replaced) {
+                            self.targets.items[i].key = new_key;
+                            replaced = true;
+                        } else if (!self.hasTarget(new_key)) {
+                            try self.targets.append(self.allocator, .{
+                                .key = new_key,
+                                .state = .Unbound,
+                                .handle = null,
+                            });
+                        }
+                    }
+                }
+                // Never leave an unbound wildcard 0.0.0.0/:: target active on all interfaces
+                // when bind_interfaces=true and no concrete allowed interface matched.
+                if (!replaced) {
+                    _ = self.targets.orderedRemove(i);
+                    continue;
+                }
             }
             i += 1;
         }
@@ -381,8 +426,8 @@ pub const ListenerManager = struct {
     }
 
     pub fn getNowMs() u64 {
-        var ts: std.posix.timespec = undefined;
-        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
+        var ts: os_compat.posix.timespec = undefined;
+        _ = os_compat.posix.system.clock_gettime(.MONOTONIC, &ts);
         if (ts.sec < 0) return 0;
         return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000)));
     }
@@ -465,6 +510,7 @@ pub const ListenerManager = struct {
                 return ServerHandle{ .Tcp = s };
             },
             .DoT => {
+                if (!enable_server_dot) return error.TlsSupportDisabled;
                 const s = try tls_server.DotServer.init(
                     self.allocator,
                     key.addr,
@@ -479,6 +525,7 @@ pub const ListenerManager = struct {
                 return ServerHandle{ .Dot = s };
             },
             .DoH => {
+                if (!enable_server_doh) return error.TlsSupportDisabled;
                 const s = try tls_server.DohServer.init(
                     self.allocator,
                     key.addr,
@@ -493,6 +540,7 @@ pub const ListenerManager = struct {
                 return ServerHandle{ .Doh = s };
             },
             .DoH3 => {
+                if (!enable_server_h3) return error.QuicSupportDisabled;
                 const s = try quic_server.QuicServer.initWithCapacity(
                     self.allocator,
                     key.addr,
@@ -509,6 +557,7 @@ pub const ListenerManager = struct {
                 return ServerHandle{ .Quic = s };
             },
             .DoQ => {
+                if (!enable_server_h3) return error.QuicSupportDisabled;
                 const s = try quic_server.QuicServer.initWithCapacity(
                     self.allocator,
                     key.addr,
@@ -1076,4 +1125,34 @@ test "ListenerManager wildcard deduplication and InterfaceIndexChanged scope upd
     } });
     try std.testing.expectEqual(@as(?u32, 9), mgr.targets.items[1].key.addr.scope_id);
     try std.testing.expectEqual(@as(?u32, 9), mgr.targets.items[1].key.scope_id);
+}
+
+test "ListenerManager bind_interfaces removes wildcard when only unmatched globs or excluded names remain" {
+    const allocator = std.testing.allocator;
+    var q: EventQueue = .{};
+    const wild4 = SocketAddr.parse("0.0.0.0:0", 0).?;
+    const wild6 = SocketAddr.parse("[::]:0", 0).?;
+    const k4 = SocketKey.initIp(wild4, .PlainUdp, null);
+    const k6 = SocketKey.initIp(wild6, .PlainTcp, null);
+
+    var dummy: u8 = 0;
+    const mgr = try ListenerManager.init(
+        allocator,
+        &.{ k4, k6 },
+        &q,
+        false,
+        65536,
+        5000,
+        1024,
+        mockManagerHandler,
+        &dummy,
+    );
+    defer mgr.deinit();
+
+    try mgr.setDynamicConfig(.{
+        .bind_interfaces = true,
+        .interfaces = &.{ "nonexistent_glob*", "eth0" },
+        .except_interfaces = &.{"eth0"},
+    });
+    try std.testing.expectEqual(@as(usize, 0), mgr.targets.items.len);
 }

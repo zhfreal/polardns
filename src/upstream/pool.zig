@@ -1,6 +1,7 @@
 //! Upstream group management (direct, proxy, fallback bootstrap resolver, custom groups, all-mode racing).
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const tag_mod = @import("../tag.zig");
 const transport = @import("transport.zig");
@@ -15,7 +16,7 @@ const cache_mod = @import("../cache.zig");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
 const net = utils.net;
-const linux = std.os.linux;
+const linux = os_compat.linux;
 
 pub const Tag = tag_mod.Tag;
 pub const UpstreamProtocol = transport.UpstreamProtocol;
@@ -49,14 +50,21 @@ pub const PoolOptions = struct {
     repeat_times: u8 = 1,
     cert_verify: bool = false,
     ca_certs: ?[]const u8 = null,
-    user_agent: []const u8 = "PolarDNS/1.23.0",
-    rtt_samples: u32 = 5,
+    user_agent: []const u8 = "PolarDNS/1.23.1",
+    rtt_samples: u32 = 9,
     rtt_failure_penalty: u32 = 1000,
     h3_profile: ?[]const u8 = null,
     h3_low_memory: bool = false,
     quic_idle_timeout_ms: u64 = 30000,
     socket_buffer_size: usize = 65536,
+    thread_stack_size: usize = 512 * 1024,
 };
+
+const enable_upstream_quic: bool = if (@hasDecl(build_options, "enable_upstream_h3")) build_options.enable_upstream_h3 else build_options.enable_quic;
+
+fn formatProtocolKey(item: UpstreamProtocol, buf: []u8) []const u8 {
+    return item.format(buf) catch "unknown";
+}
 
 fn isPlainDnsProtocol(up: UpstreamProtocol) bool {
     return switch (up) {
@@ -76,11 +84,180 @@ fn checkProtocolEnabled(up: UpstreamProtocol) !void {
             }
         },
         .doq, .doh_h3 => {
-            if (!build_options.enable_quic) return error.QuicDisabled;
+            if (!enable_upstream_quic) return error.QuicDisabled;
         },
         .udp, .tcp, .udp_and_tcp => {},
     }
 }
+
+const MAX_RACE_WORKERS: usize = 32;
+const RACE_WAKE_POOL_CAP: usize = 32;
+
+const RaceTaskFn = *const fn (ctx: *anyopaque) void;
+
+const RaceTaskItem = struct {
+    func: RaceTaskFn,
+    ctx: *anyopaque,
+};
+
+/// Bounded lazy worker thread pool for all_mode / repeat_times racing.
+const RaceWorkerPool = struct {
+    allocator: std.mem.Allocator,
+    threads: [MAX_RACE_WORKERS]?std.Thread = @splat(null),
+    worker_count: usize = 0,
+    busy_workers: usize = 0,
+    notify_fd: os_compat.posix.system.fd_t,
+    stop_fd: os_compat.posix.system.fd_t,
+    lock: timer.SpinLock = .{},
+    queue: std.ArrayListUnmanaged(RaceTaskItem) = .empty,
+    head: usize = 0,
+    running: std.atomic.Value(bool) = .init(true),
+    stack_size: usize,
+
+    fn init(allocator: std.mem.Allocator, stack_size: usize) !RaceWorkerPool {
+        const n_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (os_compat.posix.errno(n_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        const notify_fd: os_compat.posix.system.fd_t = @intCast(n_rc);
+        errdefer _ = os_compat.posix.system.close(notify_fd);
+
+        const s_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (os_compat.posix.errno(s_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        const stop_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+
+        return .{
+            .allocator = allocator,
+            .notify_fd = notify_fd,
+            .stop_fd = stop_fd,
+            .stack_size = @max(stack_size, 64 * 1024),
+        };
+    }
+
+    fn deinit(self: *RaceWorkerPool) void {
+        self.running.store(false, .release);
+        const one: u64 = 1;
+        _ = os_compat.posix.system.write(self.stop_fd, std.mem.asBytes(&one).ptr, 8);
+
+        self.lock.lock();
+        const spawned = self.worker_count;
+        self.lock.unlock();
+
+        for (0..spawned) |i| {
+            if (self.threads[i]) |t| {
+                t.join();
+                self.threads[i] = null;
+            }
+        }
+
+        // Drain any remaining unstarted tasks safely
+        while (true) {
+            var item_opt: ?RaceTaskItem = null;
+            self.lock.lock();
+            if (self.head < self.queue.items.len) {
+                item_opt = self.queue.items[self.head];
+                self.head += 1;
+            }
+            self.lock.unlock();
+            const item = item_opt orelse break;
+            item.func(item.ctx);
+        }
+
+        self.lock.lock();
+        self.queue.deinit(self.allocator);
+        self.head = 0;
+        self.lock.unlock();
+
+        _ = os_compat.posix.system.close(self.notify_fd);
+        _ = os_compat.posix.system.close(self.stop_fd);
+    }
+
+    fn submit(self: *RaceWorkerPool, func: RaceTaskFn, ctx: *anyopaque) !void {
+        var need_spawn = false;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (!self.running.load(.acquire)) return error.PoolStopped;
+            try self.queue.append(self.allocator, .{ .func = func, .ctx = ctx });
+            const queued = self.queue.items.len - self.head;
+            if (self.busy_workers + queued > self.worker_count and self.worker_count < MAX_RACE_WORKERS) {
+                need_spawn = true;
+            }
+        }
+
+        if (need_spawn) {
+            self.lock.lock();
+            if (self.running.load(.acquire) and self.worker_count < MAX_RACE_WORKERS) {
+                const idx = self.worker_count;
+                if (std.Thread.spawn(.{ .stack_size = self.stack_size }, workerLoop, .{self})) |t| {
+                    self.threads[idx] = t;
+                    self.worker_count += 1;
+                } else |_| {}
+            }
+            self.lock.unlock();
+        }
+
+        const one: u64 = 1;
+        _ = os_compat.posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
+    }
+
+    fn workerLoop(self: *RaceWorkerPool) void {
+        while (self.running.load(.acquire)) {
+            var job_opt: ?RaceTaskItem = null;
+            var has_more = false;
+            {
+                self.lock.lock();
+                defer self.lock.unlock();
+                if (self.head < self.queue.items.len) {
+                    job_opt = self.queue.items[self.head];
+                    self.head += 1;
+                    self.busy_workers += 1;
+                    if (self.head == self.queue.items.len) {
+                        self.head = 0;
+                        if (self.queue.capacity > 128) {
+                            self.queue.shrinkAndFree(self.allocator, 0);
+                        } else {
+                            self.queue.items.len = 0;
+                        }
+                    } else {
+                        has_more = true;
+                        if (self.head >= 64 and self.head * 2 >= self.queue.items.len) {
+                            const rem = self.queue.items.len - self.head;
+                            std.mem.copyForwards(RaceTaskItem, self.queue.items[0..rem], self.queue.items[self.head..]);
+                            self.queue.items.len = rem;
+                            self.head = 0;
+                        }
+                    }
+                }
+            }
+
+            if (job_opt) |job| {
+                if (has_more) {
+                    const one: u64 = 1;
+                    _ = os_compat.posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
+                }
+                job.func(job.ctx);
+                self.lock.lock();
+                if (self.busy_workers > 0) self.busy_workers -= 1;
+                self.lock.unlock();
+                continue;
+            }
+
+            var pfds = [_]os_compat.posix.pollfd{
+                .{ .fd = self.notify_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.stop_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+            };
+            const poll_res = os_compat.posix.poll(&pfds, 500) catch continue;
+            if (poll_res > 0) {
+                if ((pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL)) != 0) {
+                    break;
+                }
+                if ((pfds[0].revents & os_compat.posix.POLL.IN) != 0) {
+                    var drain: u64 = 0;
+                    _ = os_compat.posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+                }
+            }
+        }
+    }
+};
 
 /// Upstream Pool Manager coordinating Direct, Proxy, Fallback, and Custom groups.
 pub const UpstreamPoolManager = struct {
@@ -107,7 +284,16 @@ pub const UpstreamPoolManager = struct {
     out_mark: ?u32,
     repeat_times: u8,
     active_race_threads: std.atomic.Value(usize),
+    race_pool: RaceWorkerPool,
+    wake_pool_lock: timer.SpinLock = .{},
+    wake_pool: [RACE_WAKE_POOL_CAP]os_compat.posix.system.fd_t = undefined,
+    wake_pool_len: usize = 0,
     lock: timer.SpinLock,
+
+    fn resolveHostnameBridge(ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8) ?net.IpAddress {
+        const self: *UpstreamPoolManager = @ptrCast(@alignCast(ctx orelse return null));
+        return self.resolveHostname(host, port, bootstrap) catch null;
+    }
 
     pub fn init(allocator: std.mem.Allocator, opt: PoolOptions) !*UpstreamPoolManager {
         const conn_pool = try allocator.create(connection_pool.ConnectionPool);
@@ -120,9 +306,19 @@ pub const UpstreamPoolManager = struct {
         errdefer conn_pool.deinit();
 
         const mux_buf_size = if (opt.socket_buffer_size > 0) opt.socket_buffer_size else 65536;
-        const mux_v4 = udp_mux.UdpMultiplexer.init(allocator, false, mux_buf_size, opt.out_mark) catch null;
+        const mux_v4 = udp_mux.UdpMultiplexer.init(allocator, false, mux_buf_size, opt.out_mark) catch |err| blk: {
+            if (err != error.AddressFamilyNotSupported) {
+                std.debug.print("Warning: IPv4 UdpMultiplexer.init failed: {}\n", .{err});
+            }
+            break :blk null;
+        };
         errdefer if (mux_v4) |m| m.deinit();
-        const mux_v6 = udp_mux.UdpMultiplexer.init(allocator, true, mux_buf_size, opt.out_mark) catch null;
+        const mux_v6 = udp_mux.UdpMultiplexer.init(allocator, true, mux_buf_size, opt.out_mark) catch |err| blk: {
+            if (err != error.AddressFamilyNotSupported) {
+                std.debug.print("Warning: IPv6 UdpMultiplexer.init failed: {}\n", .{err});
+            }
+            break :blk null;
+        };
         errdefer if (mux_v6) |m| m.deinit();
 
         var doh_pool = transport.DohClientPool.initWithOptions(
@@ -136,7 +332,7 @@ pub const UpstreamPoolManager = struct {
         errdefer dot_pool.deinit();
 
         var quic_pool: ?*quic_client.QuicClientPool = null;
-        if (build_options.enable_quic) {
+        if (enable_upstream_quic) {
             const limits = quic_client.H3ResourceLimits.fromProfile(opt.h3_profile, opt.h3_low_memory);
             quic_pool = try quic_client.QuicClientPool.initWithOptions(
                 allocator,
@@ -146,6 +342,9 @@ pub const UpstreamPoolManager = struct {
             );
         }
         errdefer if (quic_pool) |qp| qp.deinit();
+
+        var race_pool = try RaceWorkerPool.init(allocator, opt.thread_stack_size);
+        errdefer race_pool.deinit();
 
         const self = try allocator.create(UpstreamPoolManager);
         errdefer allocator.destroy(self);
@@ -174,8 +373,14 @@ pub const UpstreamPoolManager = struct {
             .out_mark = opt.out_mark,
             .repeat_times = @min(16, @max(1, opt.repeat_times)),
             .active_race_threads = .init(0),
+            .race_pool = race_pool,
             .lock = .{},
         };
+
+        self.doh_pool.setHostResolver(self, resolveHostnameBridge);
+        if (self.quic_pool) |qp| {
+            qp.setHostResolver(self, resolveHostnameBridge);
+        }
 
         return self;
     }
@@ -193,12 +398,47 @@ pub const UpstreamPoolManager = struct {
         self.dns_cache = cache_ptr;
     }
 
-    pub fn deinit(self: *UpstreamPoolManager) void {
-        while (self.active_race_threads.load(.acquire) > 0) {
-            std.Thread.yield() catch {};
-            const req = std.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.posix.system.nanosleep(&req, null);
+    fn acquireWakeFd(self: *UpstreamPoolManager) !os_compat.posix.system.fd_t {
+        {
+            self.wake_pool_lock.lock();
+            defer self.wake_pool_lock.unlock();
+            if (self.wake_pool_len > 0) {
+                self.wake_pool_len -= 1;
+                return self.wake_pool[self.wake_pool_len];
+            }
         }
+        const w_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (os_compat.posix.errno(w_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        return @intCast(w_rc);
+    }
+
+    fn releaseWakeFd(self: *UpstreamPoolManager, w_fd: os_compat.posix.system.fd_t) void {
+        var drain: u64 = 0;
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            const rc = os_compat.posix.system.read(w_fd, std.mem.asBytes(&drain).ptr, 8);
+            if (os_compat.posix.errno(rc) != .SUCCESS or rc <= 0) break;
+        }
+        self.wake_pool_lock.lock();
+        if (self.wake_pool_len < RACE_WAKE_POOL_CAP) {
+            self.wake_pool[self.wake_pool_len] = w_fd;
+            self.wake_pool_len += 1;
+            self.wake_pool_lock.unlock();
+            return;
+        }
+        self.wake_pool_lock.unlock();
+        _ = os_compat.posix.system.close(w_fd);
+    }
+
+    pub fn deinit(self: *UpstreamPoolManager) void {
+        self.race_pool.deinit();
+
+        self.wake_pool_lock.lock();
+        for (self.wake_pool[0..self.wake_pool_len]) |w_fd| {
+            _ = os_compat.posix.system.close(w_fd);
+        }
+        self.wake_pool_len = 0;
+        self.wake_pool_lock.unlock();
 
         self.direct_group.deinit(self.allocator);
         self.proxy_group.deinit(self.allocator);
@@ -244,6 +484,7 @@ pub const UpstreamPoolManager = struct {
                     try group.upstreams.append(self.allocator, up);
                 } else {
                     var new_group = UpstreamGroup.init(self.allocator, group_tag, false);
+                    errdefer new_group.deinit(self.allocator);
                     try new_group.upstreams.append(self.allocator, up);
                     try self.custom_groups.put(self.allocator, id, new_group);
                 }
@@ -304,8 +545,10 @@ pub const UpstreamPoolManager = struct {
         group_tag: Tag,
         is_udp: bool,
     ) !?[]u8 {
-        var upstreams_copy: std.ArrayList(UpstreamProtocol) = .empty;
-        defer upstreams_copy.deinit(self.allocator);
+        var stack_targets: [16]UpstreamProtocol = undefined;
+        var heap_targets: ?[]UpstreamProtocol = null;
+        defer if (heap_targets) |ht| self.allocator.free(ht);
+        var targets_slice: []UpstreamProtocol = &.{};
         var all_mode = false;
 
         {
@@ -321,18 +564,24 @@ pub const UpstreamPoolManager = struct {
 
             if (group_opt) |grp| {
                 all_mode = grp.all_mode;
-                for (grp.upstreams.items) |u| {
-                    try upstreams_copy.append(self.allocator, u);
+                const items = grp.upstreams.items;
+                if (items.len <= stack_targets.len) {
+                    @memcpy(stack_targets[0..items.len], items);
+                    targets_slice = stack_targets[0..items.len];
+                } else {
+                    const ht = try self.allocator.dupe(UpstreamProtocol, items);
+                    heap_targets = ht;
+                    targets_slice = ht;
                 }
             }
         }
 
-        if (upstreams_copy.items.len == 0) return error.NoUpstreamsAvailable;
+        if (targets_slice.len == 0) return error.NoUpstreamsAvailable;
 
-        if (all_mode and upstreams_copy.items.len > 1) {
-            return self.resolveAllMode(query, upstreams_copy.items, is_udp);
+        if (all_mode and targets_slice.len > 1) {
+            return self.resolveAllMode(query, targets_slice, is_udp);
         } else {
-            return self.resolveSequential(query, upstreams_copy.items, is_udp);
+            return self.resolveSequential(query, targets_slice, is_udp);
         }
     }
 
@@ -343,41 +592,48 @@ pub const UpstreamPoolManager = struct {
         targets: []UpstreamProtocol,
         is_udp: bool,
     ) !?[]u8 {
-        const KeyExtractor = struct {
-            pub fn getKey(item: UpstreamProtocol, buf: []u8) []const u8 {
-                return item.format(buf) catch "unknown";
-            }
+        var stack_sorted: [16]UpstreamProtocol = undefined;
+        var heap_sorted: ?[]UpstreamProtocol = null;
+        defer if (heap_sorted) |hs| self.allocator.free(hs);
+
+        const sorted: []UpstreamProtocol = if (targets.len <= stack_sorted.len) blk: {
+            @memcpy(stack_sorted[0..targets.len], targets);
+            break :blk stack_sorted[0..targets.len];
+        } else blk: {
+            const hs = try self.allocator.dupe(UpstreamProtocol, targets);
+            heap_sorted = hs;
+            break :blk hs;
         };
 
-        const sorted = try self.allocator.dupe(UpstreamProtocol, targets);
-        defer self.allocator.free(sorted);
-
         if (sorted.len > 1) {
-            const seed: u64 = @as(u64, @bitCast(timer.nowMs())) ^ @as(u64, @intFromPtr(&sorted));
+            const seed: u64 = @as(u64, @bitCast(timer.nowMs())) ^ @as(u64, @intFromPtr(sorted.ptr));
             var prng = std.Random.DefaultPrng.init(seed);
-            self.rtt_tracker.sortByRttWithBuf(UpstreamProtocol, sorted, KeyExtractor.getKey, prng.random());
+            self.rtt_tracker.sortByRttWithBuf(UpstreamProtocol, sorted, formatProtocolKey, prng.random());
         }
 
         var fallback_resp: ?[]u8 = null;
         defer if (fallback_resp) |fb| self.allocator.free(fb);
 
         for (sorted) |up| {
-            var key_buf: [256]u8 = undefined;
+            var key_buf: [512]u8 = undefined;
             const up_key = up.format(&key_buf) catch "unknown";
 
+            var measured_rtt: u32 = 0;
             const start = timer.nowMs();
             const res = if (self.repeat_times > 1)
-                try self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false)
+                self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false, &measured_rtt) catch null
             else
-                try self.resolveSingleUpstream(query, up, is_udp, self.timeout_ms);
+                self.resolveSingleUpstreamMeasured(query, up, is_udp, self.timeout_ms, &measured_rtt) catch null;
 
             if (res) |resp| {
                 if (UpstreamProtocol.isGoodResponse(resp)) {
-                    const elapsed = @as(u32, @intCast(@max(1, timer.nowMs() - start)));
+                    const elapsed = if (measured_rtt > 0) measured_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
                     self.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
                     return resp;
                 } else if (UpstreamProtocol.isAcceptableResponse(resp)) {
-                    self.rtt_tracker.recordFailure(up_key) catch {};
+                    if (!UpstreamProtocol.isTruncated(resp)) {
+                        self.rtt_tracker.recordFailure(up_key) catch {};
+                    }
                     if (fallback_resp == null) {
                         fallback_resp = resp;
                     } else {
@@ -393,8 +649,8 @@ pub const UpstreamPoolManager = struct {
         }
 
         if (fallback_resp) |fb| {
-            const out = try self.allocator.dupe(u8, fb);
-            return out;
+            fallback_resp = null;
+            return fb;
         }
 
         return null;
@@ -407,7 +663,7 @@ pub const UpstreamPoolManager = struct {
         targets: []const UpstreamProtocol,
         is_udp: bool,
     ) !?[]u8 {
-        return self.resolveAllModeInner(query, targets, is_udp, self.timeout_ms, true);
+        return self.resolveAllModeInner(query, targets, is_udp, self.timeout_ms, true, null);
     }
 
     fn resolveAllModeInner(
@@ -417,34 +673,42 @@ pub const UpstreamPoolManager = struct {
         is_udp: bool,
         timeout_ms: u64,
         record_rtt: bool,
+        out_winning_rtt_ms: ?*u32,
     ) !?[]u8 {
         if (targets.len == 0) return null;
 
         const repeats: usize = @max(1, self.repeat_times);
         const total_workers = targets.len * repeats;
 
-        const RaceResult = struct {
+        const WorkerResult = struct {
             resp: ?[]u8 = null,
             elapsed_ms: u32 = 0,
             done: bool = false,
+            consumed: bool = false,
         };
 
         const SharedRaceState = struct {
             allocator: std.mem.Allocator,
             manager: *UpstreamPoolManager,
             query_copy: []u8,
-            results: []RaceResult,
+            targets_copy: []UpstreamProtocol,
+            results: []WorkerResult,
+            target_rtt_recorded: []bool,
+            target_remaining: []usize,
+            target_submitted: []bool,
+            target_attempted: []bool,
             ref_count: std.atomic.Value(usize),
             main_done: std.atomic.Value(bool),
-            wake_fd: std.posix.system.fd_t,
+            wake_fd: os_compat.posix.system.fd_t,
             mutex: timer.SpinLock,
 
             pub fn create(
                 allocator: std.mem.Allocator,
                 manager: *UpstreamPoolManager,
                 q: []const u8,
+                t_slice: []const UpstreamProtocol,
                 worker_count: usize,
-                w_fd: std.posix.system.fd_t,
+                w_fd: os_compat.posix.system.fd_t,
             ) !*@This() {
                 const state = try allocator.create(@This());
                 errdefer allocator.destroy(state);
@@ -452,17 +716,39 @@ pub const UpstreamPoolManager = struct {
                 const dupe_q = try allocator.dupe(u8, q);
                 errdefer allocator.free(dupe_q);
 
-                const res = try allocator.alloc(RaceResult, worker_count);
+                const dupe_t = try allocator.dupe(UpstreamProtocol, t_slice);
+                errdefer allocator.free(dupe_t);
+
+                const res = try allocator.alloc(WorkerResult, worker_count);
                 errdefer allocator.free(res);
-                for (res) |*r| {
-                    r.* = .{};
-                }
+                for (res) |*r| r.* = .{};
+
+                const t_rec = try allocator.alloc(bool, t_slice.len);
+                errdefer allocator.free(t_rec);
+                @memset(t_rec, false);
+
+                const t_rem = try allocator.alloc(usize, t_slice.len);
+                errdefer allocator.free(t_rem);
+                @memset(t_rem, 0);
+
+                const t_sub = try allocator.alloc(bool, t_slice.len);
+                errdefer allocator.free(t_sub);
+                @memset(t_sub, false);
+
+                const t_att = try allocator.alloc(bool, t_slice.len);
+                errdefer allocator.free(t_att);
+                @memset(t_att, false);
 
                 state.* = .{
                     .allocator = allocator,
                     .manager = manager,
                     .query_copy = dupe_q,
+                    .targets_copy = dupe_t,
                     .results = res,
+                    .target_rtt_recorded = t_rec,
+                    .target_remaining = t_rem,
+                    .target_submitted = t_sub,
+                    .target_attempted = t_att,
                     .ref_count = .init(worker_count + 1),
                     .main_done = .init(false),
                     .wake_fd = w_fd,
@@ -474,13 +760,18 @@ pub const UpstreamPoolManager = struct {
             pub fn release(self_state: *@This()) void {
                 if (self_state.ref_count.fetchSub(1, .acq_rel) == 1) {
                     self_state.allocator.free(self_state.query_copy);
+                    self_state.allocator.free(self_state.targets_copy);
                     for (self_state.results) |r| {
                         if (r.resp) |buf| {
                             self_state.allocator.free(buf);
                         }
                     }
                     self_state.allocator.free(self_state.results);
-                    _ = std.posix.system.close(self_state.wake_fd);
+                    self_state.allocator.free(self_state.target_rtt_recorded);
+                    self_state.allocator.free(self_state.target_remaining);
+                    self_state.allocator.free(self_state.target_submitted);
+                    self_state.allocator.free(self_state.target_attempted);
+                    self_state.manager.releaseWakeFd(self_state.wake_fd);
                     const alloc = self_state.allocator;
                     alloc.destroy(self_state);
                 }
@@ -489,10 +780,16 @@ pub const UpstreamPoolManager = struct {
 
         const RaceWorkerContext = struct {
             shared: *SharedRaceState,
-            target: UpstreamProtocol,
+            target_idx: usize,
             is_udp: bool,
             timeout_ms: u64,
             worker_id: usize,
+            record_rtt: bool,
+
+            pub fn runAny(raw_ctx: *anyopaque) void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw_ctx));
+                ctx.run();
+            }
 
             pub fn run(ctx: *@This()) void {
                 const shared = ctx.shared;
@@ -504,26 +801,78 @@ pub const UpstreamPoolManager = struct {
                     _ = manager.active_race_threads.fetchSub(1, .release);
                 }
 
+                // Shared cancellation: skip upstream I/O if winner already arrived or caller timed out
+                if (shared.main_done.load(.acquire)) {
+                    shared.mutex.lock();
+                    if (shared.target_remaining[ctx.target_idx] > 0) {
+                        shared.target_remaining[ctx.target_idx] -= 1;
+                    }
+                    if (ctx.record_rtt and
+                        shared.target_attempted[ctx.target_idx] and
+                        shared.target_remaining[ctx.target_idx] == 0 and
+                        !shared.target_rtt_recorded[ctx.target_idx])
+                    {
+                        var key_buf: [512]u8 = undefined;
+                        if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
+                            manager.rtt_tracker.recordFailure(up_key) catch {};
+                        } else |_| {}
+                        shared.target_rtt_recorded[ctx.target_idx] = true;
+                    }
+                    shared.results[ctx.worker_id].done = true;
+                    shared.mutex.unlock();
+                    return;
+                }
+
+                {
+                    shared.mutex.lock();
+                    shared.target_attempted[ctx.target_idx] = true;
+                    shared.mutex.unlock();
+                }
+
+                var exchange_rtt: u32 = 0;
                 const start = timer.nowMs();
-                const resp = manager.resolveSingleUpstream(
+                const resp = manager.resolveSingleUpstreamMeasured(
                     shared.query_copy,
-                    ctx.target,
+                    shared.targets_copy[ctx.target_idx],
                     ctx.is_udp,
                     ctx.timeout_ms,
+                    &exchange_rtt,
                 ) catch null;
-                const elapsed: u32 = @intCast(@max(1, timer.nowMs() - start));
+                const elapsed: u32 = if (exchange_rtt > 0) exchange_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
 
                 var should_wake = false;
                 {
                     shared.mutex.lock();
                     defer shared.mutex.unlock();
 
+                    if (shared.target_remaining[ctx.target_idx] > 0) {
+                        shared.target_remaining[ctx.target_idx] -= 1;
+                    }
+
+                    if (ctx.record_rtt and !shared.target_rtt_recorded[ctx.target_idx]) {
+                        var key_buf: [512]u8 = undefined;
+                        if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
+                            if (resp) |r| {
+                                if (UpstreamProtocol.isGoodResponse(r)) {
+                                    manager.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
+                                    shared.target_rtt_recorded[ctx.target_idx] = true;
+                                } else if (UpstreamProtocol.isTruncated(r)) {
+                                    // Do not penalize TC=1 fallback response as an upstream failure
+                                } else if (shared.target_remaining[ctx.target_idx] == 0) {
+                                    manager.rtt_tracker.recordFailure(up_key) catch {};
+                                    shared.target_rtt_recorded[ctx.target_idx] = true;
+                                }
+                            } else if (shared.target_remaining[ctx.target_idx] == 0) {
+                                manager.rtt_tracker.recordFailure(up_key) catch {};
+                                shared.target_rtt_recorded[ctx.target_idx] = true;
+                            }
+                        } else |_| {}
+                    }
+
                     if (!shared.main_done.load(.acquire) and resp != null) {
-                        shared.results[ctx.worker_id] = .{
-                            .resp = resp,
-                            .elapsed_ms = elapsed,
-                            .done = true,
-                        };
+                        shared.results[ctx.worker_id].resp = resp;
+                        shared.results[ctx.worker_id].elapsed_ms = elapsed;
+                        shared.results[ctx.worker_id].done = true;
                         should_wake = true;
                     } else {
                         if (resp) |r| {
@@ -538,103 +887,101 @@ pub const UpstreamPoolManager = struct {
 
                 if (should_wake) {
                     const val: u64 = 1;
-                    _ = std.posix.system.write(shared.wake_fd, std.mem.asBytes(&val).ptr, 8);
+                    _ = os_compat.posix.system.write(shared.wake_fd, std.mem.asBytes(&val).ptr, 8);
                 }
             }
         };
 
-        const w_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (std.posix.errno(w_rc) != .SUCCESS) return null;
-        const wake_fd: std.posix.system.fd_t = @intCast(w_rc);
+        const wake_fd = self.acquireWakeFd() catch return null;
+        var wake_handed_off = false;
+        errdefer if (!wake_handed_off) {
+            self.releaseWakeFd(wake_fd);
+        };
 
-        const shared = try SharedRaceState.create(self.allocator, self, query, total_workers, wake_fd);
-        errdefer shared.release();
+        const shared = try SharedRaceState.create(self.allocator, self, query, targets, total_workers, wake_fd);
+        wake_handed_off = true;
 
-        const threads = try self.allocator.alloc(?std.Thread, total_workers);
-        defer self.allocator.free(threads);
-
-        var spawned_count: usize = 0;
+        var submitted_count: usize = 0;
         for (0..total_workers) |i| {
-            const target = targets[i % targets.len];
+            const target_idx = i % targets.len;
             const ctx = self.allocator.create(RaceWorkerContext) catch {
-                threads[i] = null;
                 _ = shared.ref_count.fetchSub(1, .release);
                 continue;
             };
             ctx.* = .{
                 .shared = shared,
-                .target = target,
+                .target_idx = target_idx,
                 .is_udp = is_udp,
                 .timeout_ms = timeout_ms,
                 .worker_id = i,
+                .record_rtt = record_rtt,
             };
+            {
+                shared.mutex.lock();
+                shared.target_remaining[target_idx] += 1;
+                shared.target_submitted[target_idx] = true;
+                shared.mutex.unlock();
+            }
             _ = self.active_race_threads.fetchAdd(1, .release);
-            threads[i] = std.Thread.spawn(.{}, RaceWorkerContext.run, .{ctx}) catch blk: {
+            self.race_pool.submit(RaceWorkerContext.runAny, ctx) catch {
+                {
+                    shared.mutex.lock();
+                    if (shared.target_remaining[target_idx] > 0) shared.target_remaining[target_idx] -= 1;
+                    if (shared.target_remaining[target_idx] == 0) shared.target_submitted[target_idx] = false;
+                    shared.mutex.unlock();
+                }
                 _ = self.active_race_threads.fetchSub(1, .release);
                 _ = shared.ref_count.fetchSub(1, .release);
                 self.allocator.destroy(ctx);
-                break :blk null;
+                continue;
             };
-            if (threads[i] != null) {
-                spawned_count += 1;
-            }
+            submitted_count += 1;
         }
 
-        if (spawned_count == 0) {
+        if (submitted_count == 0) {
             shared.release();
             return null;
         }
 
         var winning_resp: ?[]u8 = null;
+        var winning_rtt_ms: u32 = 0;
         var fallback_resp: ?[]u8 = null;
         var completed_count: usize = 0;
 
         const start_time = timer.nowMs();
 
-        while (completed_count < spawned_count and winning_resp == null) {
+        while (completed_count < submitted_count and winning_resp == null) {
             const now = timer.nowMs();
             const elapsed = now - start_time;
             if (elapsed >= @as(i64, @intCast(timeout_ms))) break;
             const remaining_ms = @as(u64, @intCast(@as(i64, @intCast(timeout_ms)) - elapsed));
 
-            var pfd = [_]std.posix.pollfd{
-                .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            var pfd = [_]os_compat.posix.pollfd{
+                .{ .fd = wake_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
             };
 
-            const poll_res = std.posix.poll(&pfd, @intCast(@min(remaining_ms, std.math.maxInt(i32)))) catch |err| {
+            const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(remaining_ms, std.math.maxInt(i32)))) catch |err| {
                 if (err == error.Interrupted) continue;
                 break;
             };
             if (poll_res == 0) break;
 
             var drain_buf: [8]u8 = undefined;
-            _ = std.posix.system.read(wake_fd, &drain_buf, 8);
+            _ = os_compat.posix.system.read(wake_fd, &drain_buf, 8);
 
             shared.mutex.lock();
             for (0..total_workers) |i| {
-                if (shared.results[i].done and threads[i] != null) {
-                    if (threads[i]) |t| {
-                        t.join();
-                        threads[i] = null;
-                        completed_count += 1;
-                    }
+                if (shared.results[i].done and !shared.results[i].consumed) {
+                    shared.results[i].consumed = true;
+                    completed_count += 1;
 
                     if (shared.results[i].resp) |resp| {
-                        const target = targets[i % targets.len];
-                        var key_buf: [256]u8 = undefined;
-                        const up_key = target.format(&key_buf) catch "unknown";
-
                         if (UpstreamProtocol.isGoodResponse(resp)) {
-                            if (record_rtt) {
-                                self.rtt_tracker.recordSuccess(up_key, shared.results[i].elapsed_ms) catch {};
-                            }
                             winning_resp = resp;
+                            winning_rtt_ms = shared.results[i].elapsed_ms;
                             shared.results[i].resp = null;
                             break;
                         } else if (UpstreamProtocol.isAcceptableResponse(resp)) {
-                            if (record_rtt) {
-                                self.rtt_tracker.recordFailure(up_key) catch {};
-                            }
                             if (fallback_resp == null) {
                                 fallback_resp = resp;
                                 shared.results[i].resp = null;
@@ -643,9 +990,6 @@ pub const UpstreamPoolManager = struct {
                                 shared.results[i].resp = null;
                             }
                         } else {
-                            if (record_rtt) {
-                                self.rtt_tracker.recordFailure(up_key) catch {};
-                            }
                             self.allocator.free(resp);
                             shared.results[i].resp = null;
                         }
@@ -656,17 +1000,22 @@ pub const UpstreamPoolManager = struct {
         }
 
         shared.mutex.lock();
+        if (winning_resp == null and record_rtt) {
+            for (0..targets.len) |t_idx| {
+                if (shared.target_submitted[t_idx] and !shared.target_rtt_recorded[t_idx]) {
+                    var key_buf: [512]u8 = undefined;
+                    if (targets[t_idx].format(&key_buf)) |up_key| {
+                        self.rtt_tracker.recordFailure(up_key) catch {};
+                    } else |_| {}
+                    shared.target_rtt_recorded[t_idx] = true;
+                }
+            }
+        }
         shared.main_done.store(true, .release);
         shared.mutex.unlock();
 
-        for (0..total_workers) |i| {
-            if (threads[i]) |t| {
-                t.detach();
-                threads[i] = null;
-            }
-        }
-
         if (winning_resp) |win| {
+            if (out_winning_rtt_ms) |p| p.* = winning_rtt_ms;
             if (fallback_resp) |fb| self.allocator.free(fb);
             shared.release();
             return win;
@@ -694,6 +1043,18 @@ pub const UpstreamPoolManager = struct {
         is_udp: bool,
         timeout_ms: u64,
     ) !?[]u8 {
+        return self.resolveSingleUpstreamMeasured(query, up, is_udp, timeout_ms, null);
+    }
+
+    /// Resolve query over a single upstream endpoint and optionally report pure exchange RTT in ms.
+    pub fn resolveSingleUpstreamMeasured(
+        self: *UpstreamPoolManager,
+        query: []const u8,
+        up: UpstreamProtocol,
+        is_udp: bool,
+        timeout_ms: u64,
+        out_exchange_rtt_ms: ?*u32,
+    ) !?[]u8 {
         try checkProtocolEnabled(up);
 
         var up_opts = up.options();
@@ -701,7 +1062,7 @@ pub const UpstreamPoolManager = struct {
         const effective_mark = per_up_mark orelse self.out_mark;
         up_opts.mark = effective_mark;
 
-        if (!up_opts.cert_verify) {
+        if (!up_opts.cert_verify_set) {
             up_opts.cert_verify = self.options.cert_verify;
         }
         if (up_opts.ca_certs == null) {
@@ -714,67 +1075,51 @@ pub const UpstreamPoolManager = struct {
         const resp_opt: ?[]u8 = switch (up) {
             .udp => |u| blk: {
                 const mux = self.selectMuxForMark(u.addr == .ip6, per_up_mark);
-                break :blk try transport.resolveViaUdp(query, u.addr, mux, effective_mark, timeout_ms, self.allocator);
+                const t0 = timer.nowMs();
+                const r = try transport.resolveViaUdp(query, u.addr, mux, effective_mark, timeout_ms, self.allocator);
+                if (r != null) {
+                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - t0));
+                }
+                break :blk r;
             },
-            .tcp => |t| try transport.resolveViaTcp(query, t.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator),
+            .tcp => |t| try transport.resolveViaTcpMeasured(query, t.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator, out_exchange_rtt_ms),
             .udp_and_tcp => |ut| blk: {
                 if (is_udp) {
                     const mux = self.selectMuxForMark(ut.addr == .ip6, per_up_mark);
+                    const t0 = timer.nowMs();
                     const udp_res = try transport.resolveViaUdp(query, ut.addr, mux, effective_mark, timeout_ms, self.allocator);
                     if (udp_res) |resp| {
                         if (UpstreamProtocol.isTruncated(resp)) {
                             self.allocator.free(resp);
-                            break :blk try transport.resolveViaTcp(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator);
+                            break :blk try transport.resolveViaTcpMeasured(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator, out_exchange_rtt_ms);
                         }
+                        if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - t0));
                         break :blk resp;
                     }
                     break :blk null;
                 } else {
-                    break :blk try transport.resolveViaTcp(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator);
+                    break :blk try transport.resolveViaTcpMeasured(query, ut.addr, self.conn_pool, effective_mark, timeout_ms, self.allocator, out_exchange_rtt_ms);
                 }
             },
             .dot => |d| blk: {
+                if (!build_options.enable_tls) return error.TlsDisabled;
                 const target_addr = d.addr orelse (try self.resolveHostname(d.hostname, d.port, up_opts.bootstrap)) orelse return null;
-                break :blk try self.dot_pool.resolve(self.allocator, query, target_addr, d.hostname, up_opts, timeout_ms);
+                break :blk try self.dot_pool.resolveMeasured(self.allocator, query, target_addr, d.hostname, up_opts, timeout_ms, out_exchange_rtt_ms);
             },
-            .doh => |h| blk: {
-                var resolved_ip_opt: ?net.IpAddress = null;
-                if (std.Uri.parse(h.url)) |uri| {
-                    if (uri.host) |h_comp| {
-                        const host_str = switch (h_comp) {
-                            .raw => |r| r,
-                            .percent_encoded => |p| p,
-                        };
-                        const is_https = std.mem.startsWith(u8, h.url, "https://");
-                        const default_p: u16 = if (is_https) transport.DEFAULT_DOH_PORT else transport.DEFAULT_HTTP_PORT;
-                        const port_num: u16 = uri.port orelse default_p;
-                        resolved_ip_opt = self.resolveHostname(host_str, port_num, up_opts.bootstrap) catch null;
-                    }
-                } else |_| {}
-                break :blk try self.doh_pool.resolveWithIp(self.allocator, h.url, resolved_ip_opt, query, up_opts, timeout_ms);
-            },
+            .doh => |h| try self.doh_pool.resolveWithIpMeasured(self.allocator, h.url, null, query, up_opts, timeout_ms, out_exchange_rtt_ms),
             .doq => |q| blk: {
+                if (!enable_upstream_quic) return error.QuicDisabled;
                 const target_addr = q.addr orelse (try self.resolveHostname(q.hostname, q.port, up_opts.bootstrap)) orelse return null;
                 if (self.quic_pool) |qp| {
-                    break :blk try qp.resolveDoq(self.allocator, query, target_addr, q.hostname, up_opts, timeout_ms);
+                    break :blk try qp.resolveDoqMeasured(self.allocator, query, target_addr, q.hostname, up_opts, timeout_ms, out_exchange_rtt_ms);
                 } else {
                     break :blk try quic_client.resolveViaDoq(self.allocator, query, target_addr, q.hostname, up_opts, timeout_ms);
                 }
             },
             .doh_h3 => |h3| blk: {
-                var resolved_ip_opt: ?net.IpAddress = null;
-                if (std.Uri.parse(h3.url)) |uri| {
-                    if (uri.host) |h_comp| {
-                        const host_str = switch (h_comp) {
-                            .raw => |r| r,
-                            .percent_encoded => |p| p,
-                        };
-                        const port_num: u16 = uri.port orelse 443;
-                        resolved_ip_opt = self.resolveHostname(host_str, port_num, up_opts.bootstrap) catch null;
-                    }
-                } else |_| {}
+                if (!enable_upstream_quic) return error.QuicDisabled;
                 if (self.quic_pool) |qp| {
-                    break :blk try qp.resolveDoh3(self.allocator, query, h3.url, resolved_ip_opt, up_opts, timeout_ms);
+                    break :blk try qp.resolveDoh3Measured(self.allocator, query, h3.url, null, up_opts, timeout_ms, out_exchange_rtt_ms);
                 } else {
                     break :blk try quic_client.resolveViaDoh3(self.allocator, query, h3.url, up_opts, timeout_ms);
                 }
@@ -789,6 +1134,25 @@ pub const UpstreamPoolManager = struct {
             return resp;
         }
         return null;
+    }
+
+    fn cacheBootstrapResponse(
+        dns_cache: ?*cache_mod.DnsCache,
+        resp: []u8,
+        lower_domain: []const u8,
+        qtype: u16,
+    ) void {
+        const c = dns_cache orelse return;
+        if (UpstreamProtocol.isTruncated(resp)) return;
+
+        const min_ttl_clamp = @max(c.min_ttl orelse 0, 60);
+        const max_ttl_clamp = c.max_ttl orelse std.math.maxInt(u32);
+        dns.builder.normalizeTtlInPlace(resp, min_ttl_clamp, max_ttl_clamp);
+        const ttl = @max(dns.parser.getMinTtl(resp), 60);
+        var kbuf: [260]u8 = undefined;
+        if (std.fmt.bufPrint(&kbuf, "{s}:{d}", .{ lower_domain, qtype })) |key| {
+            c.insert(key, resp, ttl) catch {};
+        } else |_| {}
     }
 
     fn pickRandomIpFromResponse(resp: []const u8, port: u16, seed: u64) ?net.IpAddress {
@@ -857,8 +1221,14 @@ pub const UpstreamPoolManager = struct {
         const domain_clean = std.mem.trimEnd(u8, host_only, ".");
         if (domain_clean.len == 0) return null;
 
+        const hosts_ptr, const cache_ptr = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk .{ self.hosts_inst, self.dns_cache };
+        };
+
         // 2. Check hosts_inst
-        if (self.hosts_inst) |h| {
+        if (hosts_ptr) |h| {
             var ips: [4]@import("../hosts.zig").IpAddr = undefined;
             const n_v4 = h.getIps(domain_clean, 1, &ips);
             if (n_v4 > 0) {
@@ -878,100 +1248,123 @@ pub const UpstreamPoolManager = struct {
 
         const rand_seed: u64 = @as(u64, @bitCast(timer.nowMs())) ^ @as(u64, @intFromPtr(&domain_clean));
 
+        var lower_buf: [256]u8 = undefined;
+        const lower_len = @min(domain_clean.len, lower_buf.len);
+        for (domain_clean[0..lower_len], 0..) |c, i| {
+            lower_buf[i] = std.ascii.toLower(c);
+        }
+        const lower_domain = lower_buf[0..lower_len];
+
         // 3. Check dns_cache
-        if (self.dns_cache) |c| {
+        var stale_fallback_ip: ?net.IpAddress = null;
+        if (cache_ptr) |c| {
             var key_buf: [260]u8 = undefined;
-            if (std.fmt.bufPrint(&key_buf, "{s}:1", .{domain_clean})) |key| {
+            if (std.fmt.bufPrint(&key_buf, "{s}:1", .{lower_domain})) |key| {
                 if (try c.getCloned(self.allocator, key)) |cached| {
                     defer cached.deinit(self.allocator);
                     if (pickRandomIpFromResponse(cached.dataSlice(), effective_port, rand_seed)) |resolved| {
-                        return resolved;
+                        if (cached == .stale) {
+                            stale_fallback_ip = resolved;
+                        } else {
+                            return resolved;
+                        }
                     }
                 }
             } else |_| {}
 
-            if (std.fmt.bufPrint(&key_buf, "{s}:28", .{domain_clean})) |key| {
+            if (std.fmt.bufPrint(&key_buf, "{s}:28", .{lower_domain})) |key| {
                 if (try c.getCloned(self.allocator, key)) |cached| {
                     defer cached.deinit(self.allocator);
                     if (pickRandomIpFromResponse(cached.dataSlice(), effective_port, rand_seed)) |resolved| {
-                        return resolved;
+                        if (cached == .stale) {
+                            if (stale_fallback_ip == null) stale_fallback_ip = resolved;
+                        } else {
+                            return resolved;
+                        }
                     }
                 }
             } else |_| {}
         }
 
-        // 4. Collect thread-safe plain UDP/TCP bootstrap/fallback targets
-        var targets_list: std.ArrayList(UpstreamProtocol) = .empty;
-        defer targets_list.deinit(self.allocator);
+        // 4. Collect thread-safe plain UDP/TCP bootstrap/fallback targets on stack (zero heap)
+        var targets_buf: [16]UpstreamProtocol = undefined;
+        var targets_len: usize = 0;
         var use_all_mode = false;
 
         if (bootstrap) |bs| {
             if (transport.parseUpstream(bs)) |parsed_bs| {
                 if (isPlainDnsProtocol(parsed_bs)) {
-                    try targets_list.append(self.allocator, parsed_bs);
+                    targets_buf[0] = parsed_bs;
+                    targets_len = 1;
                 }
             }
         }
-        if (targets_list.items.len == 0) {
+        if (targets_len == 0) {
             self.lock.lock();
+            defer self.lock.unlock();
             use_all_mode = self.fallback_all_mode;
             for (self.fallback_upstreams.items) |fb| {
-                if (isPlainDnsProtocol(fb)) {
-                    try targets_list.append(self.allocator, fb);
+                if (isPlainDnsProtocol(fb) and targets_len < targets_buf.len) {
+                    targets_buf[targets_len] = fb;
+                    targets_len += 1;
                 }
             }
-            self.lock.unlock();
         }
 
-        if (targets_list.items.len == 0) return null;
+        if (targets_len == 0) return stale_fallback_ip;
+        const targets_slice = targets_buf[0..targets_len];
 
-        if (!use_all_mode and targets_list.items.len > 1) {
-            var prng = std.Random.DefaultPrng.init(rand_seed);
-            prng.random().shuffle(UpstreamProtocol, targets_list.items);
-        }
-
+        const bootstrap_timeout_ms: u64 = @max(self.options.timeout_ms, 2000);
         var q_buf: [512]u8 = undefined;
         const rand_id: u16 = @truncate(rand_seed);
         const query_types = [_]u16{ 1, 28 }; // A, then AAAA
 
         for (query_types) |qtype| {
+            if (!use_all_mode and targets_slice.len > 1) {
+                var prng = std.Random.DefaultPrng.init(rand_seed ^ qtype);
+                self.rtt_tracker.sortByRttWithBuf(UpstreamProtocol, targets_slice, formatProtocolKey, prng.random());
+            }
+
             const txid: u16 = if (qtype == 1) rand_id else rand_id +% 1;
             const q_pkt = dns.builder.buildQuery(domain_clean, qtype, txid, &q_buf) orelse continue;
 
-            if (use_all_mode and targets_list.items.len > 1) {
-                if (self.resolveAllModeInner(q_pkt, targets_list.items, true, 2000, false) catch null) |resp| {
+            if (use_all_mode and targets_slice.len > 1) {
+                if (self.resolveAllModeInner(q_pkt, targets_slice, true, bootstrap_timeout_ms, true, null) catch null) |resp| {
                     defer self.allocator.free(resp);
                     if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
-                        const ttl = @max(dns.parser.getMinTtl(resp), 60);
-                        if (self.dns_cache) |c| {
-                            var kbuf: [260]u8 = undefined;
-                            if (std.fmt.bufPrint(&kbuf, "{s}:{d}", .{ domain_clean, qtype })) |key| {
-                                c.insert(key, resp, ttl) catch {};
-                            } else |_| {}
-                        }
+                        cacheBootstrapResponse(cache_ptr, resp, lower_domain, qtype);
                         return resolved_ip;
                     }
                 }
             } else {
-                for (targets_list.items) |target| {
-                    if (self.resolveSingleUpstream(q_pkt, target, true, 2000) catch null) |resp| {
+                for (targets_slice) |target| {
+                    var key_buf: [512]u8 = undefined;
+                    const up_key = target.format(&key_buf) catch "unknown";
+                    var measured_rtt: u32 = 0;
+                    const start = timer.nowMs();
+                    if (self.resolveSingleUpstreamMeasured(q_pkt, target, true, bootstrap_timeout_ms, &measured_rtt) catch null) |resp| {
                         defer self.allocator.free(resp);
                         if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
-                            const ttl = @max(dns.parser.getMinTtl(resp), 60);
-                            if (self.dns_cache) |c| {
-                                var kbuf: [260]u8 = undefined;
-                                if (std.fmt.bufPrint(&kbuf, "{s}:{d}", .{ domain_clean, qtype })) |key| {
-                                    c.insert(key, resp, ttl) catch {};
-                                } else |_| {}
-                            }
+                            const elapsed = if (measured_rtt > 0) measured_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
+                            self.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
+                            cacheBootstrapResponse(cache_ptr, resp, lower_domain, qtype);
                             return resolved_ip;
+                        } else if (UpstreamProtocol.isGoodResponse(resp)) {
+                            const elapsed = if (measured_rtt > 0) measured_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
+                            self.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
+                            // Valid NODATA / NXDOMAIN for this qtype; proceed immediately to next qtype without querying remaining fallback servers
+                            break;
+                        } else if (!UpstreamProtocol.isTruncated(resp)) {
+                            self.rtt_tracker.recordFailure(up_key) catch {};
                         }
+                    } else {
+                        self.rtt_tracker.recordFailure(up_key) catch {};
                     }
                 }
             }
         }
 
-        return null;
+        return stale_fallback_ip;
     }
 
     /// Prune idle or dead connections across TCP, DoH, DoT, and QUIC pools.
@@ -1033,7 +1426,7 @@ test "pool: feature guards reject disabled TLS/QUIC and non-UDP/TCP fallback" {
         try std.testing.expectError(error.TlsDisabled, mgr.addGroupUpstream(Tag.Direct, dot_up));
         try std.testing.expectError(error.TlsDisabled, mgr.addGroupUpstream(Tag.Direct, doh_up));
     }
-    if (!build_options.enable_quic) {
+    if (!enable_upstream_quic) {
         try std.testing.expectError(error.QuicDisabled, mgr.addGroupUpstream(Tag.Direct, doq_up));
         try std.testing.expectError(error.QuicDisabled, mgr.addGroupUpstream(Tag.Direct, h3_up));
     }
@@ -1042,38 +1435,38 @@ test "pool: feature guards reject disabled TLS/QUIC and non-UDP/TCP fallback" {
 test "pool: sequential resolution with loopback mock" {
     const allocator = std.testing.allocator;
 
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    _ = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    _ = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const Responder = struct {
-        fn run(fd: std.posix.system.fd_t) void {
+        fn run(fd: os_compat.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
             var client_sa: utils.SockAddr = undefined;
-            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            var client_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-            const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
-            if (std.posix.errno(n) != .SUCCESS) return;
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+            if (os_compat.posix.errno(n) != .SUCCESS) return;
 
             if (n >= 12) {
                 buf[2] |= 0x80;
                 buf[3] = 0x80; // NOERROR, RA=1
             }
-            _ = std.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
+            _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
         }
     };
     const s_thread = try std.Thread.spawn(.{}, Responder.run, .{server_fd});
@@ -1098,35 +1491,35 @@ test "pool: sequential resolution with loopback mock" {
 test "pool: all-mode racing with mock responders" {
     const allocator = std.testing.allocator;
 
-    const s1_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    const fd1: std.posix.system.fd_t = @intCast(s1_rc);
-    defer _ = std.posix.system.close(fd1);
+    const s1_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    const fd1: os_compat.posix.system.fd_t = @intCast(s1_rc);
+    defer _ = os_compat.posix.system.close(fd1);
 
-    var sa1 = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa1 = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    _ = std.posix.system.bind(fd1, @as(*std.posix.sockaddr, @ptrCast(&sa1)), @sizeOf(std.posix.sockaddr.in));
-    var bound1: std.posix.sockaddr.in = undefined;
-    var len1: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(fd1, @as(*std.posix.sockaddr, @ptrCast(&bound1)), &len1);
+    _ = os_compat.posix.system.bind(fd1, @as(*os_compat.posix.sockaddr, @ptrCast(&sa1)), @sizeOf(os_compat.posix.sockaddr.in));
+    var bound1: os_compat.posix.sockaddr.in = undefined;
+    var len1: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(fd1, @as(*os_compat.posix.sockaddr, @ptrCast(&bound1)), &len1);
     const port1 = std.mem.bigToNative(u16, bound1.port);
 
     const FastResp = struct {
-        fn run(fd: std.posix.system.fd_t) void {
+        fn run(fd: os_compat.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
             var client_sa: utils.SockAddr = undefined;
-            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            var client_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-            const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
-            if (std.posix.errno(n) != .SUCCESS) return;
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+            if (os_compat.posix.errno(n) != .SUCCESS) return;
 
             if (n >= 12) {
                 buf[2] |= 0x80;
                 buf[3] = 0x80;
             }
-            _ = std.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
+            _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
         }
     };
     const t1 = try std.Thread.spawn(.{}, FastResp.run, .{fd1});
@@ -1159,37 +1552,37 @@ test "pool: all-mode racing with mock responders" {
 test "pool: repeat_times dispatches duplicate queries for loss resilience" {
     const allocator = std.testing.allocator;
 
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    const fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    const fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    _ = std.posix.system.bind(fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    var bound: std.posix.sockaddr.in = undefined;
-    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(fd, @as(*std.posix.sockaddr, @ptrCast(&bound)), &len);
+    _ = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    var bound: os_compat.posix.sockaddr.in = undefined;
+    var len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound)), &len);
     const port = std.mem.bigToNative(u16, bound.port);
 
     const DupReceiver = struct {
-        fn run(listen_fd: std.posix.system.fd_t) void {
+        fn run(listen_fd: os_compat.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
             var client_sa: utils.SockAddr = undefined;
-            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            var client_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
             var count: usize = 0;
             while (count < 2) {
-                const n = std.posix.system.recvfrom(listen_fd, &buf, buf.len, 0, &client_sa.any, &client_len);
-                if (std.posix.errno(n) != .SUCCESS) break;
+                const n = os_compat.posix.system.recvfrom(listen_fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+                if (os_compat.posix.errno(n) != .SUCCESS) break;
                 count += 1;
                 if (n >= 12) {
                     buf[2] |= 0x80;
                     buf[3] = 0x80;
                 }
-                _ = std.posix.system.sendto(listen_fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
+                _ = os_compat.posix.system.sendto(listen_fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
             }
         }
     };
@@ -1228,27 +1621,27 @@ test "pool: resolveHostname resolves IP literal and fallback DNS without getaddr
     try std.testing.expect(no_fb == null);
 
     // 3. Configure mock loopback fallback UDP DNS server answering dns.example -> 93.184.216.34 (TTL=10, clamped to 60)
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    const fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(fd);
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    const fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(fd);
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    _ = std.posix.system.bind(fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    var bound: std.posix.sockaddr.in = undefined;
-    var blen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(fd, @as(*std.posix.sockaddr, @ptrCast(&bound)), &blen);
+    _ = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    var bound: os_compat.posix.sockaddr.in = undefined;
+    var blen: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound)), &blen);
     const fb_port = std.mem.bigToNative(u16, bound.port);
 
     const FallbackMock = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
+        fn run(lfd: os_compat.posix.system.fd_t) void {
             var qbuf: [512]u8 = undefined;
             var csa: utils.SockAddr = undefined;
-            var clen: std.posix.socklen_t = @sizeOf(utils.SockAddr);
-            const n = std.posix.system.recvfrom(lfd, &qbuf, qbuf.len, 0, &csa.any, &clen);
-            if (std.posix.errno(n) != .SUCCESS or n < 12) return;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(lfd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
             const qlen: usize = @intCast(n);
 
             var rbuf: [512]u8 = undefined;
@@ -1269,7 +1662,7 @@ test "pool: resolveHostname resolves IP literal and fallback DNS without getaddr
                 216,  34,
             };
             @memcpy(rbuf[qlen .. qlen + ans.len], &ans);
-            _ = std.posix.system.sendto(lfd, &rbuf, qlen + ans.len, 0, &csa.any, clen);
+            _ = os_compat.posix.system.sendto(lfd, &rbuf, qlen + ans.len, 0, &csa.any, clen);
         }
     };
     const fb_thread = try std.Thread.spawn(.{}, FallbackMock.run, .{fd});
@@ -1328,36 +1721,36 @@ test "pool: resolveHostname uses hosts_inst and dns_cache" {
 test "pool: resolveSingle dispatches to DoH upstream" {
     const allocator = std.testing.allocator;
 
-    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
-    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(listen_fd);
+    const sock_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(listen_fd, 5);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(listen_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const port = std.mem.bigToNative(u16, bound_sa.port);
 
     const MockDoh = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
-            const client_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(client_rc) != .SUCCESS) return;
-            const cfd: std.posix.system.fd_t = @intCast(client_rc);
-            defer _ = std.posix.system.close(cfd);
+        fn run(lfd: os_compat.posix.system.fd_t) void {
+            const client_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(client_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(client_rc);
+            defer _ = os_compat.posix.system.close(cfd);
 
             var req_buf: [1024]u8 = undefined;
-            const n_read = std.posix.system.read(cfd, &req_buf, req_buf.len);
+            const n_read = os_compat.posix.system.read(cfd, &req_buf, req_buf.len);
             if (n_read <= 0) return;
 
             const req = req_buf[0..@intCast(n_read)];
@@ -1365,7 +1758,7 @@ test "pool: resolveSingle dispatches to DoH upstream" {
             if (std.mem.indexOf(u8, req, "application/dns-message") == null) return;
 
             const http_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\x42\x42\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00";
-            _ = std.posix.system.write(cfd, http_resp, http_resp.len);
+            _ = os_compat.posix.system.write(cfd, http_resp, http_resp.len);
         }
     };
 
@@ -1411,4 +1804,370 @@ test "pool: UpstreamPoolManager init, pruneIdle, and clean deinit" {
     const pruned = mgr.pruneIdle();
     try std.testing.expectEqual(@as(usize, 0), pruned);
     try std.testing.expect(mgr.conn_pool.max_conns_per_upstream == 4);
+}
+
+fn bindLoopbackUdpSocket() !struct { fd: os_compat.posix.system.fd_t, port: u16 } {
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    if (os_compat.posix.errno(s_rc) != .SUCCESS) return error.SocketCreateFailed;
+    const fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    errdefer _ = os_compat.posix.system.close(fd);
+
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    const b_rc = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    if (os_compat.posix.errno(b_rc) != .SUCCESS) return error.SocketBindFailed;
+
+    var bound: os_compat.posix.sockaddr.in = undefined;
+    var blen: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound)), &blen);
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+}
+
+fn waitForRaceThreads(mgr: *UpstreamPoolManager) void {
+    var wait_iters: usize = 0;
+    while (mgr.active_race_threads.load(.acquire) > 0 and wait_iters < 500) : (wait_iters += 1) {
+        const req = os_compat.posix.timespec{ .sec = 0, .nsec = 2_000_000 };
+        _ = os_compat.posix.system.nanosleep(&req, null);
+    }
+}
+
+test "pool: all_mode updates RTT for both 1st and 2nd finishers" {
+    const allocator = std.testing.allocator;
+
+    const s1 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s1.fd);
+    const s2 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s2.fd);
+
+    const DelayedResponder = struct {
+        fn run(fd: os_compat.posix.system.fd_t, delay_ms: u64) void {
+            var buf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            if (delay_ms > 0) {
+                const req = os_compat.posix.timespec{
+                    .sec = @intCast(delay_ms / 1000),
+                    .nsec = @intCast((delay_ms % 1000) * 1_000_000),
+                };
+                _ = os_compat.posix.system.nanosleep(&req, null);
+            }
+            buf[2] |= 0x80;
+            buf[3] = 0x80;
+            _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &csa.any, clen);
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, DelayedResponder.run, .{ s1.fd, 0 });
+    defer t1.join();
+    const t2 = try std.Thread.spawn(.{}, DelayedResponder.run, .{ s2.fd, 35 });
+    defer t2.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 500 });
+    defer mgr.deinit();
+
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const up1 = transport.parseUpstream(try std.fmt.bufPrint(&b1, "127.0.0.1:{d}", .{s1.port})).?;
+    const up2 = transport.parseUpstream(try std.fmt.bufPrint(&b2, "127.0.0.1:{d}", .{s2.port})).?;
+    try mgr.addGroupUpstream(Tag.Direct, up1);
+    try mgr.addGroupUpstream(Tag.Direct, up2);
+    mgr.setGroupAllMode(Tag.Direct, true);
+
+    var k1_buf: [128]u8 = undefined;
+    var k2_buf: [128]u8 = undefined;
+    const k1 = try up1.format(&k1_buf);
+    const k2 = try up2.format(&k2_buf);
+
+    // Pre-penalize both upstreams so recovery is clearly observable for both 1st and 2nd finishers
+    try mgr.rtt_tracker.recordFailure(k1);
+    try mgr.rtt_tracker.recordFailure(k2);
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k1));
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k2));
+
+    const query = [_]u8{ 0x11, 0x22, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const resp = try mgr.resolve(&query, Tag.Direct, true);
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
+
+    waitForRaceThreads(mgr);
+    try std.testing.expect(mgr.rtt_tracker.getRtt(k1) < 600);
+    try std.testing.expect(mgr.rtt_tracker.getRtt(k2) < 600);
+}
+
+test "pool: all_mode records failure on timeout for spawned targets" {
+    const allocator = std.testing.allocator;
+
+    const s1 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s1.fd);
+    const s2 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s2.fd);
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 50 });
+    defer mgr.deinit();
+
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const up1 = transport.parseUpstream(try std.fmt.bufPrint(&b1, "127.0.0.1:{d}", .{s1.port})).?;
+    const up2 = transport.parseUpstream(try std.fmt.bufPrint(&b2, "127.0.0.1:{d}", .{s2.port})).?;
+    try mgr.addGroupUpstream(Tag.Direct, up1);
+    try mgr.addGroupUpstream(Tag.Direct, up2);
+    mgr.setGroupAllMode(Tag.Direct, true);
+
+    var k1_buf: [128]u8 = undefined;
+    var k2_buf: [128]u8 = undefined;
+    const k1 = try up1.format(&k1_buf);
+    const k2 = try up2.format(&k2_buf);
+
+    const query = [_]u8{ 0x33, 0x44, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const resp = try mgr.resolve(&query, Tag.Direct, true);
+    try std.testing.expect(resp == null);
+
+    // Timed-out upstreams must be penalized immediately and not double-penalized when workers exit
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k1));
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k2));
+
+    waitForRaceThreads(mgr);
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k1));
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k2));
+}
+
+test "pool: all_mode repeat_times > 1 deduplicates RTT updates on success and timeout" {
+    const allocator = std.testing.allocator;
+
+    const s_ok = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_ok.fd);
+    const s_silent = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_silent.fd);
+
+    const MultiResponder = struct {
+        fn run(fd: os_compat.posix.system.fd_t) void {
+            const deadline = timer.nowMs() + 150;
+            while (timer.nowMs() < deadline) {
+                var pfd = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                };
+                const pr = os_compat.posix.poll(&pfd, 20) catch break;
+                if (pr <= 0) continue;
+                var buf: [512]u8 = undefined;
+                var csa: utils.SockAddr = undefined;
+                var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+                const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &csa.any, &clen);
+                if (os_compat.posix.errno(n) == .SUCCESS and n >= 12) {
+                    buf[2] |= 0x80;
+                    buf[3] = 0x80;
+                    _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &csa.any, clen);
+                }
+            }
+        }
+    };
+
+    const t_ok = try std.Thread.spawn(.{}, MultiResponder.run, .{s_ok.fd});
+    defer t_ok.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{
+        .repeat_times = 3,
+        .timeout_ms = 60,
+    });
+    defer mgr.deinit();
+
+    var b_ok: [64]u8 = undefined;
+    var b_si: [64]u8 = undefined;
+    const up_ok = transport.parseUpstream(try std.fmt.bufPrint(&b_ok, "127.0.0.1:{d}", .{s_ok.port})).?;
+    const up_si = transport.parseUpstream(try std.fmt.bufPrint(&b_si, "127.0.0.1:{d}", .{s_silent.port})).?;
+    try mgr.addGroupUpstream(Tag.Direct, up_ok);
+    try mgr.addGroupUpstream(Tag.Direct, up_si);
+    mgr.setGroupAllMode(Tag.Direct, true);
+
+    var k_ok_buf: [128]u8 = undefined;
+    var k_si_buf: [128]u8 = undefined;
+    const k_ok = try up_ok.format(&k_ok_buf);
+    const k_si = try up_si.format(&k_si_buf);
+
+    // Pre-penalize s_ok once (1010ms): a single fast recovery produces ~404ms,
+    // whereas 2 or 3 duplicate updates would drop it below 350ms.
+    try mgr.rtt_tracker.recordFailure(k_ok);
+
+    const query = [_]u8{ 0x55, 0x66, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const resp = try mgr.resolve(&query, Tag.Direct, true);
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
+
+    waitForRaceThreads(mgr);
+    const rtt_ok = mgr.rtt_tracker.getRtt(k_ok);
+    try std.testing.expect(rtt_ok >= 380 and rtt_ok <= 460);
+    // Silent upstream penalized once (1010), not 3 times (3010)
+    try std.testing.expectEqual(@as(u32, 1010), mgr.rtt_tracker.getRtt(k_si));
+}
+
+test "pool: resolveHostname sequential fallback sorts by RTT and records RTT" {
+    const allocator = std.testing.allocator;
+
+    const s_bad = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_bad.fd);
+    const s_good = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_good.fd);
+
+    const MockServers = struct {
+        fn runServfail(fd: os_compat.posix.system.fd_t) void {
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            qbuf[2] = 0x81;
+            qbuf[3] = 0x82; // SERVFAIL
+            _ = os_compat.posix.system.sendto(fd, &qbuf, @intCast(n), 0, &csa.any, clen);
+        }
+
+        fn runSuccess(fd: os_compat.posix.system.fd_t) void {
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            // Answer two sequential resolveHostname calls
+            for (0..2) |_| {
+                const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+                if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+                const qlen: usize = @intCast(n);
+                var rbuf: [512]u8 = undefined;
+                @memcpy(rbuf[0..qlen], qbuf[0..qlen]);
+                rbuf[2] = 0x81;
+                rbuf[3] = 0x80;
+                rbuf[6] = 0x00;
+                rbuf[7] = 0x01;
+                const ans = [_]u8{ 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34 };
+                @memcpy(rbuf[qlen .. qlen + ans.len], &ans);
+                _ = os_compat.posix.system.sendto(fd, &rbuf, qlen + ans.len, 0, &csa.any, clen);
+            }
+        }
+    };
+
+    const t_bad = try std.Thread.spawn(.{}, MockServers.runServfail, .{s_bad.fd});
+    defer t_bad.join();
+    const t_good = try std.Thread.spawn(.{}, MockServers.runSuccess, .{s_good.fd});
+    defer t_good.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 500 });
+    defer mgr.deinit();
+
+    var b_bad: [64]u8 = undefined;
+    var b_good: [64]u8 = undefined;
+    const up_bad = transport.parseUpstream(try std.fmt.bufPrint(&b_bad, "127.0.0.1:{d}", .{s_bad.port})).?;
+    const up_good = transport.parseUpstream(try std.fmt.bufPrint(&b_good, "127.0.0.1:{d}", .{s_good.port})).?;
+    try mgr.addFallbackUpstream(up_bad);
+    try mgr.addFallbackUpstream(up_good);
+
+    var k_bad_buf: [128]u8 = undefined;
+    var k_good_buf: [128]u8 = undefined;
+    const k_bad = try up_bad.format(&k_bad_buf);
+    const k_good = try up_good.format(&k_good_buf);
+
+    // Seed s_bad with slightly lower RTT than s_good so s_bad is deterministically tried first
+    try mgr.rtt_tracker.recordSuccess(k_bad, 5);
+    try mgr.rtt_tracker.recordSuccess(k_good, 25);
+
+    const ip1 = try mgr.resolveHostname("first.example", 853, null);
+    try std.testing.expect(ip1 != null);
+    try std.testing.expectEqual([4]u8{ 93, 184, 216, 34 }, ip1.?.ip4.bytes);
+
+    // s_bad returned SERVFAIL -> penalized; s_good succeeded -> RTT dropped
+    try std.testing.expect(mgr.rtt_tracker.getRtt(k_bad) > 500);
+    try std.testing.expect(mgr.rtt_tracker.getRtt(k_good) < 25);
+
+    // Second lookup must sort s_good first and succeed without touching s_bad
+    const ip2 = try mgr.resolveHostname("second.example", 853, null);
+    try std.testing.expect(ip2 != null);
+    try std.testing.expectEqual([4]u8{ 93, 184, 216, 34 }, ip2.?.ip4.bytes);
+}
+
+test "pool: TC=1 fallback is not penalized and fallback_all_mode records RTT" {
+    const allocator = std.testing.allocator;
+
+    const s_tc = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_tc.fd);
+
+    const TcResponder = struct {
+        fn run(fd: os_compat.posix.system.fd_t) void {
+            var buf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            buf[2] = 0x83; // QR=1, TC=1
+            buf[3] = 0x80; // NOERROR
+            _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &csa.any, clen);
+        }
+    };
+    const t_tc = try std.Thread.spawn(.{}, TcResponder.run, .{s_tc.fd});
+    defer t_tc.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 300 });
+    defer mgr.deinit();
+
+    var b_tc: [64]u8 = undefined;
+    const up_tc = transport.parseUpstream(try std.fmt.bufPrint(&b_tc, "udp://127.0.0.1:{d}", .{s_tc.port})).?;
+    try mgr.addGroupUpstream(Tag.Direct, up_tc);
+    var k_tc_buf: [128]u8 = undefined;
+    const k_tc = try up_tc.format(&k_tc_buf);
+
+    const q = [_]u8{ 0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const resp = try mgr.resolve(&q, Tag.Direct, true);
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expect(UpstreamProtocol.isTruncated(resp.?));
+    // TC=1 must NOT apply +1000ms failure penalty
+    try std.testing.expectEqual(rtt.DEFAULT_UNMEASURED_RTT_MS, mgr.rtt_tracker.getRtt(k_tc));
+
+    // Verify fallback_all_mode records RTT on success
+    const s_fb1 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_fb1.fd);
+    const s_fb2 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_fb2.fd);
+
+    const FbResponder = struct {
+        fn run(fd: os_compat.posix.system.fd_t) void {
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            const qlen: usize = @intCast(n);
+            var rbuf: [512]u8 = undefined;
+            @memcpy(rbuf[0..qlen], qbuf[0..qlen]);
+            rbuf[2] = 0x81;
+            rbuf[3] = 0x80;
+            rbuf[6] = 0x00;
+            rbuf[7] = 0x01;
+            const ans = [_]u8{ 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4 };
+            @memcpy(rbuf[qlen .. qlen + ans.len], &ans);
+            _ = os_compat.posix.system.sendto(fd, &rbuf, qlen + ans.len, 0, &csa.any, clen);
+        }
+    };
+    const t_fb1 = try std.Thread.spawn(.{}, FbResponder.run, .{s_fb1.fd});
+    defer t_fb1.join();
+
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const up_fb1 = transport.parseUpstream(try std.fmt.bufPrint(&b1, "127.0.0.1:{d}", .{s_fb1.port})).?;
+    const up_fb2 = transport.parseUpstream(try std.fmt.bufPrint(&b2, "127.0.0.1:{d}", .{s_fb2.port})).?;
+    try mgr.addFallbackUpstream(up_fb1);
+    try mgr.addFallbackUpstream(up_fb2);
+    mgr.setFallbackAllMode(true);
+
+    var k1_buf: [128]u8 = undefined;
+    const k1 = try up_fb1.format(&k1_buf);
+    try mgr.rtt_tracker.recordFailure(k1); // 1010ms
+
+    const resolved_ip = try mgr.resolveHostname("fb.example", 853, null);
+    try std.testing.expect(resolved_ip != null);
+    try std.testing.expectEqual([4]u8{ 1, 2, 3, 4 }, resolved_ip.?.ip4.bytes);
+    waitForRaceThreads(mgr);
+    // fallback_all_mode must have recorded success and recovered k1 below 600ms
+    try std.testing.expect(mgr.rtt_tracker.getRtt(k1) < 600);
 }

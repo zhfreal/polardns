@@ -4,6 +4,7 @@
 //! replacing destination files. Runs periodic background refresh timers per rule.
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const build_info = @import("build_info");
 const config = @import("config.zig");
 
@@ -17,9 +18,9 @@ pub fn getFileMtime(path: []const u8) ?i64 {
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
 
-    var sx: std.os.linux.Statx = undefined;
-    const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, &path_z, 0, .{ .MTIME = true }, &sx);
-    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    var sx: os_compat.linux.Statx = undefined;
+    const rc = os_compat.linux.statx(os_compat.linux.AT.FDCWD, &path_z, 0, .{ .MTIME = true }, &sx);
+    if (os_compat.linux.errno(rc) != .SUCCESS) return null;
     return sx.mtime.sec;
 }
 
@@ -33,12 +34,12 @@ pub fn makePath(path: []const u8) !void {
                 if (dir[i] == '/' and i > 0) {
                     @memcpy(sub[0..i], dir[0..i]);
                     sub[i] = 0;
-                    _ = std.os.linux.mkdir(&sub, 0o755);
+                    _ = os_compat.linux.mkdir(&sub, 0o755);
                 }
             }
             @memcpy(sub[0..dir.len], dir);
             sub[dir.len] = 0;
-            _ = std.os.linux.mkdir(&sub, 0o755);
+            _ = os_compat.linux.mkdir(&sub, 0o755);
         }
     }
 }
@@ -53,11 +54,11 @@ fn makePathAlloc(allocator: std.mem.Allocator, path: []const u8) !void {
             while (i < dir.len) : (i += 1) {
                 if (dir[i] == '/' and i > 0) {
                     sub[i] = 0;
-                    _ = std.os.linux.mkdir(sub.ptr, 0o755);
+                    _ = os_compat.linux.mkdir(sub.ptr, 0o755);
                     sub[i] = '/';
                 }
             }
-            _ = std.os.linux.mkdir(sub.ptr, 0o755);
+            _ = os_compat.linux.mkdir(sub.ptr, 0o755);
         }
     }
 }
@@ -67,7 +68,7 @@ pub fn removeFile(path: []const u8) void {
     if (path.len >= path_z.len) return;
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
-    _ = std.os.linux.unlink(&path_z);
+    _ = os_compat.linux.unlink(&path_z);
 }
 
 fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
@@ -82,7 +83,7 @@ fn removeFileAlloc(allocator: std.mem.Allocator, path: []const u8) void {
         return;
     };
     defer allocator.free(path_z);
-    _ = std.os.linux.unlink(path_z.ptr);
+    _ = os_compat.linux.unlink(path_z.ptr);
 }
 
 pub fn atomicRename(old_path: []const u8, new_path: []const u8) !void {
@@ -94,8 +95,8 @@ pub fn atomicRename(old_path: []const u8, new_path: []const u8) !void {
     @memcpy(new_z[0..new_path.len], new_path);
     new_z[new_path.len] = 0;
 
-    const rc = std.os.linux.rename(&old_z, &new_z);
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.RenameFailed;
+    const rc = os_compat.linux.rename(&old_z, &new_z);
+    if (os_compat.linux.errno(rc) != .SUCCESS) return error.RenameFailed;
 }
 
 fn atomicRenameAlloc(allocator: std.mem.Allocator, old_path: []const u8, new_path: []const u8) !void {
@@ -104,17 +105,17 @@ fn atomicRenameAlloc(allocator: std.mem.Allocator, old_path: []const u8, new_pat
     const new_z = try dupeZ(allocator, new_path);
     defer allocator.free(new_z);
 
-    const rc = std.os.linux.rename(old_z.ptr, new_z.ptr);
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.RenameFailed;
+    const rc = os_compat.linux.rename(old_z.ptr, new_z.ptr);
+    if (os_compat.linux.errno(rc) != .SUCCESS) return error.RenameFailed;
 }
 
 fn writeAllFd(fd: i32, data: []const u8) !void {
     var written: usize = 0;
     while (written < data.len) {
-        const rc = std.os.linux.write(fd, data[written..].ptr, data.len - written);
+        const rc = os_compat.linux.write(fd, data[written..].ptr, data.len - written);
         const signed: isize = @bitCast(rc);
         if (signed < 0) {
-            if (std.os.linux.errno(rc) == .INTR) continue;
+            if (os_compat.linux.errno(rc) == .INTR) continue;
             return error.WriteFailed;
         }
         if (signed == 0) return error.WriteFailed;
@@ -130,19 +131,19 @@ pub fn writeFileAtomic(tmp_path: []const u8, final_path: []const u8, data: []con
     @memcpy(path_z[0..tmp_path.len], tmp_path);
     path_z[tmp_path.len] = 0;
 
-    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.OpenFileFailed;
     const fd: i32 = @intCast(signed_res);
 
     writeAllFd(fd, data) catch |err| {
-        _ = std.os.linux.close(fd);
+        _ = os_compat.linux.close(fd);
         removeFile(tmp_path);
         return err;
     };
 
-    _ = std.os.linux.fsync(fd);
-    _ = std.os.linux.close(fd);
+    _ = os_compat.linux.fsync(fd);
+    _ = os_compat.linux.close(fd);
 
     try atomicRename(tmp_path, final_path);
 }
@@ -154,16 +155,22 @@ pub fn createEmptyFile(path: []const u8) !void {
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
 
-    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     const signed_res: isize = @bitCast(res);
     if (signed_res >= 0) {
-        _ = std.os.linux.close(@intCast(signed_res));
+        _ = os_compat.linux.close(@intCast(signed_res));
     }
 }
 
+const WatchdogSocket = std.posix.socket_t;
+
+const WinSock = if (os_compat.is_windows) struct {
+    extern "ws2_32" fn shutdown(s: std.posix.socket_t, how: c_int) callconv(.winapi) c_int;
+} else struct {};
+
 const TimeoutWatchdog = struct {
     mutex: std.atomic.Mutex = .unlocked,
-    fd: ?std.posix.socket_t = null,
+    fd: ?WatchdogSocket = null,
     ev_fd: i32 = -1,
     timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
@@ -175,35 +182,29 @@ const TimeoutWatchdog = struct {
         }
     }
 
-    fn arm(self: *TimeoutWatchdog, sock_fd: std.posix.socket_t, timeout_ms: u64) void {
+    fn arm(self: *TimeoutWatchdog, sock_fd: WatchdogSocket, timeout_ms: u64) void {
         if (timeout_ms == 0) return;
-        const ev_rc = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
-        if (std.os.linux.errno(ev_rc) != .SUCCESS) return;
+        const ev_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC);
+        if (os_compat.linux.errno(ev_rc) != .SUCCESS) return;
         self.ev_fd = @intCast(ev_rc);
         self.timeout_ms = timeout_ms;
         self.lock();
         self.fd = sock_fd;
         self.mutex.unlock();
 
-        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
-            _ = std.os.linux.close(self.ev_fd);
+        self.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, run, .{self}) catch {
+            _ = os_compat.linux.close(self.ev_fd);
             self.ev_fd = -1;
             return;
         };
     }
 
-    fn updateFd(self: *TimeoutWatchdog, sock_fd: std.posix.socket_t) void {
-        self.lock();
-        self.fd = sock_fd;
-        self.mutex.unlock();
-    }
-
     fn run(self: *TimeoutWatchdog) void {
-        var pfds = [_]std.os.linux.pollfd{
-            .{ .fd = self.ev_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
+        var pfds = [_]os_compat.linux.pollfd{
+            .{ .fd = self.ev_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
         };
         const ms: i32 = @intCast(@min(self.timeout_ms, @as(u64, std.math.maxInt(i32))));
-        const rc = std.os.linux.poll(&pfds, 1, ms);
+        const rc = os_compat.linux.poll(&pfds, 1, ms);
         const signed: isize = @bitCast(rc);
         if (signed == 0) {
             self.lock();
@@ -211,7 +212,11 @@ const TimeoutWatchdog = struct {
             self.mutex.unlock();
             if (target_fd) |sock_fd| {
                 self.timed_out.store(true, .release);
-                _ = std.posix.system.shutdown(sock_fd, std.posix.SHUT.RDWR);
+                if (comptime os_compat.is_windows) {
+                    _ = WinSock.shutdown(sock_fd, 2);
+                } else {
+                    _ = os_compat.posix.system.shutdown(sock_fd, os_compat.posix.SHUT.RDWR);
+                }
             }
         }
     }
@@ -223,14 +228,14 @@ const TimeoutWatchdog = struct {
 
         if (self.ev_fd >= 0) {
             const val: u64 = 1;
-            _ = std.os.linux.write(self.ev_fd, std.mem.asBytes(&val), @sizeOf(u64));
+            _ = os_compat.linux.write(self.ev_fd, std.mem.asBytes(&val), @sizeOf(u64));
         }
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
         if (self.ev_fd >= 0) {
-            _ = std.os.linux.close(self.ev_fd);
+            _ = os_compat.linux.close(self.ev_fd);
             self.ev_fd = -1;
         }
     }
@@ -270,38 +275,98 @@ pub fn fetchRuleWithOptions(
     timeout_ms: u64,
     max_bytes: usize,
 ) !void {
-    const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{
-        .redirect_behavior = @enumFromInt(3),
-        .headers = .{
-            .user_agent = .{ .override = user_agent },
-        },
-    });
-    defer req.deinit();
+    var current_uri = try std.Uri.parse(url);
+    const redirect_buffer = try allocator.alloc(u8, 8 * 1024);
+    defer allocator.free(redirect_buffer);
+    var aux_buf: []u8 = redirect_buffer;
+
+    const deadline_ms: i64 = if (timeout_ms > 0)
+        nowMonotonicMs() + @as(i64, @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(i64) / 2))))
+    else
+        0;
+
+    var req: std.http.Client.Request = undefined;
+    var req_active = false;
+    defer if (req_active) req.deinit();
 
     var watchdog: TimeoutWatchdog = .{};
     defer watchdog.disarm();
-    if (req.connection) |conn| {
-        watchdog.arm(conn.stream_writer.stream.socket.handle, timeout_ms);
-    }
 
-    req.sendBodiless() catch |err| {
-        if (req.connection) |conn| conn.closing = true;
-        if (watchdog.timed_out.load(.acquire)) return error.Timeout;
-        return err;
-    };
+    var response: std.http.Client.Response = undefined;
+    var redirects_left: u8 = 3;
+    while (true) {
+        const rem_ms: u64 = if (timeout_ms == 0) 0 else blk: {
+            const rem = deadline_ms - nowMonotonicMs();
+            if (rem <= 0) return error.Timeout;
+            break :blk @intCast(rem);
+        };
 
-    const redirect_buffer = try allocator.alloc(u8, 8 * 1024);
-    defer allocator.free(redirect_buffer);
+        req = try client.request(.GET, current_uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .user_agent = .{ .override = user_agent },
+            },
+        });
+        req_active = true;
 
-    var response = req.receiveHead(redirect_buffer) catch |err| {
-        if (req.connection) |conn| conn.closing = true;
-        if (watchdog.timed_out.load(.acquire)) return error.Timeout;
-        return err;
-    };
+        watchdog.disarm();
+        watchdog.timed_out.store(false, .release);
+        if (req.connection) |conn| {
+            watchdog.arm(conn.stream_writer.stream.socket.handle, rem_ms);
+        }
 
-    if (req.connection) |conn| {
-        watchdog.updateFd(conn.stream_writer.stream.socket.handle);
+        req.sendBodiless() catch |err| {
+            if (req.connection) |conn| conn.closing = true;
+            const timed_out = watchdog.timed_out.load(.acquire);
+            watchdog.disarm();
+            if (timed_out) return error.Timeout;
+            return err;
+        };
+
+        response = req.receiveHead(&.{}) catch |err| {
+            if (req.connection) |conn| conn.closing = true;
+            const timed_out = watchdog.timed_out.load(.acquire);
+            watchdog.disarm();
+            if (timed_out) return error.Timeout;
+            return err;
+        };
+
+        if (response.head.status.class() == .redirect) {
+            if (redirects_left == 0) {
+                if (req.connection) |conn| conn.closing = true;
+                watchdog.disarm();
+                return error.TooManyHttpRedirects;
+            }
+            redirects_left -= 1;
+
+            const loc = response.head.location orelse {
+                watchdog.disarm();
+                return error.HttpRedirectLocationMissing;
+            };
+            if (loc.len > aux_buf.len) {
+                watchdog.disarm();
+                return error.HttpRedirectLocationOversize;
+            }
+            const loc_copy = aux_buf[0..loc.len];
+            @memcpy(loc_copy, loc);
+
+            if (req.connection) |conn| {
+                const body_reader = req.reader.bodyReader(&.{}, response.head.transfer_encoding, response.head.content_length);
+                _ = body_reader.discardRemaining() catch {
+                    conn.closing = true;
+                };
+            }
+            watchdog.disarm();
+            req.deinit();
+            req_active = false;
+
+            current_uri = current_uri.resolveInPlace(loc_copy.len, &aux_buf) catch {
+                return error.HttpRedirectLocationInvalid;
+            };
+            continue;
+        }
+
+        break;
     }
 
     if (response.head.status != .ok) {
@@ -323,13 +388,13 @@ pub fn fetchRuleWithOptions(
     const tmp_path_z = try dupeZ(allocator, tmp_path);
     defer allocator.free(tmp_path_z);
 
-    const res = std.os.linux.open(tmp_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const res = os_compat.linux.open(tmp_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.OpenFileFailed;
     const fd: i32 = @intCast(signed_res);
     var fd_open = true;
     errdefer {
-        if (fd_open) _ = std.os.linux.close(fd);
+        if (fd_open) _ = os_compat.linux.close(fd);
         removeFileAlloc(allocator, tmp_path);
     }
 
@@ -370,17 +435,29 @@ pub fn fetchRuleWithOptions(
         total_bytes += n;
     }
 
-    _ = std.os.linux.fsync(fd);
-    _ = std.os.linux.close(fd);
+    _ = os_compat.linux.fsync(fd);
+    _ = os_compat.linux.close(fd);
     fd_open = false;
 
     try atomicRenameAlloc(allocator, tmp_path, path);
 }
 
 pub fn nowSeconds() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    var ts: os_compat.linux.timespec = undefined;
+    _ = os_compat.linux.clock_gettime(.REALTIME, &ts);
     return ts.sec;
+}
+
+pub fn nowMonotonicSeconds() i64 {
+    var ts: os_compat.linux.timespec = undefined;
+    _ = os_compat.linux.clock_gettime(.MONOTONIC, &ts);
+    return ts.sec;
+}
+
+fn nowMonotonicMs() i64 {
+    var ts: os_compat.linux.timespec = undefined;
+    _ = os_compat.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
 }
 
 pub fn checkAndFetchStartup(
@@ -418,39 +495,97 @@ pub fn checkAndFetchStartup(
     }
 }
 
+pub const RefreshCallback = *const fn (ctx: ?*anyopaque, tag: []const u8, path: []const u8) void;
+
+var refresh_cb_lock: std.Io.Mutex = .init;
+var global_refresh_ctx: ?*anyopaque = null;
+var global_refresh_cb: ?RefreshCallback = null;
+
+pub fn setOnRefresh(ctx: ?*anyopaque, cb: ?RefreshCallback) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    refresh_cb_lock.lockUncancelable(io);
+    defer refresh_cb_lock.unlock(io);
+    global_refresh_ctx = ctx;
+    global_refresh_cb = cb;
+}
+
+fn invokeOnRefresh(tag: []const u8, path: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    refresh_cb_lock.lockUncancelable(io);
+    const cb = global_refresh_cb;
+    const ctx = global_refresh_ctx;
+    refresh_cb_lock.unlock(io);
+    if (cb) |f| {
+        f(ctx, tag, path);
+    }
+}
+
 pub const WebRuleWorker = struct {
     allocator: std.mem.Allocator,
     rules: []config.WebRule,
     user_agent: []const u8,
     running: std.atomic.Value(bool),
+    stop_fd: i32 = -1,
     thread: ?std.Thread = null,
 
     pub fn start(allocator: std.mem.Allocator, rules: []const config.WebRule, user_agent: []const u8) !*WebRuleWorker {
         const self = try allocator.create(WebRuleWorker);
+        errdefer allocator.destroy(self);
+
+        const sfd_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
+        const signed_sfd: isize = @bitCast(sfd_rc);
+        if (signed_sfd < 0) return error.EventfdInitFailed;
+        const stop_fd: i32 = @intCast(signed_sfd);
+        errdefer _ = os_compat.linux.close(stop_fd);
+
         const rules_copy = try allocator.alloc(config.WebRule, rules.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (rules_copy[0..initialized]) |r| {
+                allocator.free(r.tag);
+                allocator.free(r.url);
+                allocator.free(r.path);
+            }
+            allocator.free(rules_copy);
+        }
+
         for (rules, 0..) |r, i| {
+            const tag_dup = try allocator.dupe(u8, r.tag);
+            errdefer allocator.free(tag_dup);
+            const url_dup = try allocator.dupe(u8, r.url);
+            errdefer allocator.free(url_dup);
+            const path_dup = try allocator.dupe(u8, r.path);
+            errdefer allocator.free(path_dup);
+
             rules_copy[i] = .{
-                .tag = try allocator.dupe(u8, r.tag),
-                .url = try allocator.dupe(u8, r.url),
-                .path = try allocator.dupe(u8, r.path),
+                .tag = tag_dup,
+                .url = url_dup,
+                .path = path_dup,
                 .refresh = r.refresh,
             };
+            initialized += 1;
         }
         const ua_copy = try allocator.dupe(u8, user_agent);
+        errdefer allocator.free(ua_copy);
 
         self.* = .{
             .allocator = allocator,
             .rules = rules_copy,
             .user_agent = ua_copy,
             .running = std.atomic.Value(bool).init(true),
+            .stop_fd = stop_fd,
         };
 
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerLoop, .{self});
         return self;
     }
 
     pub fn stop(self: *WebRuleWorker) void {
-        self.running.store(false, .release);
+        if (!self.running.swap(false, .acq_rel)) return;
+        if (self.stop_fd >= 0) {
+            const val: u64 = 1;
+            _ = os_compat.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
+        }
         if (self.thread) |t| {
             t.join();
             self.thread = null;
@@ -459,6 +594,10 @@ pub const WebRuleWorker = struct {
 
     pub fn deinit(self: *WebRuleWorker) void {
         self.stop();
+        if (self.stop_fd >= 0) {
+            _ = os_compat.linux.close(self.stop_fd);
+            self.stop_fd = -1;
+        }
         for (self.rules) |r| {
             self.allocator.free(r.tag);
             self.allocator.free(r.url);
@@ -483,19 +622,27 @@ pub const WebRuleWorker = struct {
 
         var last_refresh = self.allocator.alloc(i64, self.rules.len) catch return;
         defer self.allocator.free(last_refresh);
-        const start_time = nowSeconds();
+        const start_time = nowMonotonicSeconds();
         for (last_refresh) |*lr| {
             lr.* = start_time;
         }
 
+        var poll_fds = [_]os_compat.linux.pollfd{
+            .{ .fd = self.stop_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
+        };
+
         while (self.running.load(.acquire)) {
-            // Check once per second
-            const req: std.posix.timespec = .{ .sec = 1, .nsec = 0 };
-            _ = std.posix.system.nanosleep(&req, null);
+            poll_fds[0].revents = 0;
+            const prc = os_compat.linux.poll(&poll_fds, 1, 1000);
+            const signed_prc: isize = @bitCast(prc);
+            if (signed_prc > 0 and (poll_fds[0].revents & os_compat.linux.POLL.IN) != 0) {
+                break;
+            }
             if (!self.running.load(.acquire)) break;
 
-            const now = nowSeconds();
+            const now = nowMonotonicSeconds();
             for (self.rules, 0..) |r, i| {
+                if (!self.running.load(.acquire)) break;
                 if (r.refresh == 0) continue;
                 if (now - last_refresh[i] >= @as(i64, @intCast(r.refresh))) {
                     last_refresh[i] = now;
@@ -505,6 +652,7 @@ pub const WebRuleWorker = struct {
                         continue;
                     };
                     std.debug.print("Successfully refreshed rules from '{s}'\n", .{r.url});
+                    invokeOnRefresh(r.tag, r.path);
                 }
             }
         }
@@ -515,6 +663,7 @@ var global_web_rule_worker: ?*WebRuleWorker = null;
 
 pub fn initAndSpawn(allocator: std.mem.Allocator, rules: []const config.WebRule, user_agent: []const u8) !void {
     if (!build_info.enable_web_rule) return;
+    deinitGlobal();
     if (rules.len == 0) return;
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -576,13 +725,13 @@ test "web_rule file utils" {
     var path_z: [512:0]u8 = undefined;
     @memcpy(path_z[0..test_path.len], test_path);
     path_z[test_path.len] = 0;
-    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
     const fd: i32 = @intCast(res);
     try std.testing.expect(fd >= 0);
-    defer _ = std.os.linux.close(fd);
+    defer _ = os_compat.linux.close(fd);
 
     var buf: [128]u8 = undefined;
-    const bytes_read = std.os.linux.read(fd, &buf, buf.len);
+    const bytes_read = os_compat.linux.read(fd, &buf, buf.len);
     try std.testing.expectEqualStrings(sample_data, buf[0..@intCast(bytes_read)]);
 }
 
@@ -614,39 +763,39 @@ test "web_rule startup placeholder creation on failure" {
 
 test "web_rule fetchRule local server" {
     if (!build_info.enable_web_rule) return;
-    const sock_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
+    const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
     const sock: i32 = @intCast(sock_rc);
     try std.testing.expect(sock >= 0);
-    defer _ = std.os.linux.close(sock);
+    defer _ = os_compat.linux.close(sock);
 
-    var sa: std.os.linux.sockaddr.in = .{
-        .family = std.os.linux.AF.INET,
+    var sa: os_compat.linux.sockaddr.in = .{
+        .family = os_compat.linux.AF.INET,
         .port = 0,
         .addr = std.mem.nativeToBig(u32, 0x7f000001), // 127.0.0.1
     };
-    const b_rc = std.os.linux.bind(sock, @ptrCast(&sa), @sizeOf(std.os.linux.sockaddr.in));
+    const b_rc = os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in));
     try std.testing.expectEqual(@as(usize, 0), b_rc);
-    const l_rc = std.os.linux.listen(sock, 1);
+    const l_rc = os_compat.linux.listen(sock, 1);
     try std.testing.expectEqual(@as(usize, 0), l_rc);
 
-    var actual_sa: std.os.linux.sockaddr.in = undefined;
-    var len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr.in);
-    const g_rc = std.os.linux.getsockname(sock, @ptrCast(&actual_sa), &len);
+    var actual_sa: os_compat.linux.sockaddr.in = undefined;
+    var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+    const g_rc = os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len);
     try std.testing.expectEqual(@as(usize, 0), g_rc);
     const port = std.mem.bigToNative(u16, actual_sa.port);
 
     const thread = try std.Thread.spawn(.{}, struct {
         fn serve(server_fd: i32) void {
-            const client_rc = std.os.linux.accept(server_fd, null, null);
+            const client_rc = os_compat.linux.accept(server_fd, null, null);
             const client_fd: i32 = @intCast(client_rc);
             if (client_fd < 0) return;
-            defer _ = std.os.linux.close(client_fd);
+            defer _ = os_compat.linux.close(client_fd);
 
             var buf: [512]u8 = undefined;
-            _ = std.os.linux.read(client_fd, &buf, buf.len);
+            _ = os_compat.linux.read(client_fd, &buf, buf.len);
 
             const resp = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n+.test.com\n1.2.3.4";
-            _ = std.os.linux.write(client_fd, resp, resp.len);
+            _ = os_compat.linux.write(client_fd, resp, resp.len);
         }
     }.serve, .{sock});
     defer thread.join();
@@ -671,13 +820,13 @@ test "web_rule fetchRule local server" {
     var path_z: [512:0]u8 = undefined;
     @memcpy(path_z[0..dest_path.len], dest_path);
     path_z[dest_path.len] = 0;
-    const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
     const fd: i32 = @intCast(res);
     try std.testing.expect(fd >= 0);
-    defer _ = std.os.linux.close(fd);
+    defer _ = os_compat.linux.close(fd);
 
     var read_buf: [64]u8 = undefined;
-    const n = std.os.linux.read(fd, &read_buf, read_buf.len);
+    const n = os_compat.linux.read(fd, &read_buf, read_buf.len);
     try std.testing.expectEqualStrings("+.test.com\n1.2.3.4", read_buf[0..@intCast(n)]);
 }
 
@@ -690,35 +839,35 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
     // 1. Streaming size cap rejects oversized response and cleans up .tmp
     {
-        const sock_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
+        const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
         const sock: i32 = @intCast(sock_rc);
         try std.testing.expect(sock >= 0);
-        defer _ = std.os.linux.close(sock);
+        defer _ = os_compat.linux.close(sock);
 
-        var sa: std.os.linux.sockaddr.in = .{
-            .family = std.os.linux.AF.INET,
+        var sa: os_compat.linux.sockaddr.in = .{
+            .family = os_compat.linux.AF.INET,
             .port = 0,
             .addr = std.mem.nativeToBig(u32, 0x7f000001),
         };
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.bind(sock, @ptrCast(&sa), @sizeOf(std.os.linux.sockaddr.in)));
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.listen(sock, 1));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in)));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.listen(sock, 1));
 
-        var actual_sa: std.os.linux.sockaddr.in = undefined;
-        var len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr.in);
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
+        var actual_sa: os_compat.linux.sockaddr.in = undefined;
+        var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
         const port = std.mem.bigToNative(u16, actual_sa.port);
 
         const thread = try std.Thread.spawn(.{}, struct {
             fn serve(server_fd: i32) void {
-                const client_rc = std.os.linux.accept(server_fd, null, null);
+                const client_rc = os_compat.linux.accept(server_fd, null, null);
                 const client_fd: i32 = @intCast(client_rc);
                 if (client_fd < 0) return;
-                defer _ = std.os.linux.close(client_fd);
+                defer _ = os_compat.linux.close(client_fd);
                 var buf: [512]u8 = undefined;
-                _ = std.os.linux.read(client_fd, &buf, buf.len);
+                _ = os_compat.linux.read(client_fd, &buf, buf.len);
                 // Chunked transfer exceeding 16 bytes
                 const resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n15\r\n012345678901234567890\r\n0\r\n\r\n";
-                _ = std.os.linux.write(client_fd, resp, resp.len);
+                _ = os_compat.linux.write(client_fd, resp, resp.len);
             }
         }.serve, .{sock});
         defer thread.join();
@@ -742,35 +891,35 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
     // 2. HTTP timeout triggers on stalled server
     {
-        const sock_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
+        const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
         const sock: i32 = @intCast(sock_rc);
         try std.testing.expect(sock >= 0);
-        defer _ = std.os.linux.close(sock);
+        defer _ = os_compat.linux.close(sock);
 
-        var sa: std.os.linux.sockaddr.in = .{
-            .family = std.os.linux.AF.INET,
+        var sa: os_compat.linux.sockaddr.in = .{
+            .family = os_compat.linux.AF.INET,
             .port = 0,
             .addr = std.mem.nativeToBig(u32, 0x7f000001),
         };
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.bind(sock, @ptrCast(&sa), @sizeOf(std.os.linux.sockaddr.in)));
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.listen(sock, 1));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in)));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.listen(sock, 1));
 
-        var actual_sa: std.os.linux.sockaddr.in = undefined;
-        var len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr.in);
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
+        var actual_sa: os_compat.linux.sockaddr.in = undefined;
+        var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
         const port = std.mem.bigToNative(u16, actual_sa.port);
 
         const thread = try std.Thread.spawn(.{}, struct {
             fn serve(server_fd: i32) void {
-                const client_rc = std.os.linux.accept(server_fd, null, null);
+                const client_rc = os_compat.linux.accept(server_fd, null, null);
                 const client_fd: i32 = @intCast(client_rc);
                 if (client_fd < 0) return;
-                defer _ = std.os.linux.close(client_fd);
+                defer _ = os_compat.linux.close(client_fd);
                 var buf: [512]u8 = undefined;
-                _ = std.os.linux.read(client_fd, &buf, buf.len);
+                _ = os_compat.linux.read(client_fd, &buf, buf.len);
                 // Stall for 600ms without responding
-                const ts: std.posix.timespec = .{ .sec = 0, .nsec = 600 * 1000 * 1000 };
-                _ = std.posix.system.nanosleep(&ts, null);
+                const ts: os_compat.posix.timespec = .{ .sec = 0, .nsec = 600 * 1000 * 1000 };
+                _ = os_compat.posix.system.nanosleep(&ts, null);
             }
         }.serve, .{sock});
         defer thread.join();
@@ -825,40 +974,40 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
     // 5. HTTP proxy via HTTP_PROXY env var
     {
-        const sock_rc = std.os.linux.socket(std.os.linux.AF.INET, std.os.linux.SOCK.STREAM, 0);
+        const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
         const sock: i32 = @intCast(sock_rc);
         try std.testing.expect(sock >= 0);
-        defer _ = std.os.linux.close(sock);
+        defer _ = os_compat.linux.close(sock);
 
-        var sa: std.os.linux.sockaddr.in = .{
-            .family = std.os.linux.AF.INET,
+        var sa: os_compat.linux.sockaddr.in = .{
+            .family = os_compat.linux.AF.INET,
             .port = 0,
             .addr = std.mem.nativeToBig(u32, 0x7f000001),
         };
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.bind(sock, @ptrCast(&sa), @sizeOf(std.os.linux.sockaddr.in)));
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.listen(sock, 1));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in)));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.listen(sock, 1));
 
-        var actual_sa: std.os.linux.sockaddr.in = undefined;
-        var len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr.in);
-        try std.testing.expectEqual(@as(usize, 0), std.os.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
+        var actual_sa: os_compat.linux.sockaddr.in = undefined;
+        var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
         const proxy_port = std.mem.bigToNative(u16, actual_sa.port);
 
         const thread = try std.Thread.spawn(.{}, struct {
             fn serveProxy(server_fd: i32) void {
-                const client_rc = std.os.linux.accept(server_fd, null, null);
+                const client_rc = os_compat.linux.accept(server_fd, null, null);
                 const client_fd: i32 = @intCast(client_rc);
                 if (client_fd < 0) return;
-                defer _ = std.os.linux.close(client_fd);
+                defer _ = os_compat.linux.close(client_fd);
                 var buf: [1024]u8 = undefined;
-                const r = std.os.linux.read(client_fd, &buf, buf.len);
+                const r = os_compat.linux.read(client_fd, &buf, buf.len);
                 const rn: isize = @bitCast(r);
                 if (rn <= 0) return;
                 const req_str = buf[0..@intCast(rn)];
                 if (std.mem.startsWith(u8, req_str, "CONNECT rules.example.invalid:80")) {
                     const est: []const u8 = "HTTP/1.1 200 Connection Established\r\n\r\n";
-                    _ = std.os.linux.write(client_fd, est.ptr, est.len);
+                    _ = os_compat.linux.write(client_fd, est.ptr, est.len);
                     // Now read tunneled GET request
-                    const r2 = std.os.linux.read(client_fd, &buf, buf.len);
+                    const r2 = os_compat.linux.read(client_fd, &buf, buf.len);
                     const rn2: isize = @bitCast(r2);
                     if (rn2 <= 0) return;
                     const req2 = buf[0..@intCast(rn2)];
@@ -866,20 +1015,16 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
                         "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nproxy.rule\n"
                     else
                         "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    _ = std.os.linux.write(client_fd, resp.ptr, resp.len);
+                    _ = os_compat.linux.write(client_fd, resp.ptr, resp.len);
                 }
             }
         }.serveProxy, .{sock});
         defer thread.join();
 
-        const c_env = struct {
-            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-        };
         var proxy_url_buf: [64]u8 = undefined;
         const proxy_url = try std.fmt.bufPrint(&proxy_url_buf, "http://127.0.0.1:{d}\x00", .{proxy_port});
-        _ = c_env.setenv("HTTP_PROXY", @ptrCast(proxy_url.ptr), 1);
-        defer _ = c_env.unsetenv("HTTP_PROXY");
+        os_compat.setEnvVar("HTTP_PROXY", @ptrCast(proxy_url.ptr));
+        defer os_compat.unsetEnvVar("HTTP_PROXY");
 
         var proxy_arena = std.heap.ArenaAllocator.init(allocator);
         defer proxy_arena.deinit();
@@ -892,5 +1037,89 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
         defer removeFile(dest_path);
         try fetchRule(allocator, &client, "http://rules.example.invalid/list.txt", dest_path, "PolarDNS/1.0");
         try std.testing.expect(getFileMtime(dest_path) != null);
+    }
+}
+
+test "web_rule redirect watchdog safety and WebRuleWorker immediate stop" {
+    if (!build_info.enable_web_rule) return;
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. Redirect from /old -> /new across two connections with active TimeoutWatchdog
+    {
+        const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
+        const sock: i32 = @intCast(sock_rc);
+        try std.testing.expect(sock >= 0);
+        defer _ = os_compat.linux.close(sock);
+
+        var sa: os_compat.linux.sockaddr.in = .{
+            .family = os_compat.linux.AF.INET,
+            .port = 0,
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+        };
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in)));
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.listen(sock, 4));
+
+        var actual_sa: os_compat.linux.sockaddr.in = undefined;
+        var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+        try std.testing.expectEqual(@as(usize, 0), os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
+        const port = std.mem.bigToNative(u16, actual_sa.port);
+
+        const thread = try std.Thread.spawn(.{}, struct {
+            fn serveRedirect(server_fd: i32) void {
+                // Hop 1: 302 redirect with Connection: close
+                {
+                    const c1_rc = os_compat.linux.accept(server_fd, null, null);
+                    const c1: i32 = @intCast(c1_rc);
+                    if (c1 < 0) return;
+                    defer _ = os_compat.linux.close(c1);
+                    var buf: [512]u8 = undefined;
+                    _ = os_compat.linux.read(c1, &buf, buf.len);
+                    const resp1 = "HTTP/1.1 302 Found\r\nLocation: /final.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    _ = os_compat.linux.write(c1, resp1, resp1.len);
+                }
+                // Hop 2: 200 OK
+                {
+                    const c2_rc = os_compat.linux.accept(server_fd, null, null);
+                    const c2: i32 = @intCast(c2_rc);
+                    if (c2 < 0) return;
+                    defer _ = os_compat.linux.close(c2);
+                    var buf: [512]u8 = undefined;
+                    _ = os_compat.linux.read(c2, &buf, buf.len);
+                    const resp2 = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nredirected.ok";
+                    _ = os_compat.linux.write(c2, resp2, resp2.len);
+                }
+            }
+        }.serveRedirect, .{sock});
+        defer thread.join();
+
+        var client = std.http.Client{ .allocator = allocator, .io = io };
+        defer client.deinit();
+
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/old", .{port});
+        const dest_path = "/tmp/polardns_test_webrule/redirected.txt";
+        defer removeFile(dest_path);
+
+        try fetchRuleWithOptions(allocator, &client, url, dest_path, "PolarDNS/1.0", 5000, MAX_RULE_DOWNLOAD_SIZE);
+        try std.testing.expect(getFileMtime(dest_path) != null);
+    }
+
+    // 2. WebRuleWorker stop_fd interrupts sleep immediately (< 200ms vs 1000ms)
+    {
+        try std.testing.expect(nowMonotonicSeconds() >= 0);
+        const rules = [_]config.WebRule{
+            .{
+                .tag = "direct",
+                .url = "http://127.0.0.1:54321/noop.txt",
+                .path = "/tmp/polardns_test_webrule/noop.txt",
+                .refresh = 3600,
+            },
+        };
+        const w = try WebRuleWorker.start(allocator, &rules, "PolarDNS/1.0");
+        const t0 = nowMonotonicMs();
+        w.deinit();
+        const elapsed = nowMonotonicMs() - t0;
+        try std.testing.expect(elapsed < 300);
     }
 }

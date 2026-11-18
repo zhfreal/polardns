@@ -281,12 +281,25 @@ PolarDNS supports granular build options configured at compile time:
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `-Doptimize=ReleaseFast` / `ReleaseSmall` / `ReleaseSafe` | enum | `Debug` | Optimization mode |
-| `-Denable-tls` | bool | `false` | Enable TLS support (DoT, DoH, server-tls) |
-| `-Denable-quic` | bool | `false` | Enable QUIC / HTTP/3 support (DoH3, server-h3) |
-| `-Denable-ipset` | bool | `false` | Enable Linux ipset and nftables support |
+| `-Doptimize=ReleaseFast` / `ReleaseSmall` / `ReleaseSafe` | enum | `Debug` | Optimization mode (`.fast`, `.small`, `.safe`, `.debug`) |
+| `-Dlean` | bool | `false` | Ultra-lean router preset (disables optional features, defaults to `.small` + `strip`) |
+| `-Denable-tls` | bool | `false` | Enable TLS support (upstream DoT/DoH + local DoT/DoH) |
+| `-Denable-tls12` | bool | `enable-tls` | Enable legacy TLS 1.2 alongside TLS 1.3 |
+| `-Denable-quic` | bool | `false` | Enable QUIC / HTTP/3 support (upstream + server DoH3/DoQ) |
+| `-Denable-server-tls` | bool | `enable-tls` | Enable local TLS listeners (DoT + DoH) |
+| `-Denable-server-dot` | bool | `enable-tls` | Enable local DNS-over-TLS (DoT) listener |
+| `-Denable-server-doh` | bool | `enable-tls` | Enable local DNS-over-HTTPS (DoH) listener |
+| `-Denable-server-h3` | bool | `enable-quic` | Enable local QUIC/HTTP3 (DoH3 + DoQ) listeners |
+| `-Denable-upstream-h3` | bool | `enable-quic` | Enable upstream QUIC/HTTP3 (DoH3 + DoQ) clients |
+| `-Denable-ipset` | bool | `!lean` | Enable Linux ipset and nftables support |
+| `-Denable-hot-reload` | bool | `!lean` | Enable inotify-based rule hot reloading |
+| `-Denable-web-rule` | bool | `!lean` | Enable remote HTTP/HTTPS rule fetching |
+| `-Denable-file-log` | bool | `!lean` | Enable file logging, log rotation, and match logging |
+| `-Denable-yaml` | bool | `!lean` | Enable YAML configuration and Clash/Mihomo YAML rule parsing |
+| `-Denable-regex` | bool | `!lean` | Enable `DOMAIN-REGEX` NFA engine |
+| `-Denable-aho-corasick` | bool | `!lean` | Enable multi-pattern `DOMAIN-KEYWORD` prefix-bucketed matcher |
 | `-Dpie` | bool | `false` | Build Position Independent Executable (PIE) |
-| `-Dstrip` | bool | `false` | Strip debug symbols for smaller binary size |
+| `-Dstrip` | bool | `lean` | Strip debug symbols and unwind tables for smaller binary size |
 
 Example building a fully featured production binary:
 ```bash

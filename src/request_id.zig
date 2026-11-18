@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 
 const CHARSET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -46,8 +47,8 @@ pub fn secsToDateTime(secs: u64) DateTime {
 }
 
 fn getNowSecs() u64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
+    var ts: os_compat.posix.timespec = undefined;
+    _ = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
     if (ts.sec < 0) return 0;
     return @intCast(ts.sec);
 }
@@ -55,10 +56,10 @@ fn getNowSecs() u64 {
 fn getRandomU64() u64 {
     if (prng_opt == null) {
         var seed: u64 = 0;
-        if (std.posix.system.getrandom(std.mem.asBytes(&seed), @sizeOf(u64), 0) != @sizeOf(u64)) {
-            var ts: std.posix.timespec = undefined;
-            _ = std.posix.system.clock_gettime(.REALTIME, &ts);
-            seed = @as(u64, @bitCast(ts.sec)) ^ (@as(u64, @bitCast(ts.nsec)) << 32) ^ 0x9e3779b97f4a7c15;
+        if (os_compat.posix.system.getrandom(std.mem.asBytes(&seed), @sizeOf(u64), 0) != @sizeOf(u64)) {
+            var ts: os_compat.posix.timespec = undefined;
+            _ = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
+            seed = @as(u64, @bitCast(@as(i64, ts.sec))) ^ (@as(u64, @bitCast(@as(i64, ts.nsec))) << 32) ^ 0x9e3779b97f4a7c15;
         }
         prng_opt = std.Random.DefaultPrng.init(seed);
     }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const parser = @import("parser.zig");
 
 pub const HEADER_SIZE: usize = 12;
 
@@ -56,11 +57,26 @@ pub const DnsFlags = struct {
 /// A borrowed zero-allocation DNS message view for hot-path packet inspection.
 pub const DnsView = struct {
     bytes: []const u8,
+    cached_ext_rcode_err: ?bool = null,
 
     /// Parse a DNS message view from bytes. Returns null if fewer than 12 bytes.
+    /// Precomputes extended RCODE error once for responses with ARCOUNT > 0 so repeated
+    /// checks (`hasExtendedRcodeError`, `isCacheable`, `isGood`, `isAcceptableUpstreamResponse`)
+    /// do not repeat full OPT packet walks.
     pub fn parse(bytes: []const u8) ?DnsView {
         if (bytes.len < HEADER_SIZE) return null;
-        return DnsView{ .bytes = bytes };
+        const is_qr = (bytes[2] & 0x80) != 0;
+        const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
+        const cached_ext: ?bool = if (ar_count == 0)
+            false
+        else if (is_qr)
+            parser.hasOptExtendedRcodeError(bytes)
+        else
+            null;
+        return DnsView{
+            .bytes = bytes,
+            .cached_ext_rcode_err = cached_ext,
+        };
     }
 
     pub fn getId(self: DnsView) u16 {
@@ -139,6 +155,12 @@ pub const DnsView = struct {
         return std.mem.readInt(u16, self.bytes[10..12], .big);
     }
 
+    pub fn hasExtendedRcodeError(self: DnsView) bool {
+        if (self.cached_ext_rcode_err) |cached| return cached;
+        if (self.getArCount() == 0) return false;
+        return parser.hasOptExtendedRcodeError(self.bytes);
+    }
+
     pub fn isGood(self: DnsView) bool {
         return self.isCacheable();
     }
@@ -147,13 +169,13 @@ pub const DnsView = struct {
         const qr = self.isQr();
         const tc = self.isTc();
         const rcode = self.getRcode();
-        return qr and !tc and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN);
+        return qr and !tc and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN) and !self.hasExtendedRcodeError();
     }
 
     pub fn isAcceptableUpstreamResponse(self: DnsView) bool {
         const qr = self.isQr();
         const rcode = self.getRcode();
-        return qr and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN);
+        return qr and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN) and !self.hasExtendedRcodeError();
     }
 
     pub fn isTruncated(self: DnsView) bool {
@@ -257,4 +279,39 @@ test "qtype to str" {
     try std.testing.expectEqualStrings("CNAME", qtypeToStr(TYPE_CNAME));
     try std.testing.expectEqualStrings("OPT", qtypeToStr(TYPE_OPT));
     try std.testing.expectEqualStrings("UNKNOWN", qtypeToStr(9999));
+}
+
+test "dns_view extended RCODE error detection (BADVERS)" {
+    // Response with header RCODE=0 (NOERROR), ARCOUNT=1, and OPT extended_rcode=1 (BADVERS=16)
+    var pkt = [_]u8{
+        0x12, 0x34, // ID
+        0x81, 0x80, // QR=1, RD=1, RA=1, RCODE=0
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x00, // ANCOUNT=0
+        0x00, 0x00, // NSCOUNT=0
+        0x00, 0x01, // ARCOUNT=1
+        // Question: example.com A IN
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+        3, 'c', 'o', 'm', 0,
+        0x00, 0x01, 0x00, 0x01,
+        // OPT RR in Additional: root(0), TYPE_OPT(41), UDP payload 1232, TTL=[ext_rcode=1, ver=0, flags=0], RDLEN=0
+        0x00,
+        0x00, 41,
+        0x04, 0xD0,
+        0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    };
+
+    const badvers_view = DnsView.parse(&pkt).?;
+    try std.testing.expectEqual(true, badvers_view.hasExtendedRcodeError());
+    try std.testing.expectEqual(false, badvers_view.isCacheable());
+    try std.testing.expectEqual(false, badvers_view.isGood());
+    try std.testing.expectEqual(false, badvers_view.isAcceptableUpstreamResponse());
+
+    // Set OPT extended_rcode=0 -> cacheable NOERROR
+    pkt[pkt.len - 6] = 0x00;
+    const ok_view = DnsView.parse(&pkt).?;
+    try std.testing.expectEqual(false, ok_view.hasExtendedRcodeError());
+    try std.testing.expectEqual(true, ok_view.isCacheable());
+    try std.testing.expectEqual(true, ok_view.isGood());
 }

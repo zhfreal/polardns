@@ -7,8 +7,9 @@
 //! - Tentative IPv6 (DAD) detection and deprecated SLAAC address tracking
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const linux = os_compat.linux;
 
 pub const IFNAMSIZ: usize = 16;
 
@@ -103,7 +104,7 @@ pub const IpAddr = union(enum) {
         };
     }
 
-    pub fn format(self: IpAddr, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+    pub fn format(self: IpAddr, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .v4 => |v4| try writer.print("{d}.{d}.{d}.{d}", .{ v4[0], v4[1], v4[2], v4[3] }),
             .v6 => |v6| {
@@ -120,33 +121,48 @@ pub const IpAddr = union(enum) {
     pub fn parse(text: []const u8) ?IpAddr {
         if (std.mem.findScalar(u8, text, ':')) |_| {
             // IPv6 parsing
+            if (text.len < 2) return null;
             var parts: [8]u16 = @splat(0);
-            var parts_count: usize = 0;
-            var double_colon_idx: ?usize = null;
 
-            var it = std.mem.splitScalar(u8, text, ':');
-            var idx: usize = 0;
-            while (it.next()) |part| {
-                if (part.len == 0) {
-                    if (double_colon_idx == null) {
-                        double_colon_idx = idx;
+            if (std.mem.indexOf(u8, text, "::")) |dc_pos| {
+                // Reject multiple "::" or ":::"
+                if (std.mem.indexOf(u8, text[dc_pos + 2 ..], "::") != null) return null;
+                const head = text[0..dc_pos];
+                const tail = text[dc_pos + 2 ..];
+                if (head.len > 0 and head[head.len - 1] == ':') return null;
+                if (tail.len > 0 and tail[0] == ':') return null;
+
+                var head_count: usize = 0;
+                if (head.len > 0) {
+                    var hit = std.mem.splitScalar(u8, head, ':');
+                    while (hit.next()) |part| {
+                        if (part.len == 0 or part.len > 4) return null;
+                        if (head_count >= 8) return null;
+                        parts[head_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                        head_count += 1;
                     }
-                } else {
-                    const val = std.fmt.parseInt(u16, part, 16) catch return null;
-                    if (idx >= 8) return null;
-                    parts[idx] = val;
-                    idx += 1;
-                    parts_count += 1;
                 }
-            }
 
-            if (double_colon_idx) |dc| {
-                const tail_len = idx - dc;
-                const fill_count = 8 - parts_count;
+                var tail_count: usize = 0;
+                if (tail.len > 0) {
+                    var tit = std.mem.splitScalar(u8, tail, ':');
+                    while (tit.next()) |part| {
+                        if (part.len == 0 or part.len > 4) return null;
+                        if (head_count + tail_count >= 8) return null;
+                        parts[head_count + tail_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                        tail_count += 1;
+                    }
+                }
+
+                // "::" must compress at least one 16-bit zero group
+                const total_groups = head_count + tail_count;
+                if (total_groups >= 8) return null;
+                const fill_count = 8 - total_groups;
+
                 var res: [16]u8 = undefined;
                 var out_idx: usize = 0;
                 var p: usize = 0;
-                while (p < dc) : (p += 1) {
+                while (p < head_count) : (p += 1) {
                     res[out_idx] = @intCast(parts[p] >> 8);
                     res[out_idx + 1] = @intCast(parts[p] & 0xFF);
                     out_idx += 2;
@@ -157,14 +173,23 @@ pub const IpAddr = union(enum) {
                     res[out_idx + 1] = 0;
                     out_idx += 2;
                 }
-                p = dc;
-                while (p < dc + tail_len) : (p += 1) {
+                p = head_count;
+                while (p < head_count + tail_count) : (p += 1) {
                     res[out_idx] = @intCast(parts[p] >> 8);
                     res[out_idx + 1] = @intCast(parts[p] & 0xFF);
                     out_idx += 2;
                 }
                 return IpAddr{ .v6 = res };
-            } else if (parts_count == 8) {
+            } else {
+                var parts_count: usize = 0;
+                var it = std.mem.splitScalar(u8, text, ':');
+                while (it.next()) |part| {
+                    if (part.len == 0 or part.len > 4) return null;
+                    if (parts_count >= 8) return null;
+                    parts[parts_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                    parts_count += 1;
+                }
+                if (parts_count != 8) return null;
                 var res: [16]u8 = undefined;
                 for (0..8) |p| {
                     res[p * 2] = @intCast(parts[p] >> 8);
@@ -172,7 +197,6 @@ pub const IpAddr = union(enum) {
                 }
                 return IpAddr{ .v6 = res };
             }
-            return null;
         } else {
             // IPv4 parsing
             var octets: [4]u8 = undefined;
@@ -208,14 +232,14 @@ pub const SocketAddr = struct {
         return self.port == other.port and self.ip.eql(other.ip) and self.scope_id == other.scope_id;
     }
 
-    pub fn format(self: SocketAddr, comptime _: []const u8, _: std.fmt.FormatOptions, writer: anytype) !void {
+    pub fn format(self: SocketAddr, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self.ip) {
-            .v4 => try writer.print("{}:{d}", .{ self.ip, self.port }),
+            .v4 => try writer.print("{f}:{d}", .{ self.ip, self.port }),
             .v6 => {
                 if (self.scope_id) |sid| {
-                    try writer.print("[{}%{d}]:{d}", .{ self.ip, sid, self.port });
+                    try writer.print("[{f}%{d}]:{d}", .{ self.ip, sid, self.port });
                 } else {
-                    try writer.print("[{}]:{d}", .{ self.ip, self.port });
+                    try writer.print("[{f}]:{d}", .{ self.ip, self.port });
                 }
             },
         }
@@ -358,7 +382,7 @@ pub const IfaceEvent = union(enum) {
 
 pub const NetEvent = IfaceEvent;
 
-pub extern "c" fn if_indextoname(ifindex: c_uint, ifname: [*]u8) ?[*]u8;
+
 
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
@@ -502,18 +526,25 @@ pub const IfaceWatcher = struct {
         errdefer allocator.destroy(self);
 
         const filter_copies = try allocator.alloc([]const u8, filters.len);
-        errdefer allocator.free(filter_copies);
+        var filter_init_count: usize = 0;
+        errdefer {
+            for (filter_copies[0..filter_init_count]) |f| allocator.free(f);
+            allocator.free(filter_copies);
+        }
         for (filters, 0..) |f, i| {
             filter_copies[i] = try allocator.dupe(u8, f);
+            filter_init_count += 1;
         }
 
         const except_copies = try allocator.alloc([]const u8, except_filters.len);
+        var except_init_count: usize = 0;
         errdefer {
-            for (except_copies[0..except_filters.len]) |ef| allocator.free(ef);
+            for (except_copies[0..except_init_count]) |ef| allocator.free(ef);
             allocator.free(except_copies);
         }
         for (except_filters, 0..) |ef, i| {
             except_copies[i] = try allocator.dupe(u8, ef);
+            except_init_count += 1;
         }
 
         const c_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
@@ -532,7 +563,7 @@ pub const IfaceWatcher = struct {
             .cancel_fd = cancel_fd,
         };
 
-        self.thread = try std.Thread.spawn(.{}, runThread, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, runThread, .{self});
         return self;
     }
 
@@ -540,7 +571,7 @@ pub const IfaceWatcher = struct {
         self.running.store(false, .release);
         if (self.cancel_fd >= 0) {
             const val: u64 = 1;
-            _ = std.posix.system.write(self.cancel_fd, std.mem.asBytes(&val).ptr, 8);
+            _ = os_compat.posix.system.write(self.cancel_fd, std.mem.asBytes(&val).ptr, 8);
         }
         if (self.thread) |t| {
             t.join();
@@ -653,9 +684,13 @@ pub const IfaceWatcher = struct {
             };
             const poll_count: linux.nfds_t = if (self.cancel_fd >= 0) 2 else 1;
             const poll_rc = linux.poll(&pfds, poll_count, 1000);
-            if (poll_rc <= 0) continue;
+            if (linux.errno(poll_rc) != .SUCCESS or poll_rc == 0) continue;
 
-            if (self.cancel_fd >= 0 and (pfds[1].revents & linux.POLL.IN != 0)) {
+            if (self.cancel_fd >= 0 and (pfds[1].revents & (linux.POLL.IN | linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)) {
+                break;
+            }
+
+            if (pfds[0].revents & linux.POLL.NVAL != 0) {
                 break;
             }
 
@@ -675,6 +710,10 @@ pub const IfaceWatcher = struct {
 
                     parseNetlinkBuffer(buf[0..@intCast(signed_n)], self);
                 }
+            }
+
+            if (pfds[0].revents & linux.POLL.HUP != 0) {
+                break;
             }
         }
     }
@@ -711,12 +750,12 @@ pub const IfaceWatcher = struct {
             if (raw_name.len == 0 or raw_name.len >= IFNAMSIZ) continue;
 
             var parsed_ip: ?IpAddr = null;
-            if (sa.family == std.posix.AF.INET) {
-                const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+            if (sa.family == os_compat.posix.AF.INET) {
+                const in: *const os_compat.posix.sockaddr.in = @ptrCast(@alignCast(sa));
                 const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
                 parsed_ip = IpAddr{ .v4 = bytes };
-            } else if (sa.family == std.posix.AF.INET6) {
-                const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+            } else if (sa.family == os_compat.posix.AF.INET6) {
+                const in6: *const os_compat.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
                 parsed_ip = IpAddr{ .v6 = in6.addr };
             }
 
@@ -767,16 +806,24 @@ pub const IfaceWatcher = struct {
                 continue;
             };
 
-            // Detect added addresses
-            for (curr_entries) |curr| {
+            // Detect added addresses and emit at most one InterfaceStateChanged per interface per snapshot
+            for (curr_entries, 0..) |curr, curr_idx| {
                 self.cacheIfIndex(curr.ifindex, curr.getIface());
                 const ifname = curr.getIface();
                 if (!self.isWatched(ifname)) continue;
 
+                var state_checked = false;
+                for (curr_entries[0..curr_idx]) |earlier| {
+                    if (std.mem.eql(u8, earlier.getIface(), ifname)) {
+                        state_checked = true;
+                        break;
+                    }
+                }
+
                 var existed = false;
                 var prev_up = curr.is_up;
                 for (prev_entries) |prev| {
-                    if (std.mem.eql(u8, prev.getIface(), ifname)) {
+                    if (!state_checked and std.mem.eql(u8, prev.getIface(), ifname)) {
                         prev_up = prev.is_up;
                     }
                     if (curr.sameAddr(&prev)) {
@@ -784,7 +831,7 @@ pub const IfaceWatcher = struct {
                         break;
                     }
                 }
-                if (prev_up != curr.is_up) {
+                if (!state_checked and prev_up != curr.is_up) {
                     self.queue.push(.{ .InterfaceStateChanged = .{
                         .iface = curr.iface,
                         .iface_len = curr.iface_len,
@@ -836,12 +883,12 @@ pub const IfaceWatcher = struct {
 };
 
 fn sleepMs(ms: u64) void {
-    var req = std.posix.timespec{
+    var req = os_compat.posix.timespec{
         .sec = @intCast(ms / 1000),
         .nsec = @intCast((ms % 1000) * 1_000_000),
     };
-    var rem: std.posix.timespec = undefined;
-    _ = std.posix.system.nanosleep(&req, &rem);
+    var rem: os_compat.posix.timespec = undefined;
+    _ = os_compat.posix.system.nanosleep(&req, &rem);
 }
 
 pub fn parseIfAddrMsg(
@@ -1015,39 +1062,41 @@ pub fn parseNetlinkBuffer(buffer: []const u8, watcher: *IfaceWatcher) void {
                     a_off += (rta_len + 3) & ~@as(usize, 3);
                 }
 
-                const ifi_index: u32 = @intCast(ifi.index);
-                if (parsed_ifname_len == 0) {
-                    if (watcher.lookupCachedIfName(ifi_index)) |cached| {
-                        parsed_ifname = cached.name;
-                        parsed_ifname_len = cached.len;
+                if (ifi.index > 0) {
+                    const ifi_index: u32 = @intCast(ifi.index);
+                    if (parsed_ifname_len == 0) {
+                        if (watcher.lookupCachedIfName(ifi_index)) |cached| {
+                            parsed_ifname = cached.name;
+                            parsed_ifname_len = cached.len;
+                        } else {
+                            const ifn_slice = std.fmt.bufPrint(&parsed_ifname, "ifindex_{d}", .{ifi.index}) catch "unknown";
+                            parsed_ifname_len = @intCast(ifn_slice.len);
+                        }
                     } else {
-                        const ifn_slice = std.fmt.bufPrint(&parsed_ifname, "ifindex_{d}", .{ifi.index}) catch "unknown";
-                        parsed_ifname_len = @intCast(ifn_slice.len);
-                    }
-                } else {
-                    const name_slice = parsed_ifname[0..parsed_ifname_len];
-                    if (msg_type == RTM_NEWLINK) {
-                        if (watcher.findIfIndexByName(name_slice)) |old_idx| {
-                            if (old_idx != ifi_index and watcher.isWatched(name_slice)) {
-                                watcher.queue.push(.{ .InterfaceIndexChanged = .{
-                                    .iface = parsed_ifname,
-                                    .iface_len = parsed_ifname_len,
-                                    .old_ifindex = old_idx,
-                                    .new_ifindex = ifi_index,
-                                } });
+                        const name_slice = parsed_ifname[0..parsed_ifname_len];
+                        if (msg_type == RTM_NEWLINK) {
+                            if (watcher.findIfIndexByName(name_slice)) |old_idx| {
+                                if (old_idx != ifi_index and watcher.isWatched(name_slice)) {
+                                    watcher.queue.push(.{ .InterfaceIndexChanged = .{
+                                        .iface = parsed_ifname,
+                                        .iface_len = parsed_ifname_len,
+                                        .old_ifindex = old_idx,
+                                        .new_ifindex = ifi_index,
+                                    } });
+                                }
                             }
                         }
+                        watcher.cacheIfIndex(ifi_index, name_slice);
                     }
-                    watcher.cacheIfIndex(ifi_index, name_slice);
-                }
 
-                if (watcher.isWatched(parsed_ifname[0..parsed_ifname_len])) {
-                    watcher.queue.push(.{ .InterfaceStateChanged = .{
-                        .iface = parsed_ifname,
-                        .iface_len = parsed_ifname_len,
-                        .ifindex = ifi_index,
-                        .is_up = is_up,
-                    } });
+                    if (watcher.isWatched(parsed_ifname[0..parsed_ifname_len])) {
+                        watcher.queue.push(.{ .InterfaceStateChanged = .{
+                            .iface = parsed_ifname,
+                            .iface_len = parsed_ifname_len,
+                            .ifindex = ifi_index,
+                            .is_up = is_up,
+                        } });
+                    }
                 }
             }
         } else if (msg_type == RTM_NEWROUTE or msg_type == RTM_DELROUTE) {
@@ -1106,18 +1155,55 @@ const ifaddrs_t = extern struct {
     ifa_next: ?*ifaddrs_t,
     ifa_name: ?[*:0]const u8,
     ifa_flags: c_uint,
-    ifa_addr: ?*std.posix.sockaddr,
-    ifa_netmask: ?*std.posix.sockaddr,
+    ifa_addr: ?*os_compat.posix.sockaddr,
+    ifa_netmask: ?*os_compat.posix.sockaddr,
     ifa_ifu: extern union {
-        ifu_broadaddr: ?*std.posix.sockaddr,
-        ifu_dstaddr: ?*std.posix.sockaddr,
+        ifu_broadaddr: ?*os_compat.posix.sockaddr,
+        ifu_dstaddr: ?*os_compat.posix.sockaddr,
     },
     ifa_data: ?*anyopaque,
 };
 
-extern "c" fn getifaddrs(ifap: *?*ifaddrs_t) c_int;
-extern "c" fn freeifaddrs(ifa: ?*ifaddrs_t) void;
-extern "c" fn if_nametoindex(ifname: [*:0]const u8) c_uint;
+const PosixNetIf = struct {
+    extern "c" fn getifaddrs(ifap: *?*ifaddrs_t) c_int;
+    extern "c" fn freeifaddrs(ifa: ?*ifaddrs_t) void;
+    extern "c" fn if_nametoindex(ifname: [*:0]const u8) c_uint;
+    extern "c" fn if_indextoname(ifindex: c_uint, ifname: [*]u8) ?[*]u8;
+};
+
+fn getifaddrs(ifap: *?*ifaddrs_t) c_int {
+    if (os_compat.is_windows) {
+        ifap.* = null;
+        return -1;
+    }
+    return PosixNetIf.getifaddrs(ifap);
+}
+
+fn freeifaddrs(ifa: ?*ifaddrs_t) void {
+    if (os_compat.is_windows) return;
+    PosixNetIf.freeifaddrs(ifa);
+}
+
+pub fn if_nametoindex(ifname: [*:0]const u8) c_uint {
+    if (!os_compat.is_linux) {
+        if (std.mem.eql(u8, std.mem.span(ifname), "lo")) return 1;
+        if (os_compat.is_windows) return 0;
+    }
+    return PosixNetIf.if_nametoindex(ifname);
+}
+
+pub fn if_indextoname(ifindex: c_uint, ifname: [*]u8) ?[*]u8 {
+    if (!os_compat.is_linux) {
+        if (ifindex == 1) {
+            ifname[0] = 'l';
+            ifname[1] = 'o';
+            ifname[2] = 0;
+            return ifname;
+        }
+        if (os_compat.is_windows) return null;
+    }
+    return PosixNetIf.if_indextoname(ifindex, ifname);
+}
 
 /// Enumerate existing non-APIPA IPv4/IPv6 addresses with interface names and deprecated flags at startup.
 pub fn queryInitialAddresses(allocator: std.mem.Allocator) ![]NetEvent {
@@ -1142,8 +1228,8 @@ fn queryInitialAddressesNetlink(allocator: std.mem.Allocator) ![]NetEvent {
     const fd: i32 = @intCast(fd_raw);
     defer _ = linux.close(fd);
 
-    var tv = std.posix.timeval{ .sec = 1, .usec = 0 };
-    _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    var tv = os_compat.posix.timeval{ .sec = 1, .usec = 0 };
+    _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
 
     const DumpRequest = extern struct {
         hdr: linux.nlmsghdr,
@@ -1320,12 +1406,12 @@ fn queryInitialAddressesFallback(allocator: std.mem.Allocator) ![]NetEvent {
         if (raw_name.len == 0 or raw_name.len >= IFNAMSIZ) continue;
 
         var parsed_ip: ?IpAddr = null;
-        if (sa.family == std.posix.AF.INET) {
-            const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+        if (sa.family == os_compat.posix.AF.INET) {
+            const in: *const os_compat.posix.sockaddr.in = @ptrCast(@alignCast(sa));
             const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
             parsed_ip = IpAddr{ .v4 = bytes };
-        } else if (sa.family == std.posix.AF.INET6) {
-            const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+        } else if (sa.family == os_compat.posix.AF.INET6) {
+            const in6: *const os_compat.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
             parsed_ip = IpAddr{ .v6 = in6.addr };
         }
 
@@ -1380,6 +1466,15 @@ test "IpAddr and SocketAddr basics" {
     const sa6 = SocketAddr.parse("[fe80::1%3]:8530", 53).?;
     try std.testing.expectEqual(@as(u16, 8530), sa6.port);
     try std.testing.expectEqual(@as(?u32, 3), sa6.scope_id);
+
+    // Reject invalid IPv6 "::" variants
+    try std.testing.expect(IpAddr.parse("1::2::3") == null);
+    try std.testing.expect(IpAddr.parse("1:2:3:4::5:6:7:8") == null);
+    try std.testing.expect(IpAddr.parse(":::1") == null);
+    try std.testing.expect(IpAddr.parse(":1:2:3:4:5:6:7") == null);
+    try std.testing.expect(IpAddr.parse("1:2:3:4:5:6:7:") == null);
+    try std.testing.expect(IpAddr.parse("::") != null);
+    try std.testing.expect(IpAddr.parse("2001:db8:0:0:0:0:2:1") != null);
 }
 
 test "EventQueue push and pop" {

@@ -1,6 +1,7 @@
 //! Transport layer and protocol definitions for PolarDNS upstreams.
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
@@ -10,7 +11,7 @@ const connection_pool = @import("connection_pool.zig");
 const tls = @import("tls.zig");
 const quic_client = @import("quic_client.zig");
 const net = utils.net;
-const linux = std.os.linux;
+const linux = os_compat.linux;
 
 pub const DEFAULT_DNS_PORT: u16 = 53;
 pub const DEFAULT_DOT_PORT: u16 = 853;
@@ -26,6 +27,7 @@ pub const UpstreamOptions = struct {
     mark: ?u32 = null,
     bootstrap: ?[]const u8 = null,
     cert_verify: bool = false,
+    cert_verify_set: bool = false,
     user_agent: ?[]const u8 = null,
 };
 
@@ -72,12 +74,10 @@ pub const UpstreamProtocol = union(enum) {
         return (resp[2] & 0x02) != 0;
     }
 
-    /// Check if DNS response has a valid non-truncated header with QR=1 and RCODE 0 or 3.
+    /// Check if DNS response has a valid non-truncated header with QR=1, RCODE 0 or 3, and no EDNS extended RCODE error.
     pub fn isGoodResponse(resp: []const u8) bool {
-        if (resp.len < 12) return false;
-        const is_response = (resp[2] & 0x80) != 0;
-        const rcode = resp[3] & 0x0F;
-        return is_response and !isTruncated(resp) and (rcode == 0 or rcode == 3);
+        const view = dns.DnsView.parse(resp) orelse return false;
+        return view.isCacheable();
     }
 
     /// Check if DNS response has a valid DNS header with QR=1 (usable as fallback e.g. SERVFAIL/TC=1).
@@ -93,6 +93,29 @@ pub const UpstreamProtocol = union(enum) {
             }),
             .ip6 => |ip6| {
                 const b = ip6.bytes;
+                if (ip6.interface.index != 0) {
+                    return std.fmt.bufPrint(buf, "{s}[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}%{d}]:{d}", .{
+                        prefix,
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        b[4],
+                        b[5],
+                        b[6],
+                        b[7],
+                        b[8],
+                        b[9],
+                        b[10],
+                        b[11],
+                        b[12],
+                        b[13],
+                        b[14],
+                        b[15],
+                        ip6.interface.index,
+                        ip6.port,
+                    });
+                }
                 return std.fmt.bufPrint(buf, "{s}[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}]:{d}", .{
                     prefix,
                     b[0],
@@ -119,15 +142,26 @@ pub const UpstreamProtocol = union(enum) {
 
     /// Format upstream identifier into buffer for logging and tracking.
     pub fn format(self: UpstreamProtocol, buf: []u8) ![]const u8 {
-        switch (self) {
-            .udp => |u| return formatIpEndpoint(buf, "udp://", u.addr),
-            .tcp => |t| return formatIpEndpoint(buf, "tcp://", t.addr),
-            .udp_and_tcp => |ut| return formatIpEndpoint(buf, "udp+tcp://", ut.addr),
-            .dot => |d| return std.fmt.bufPrint(buf, "tls://{s}:{d}", .{ d.hostname, d.port }),
-            .doh => |h| return std.fmt.bufPrint(buf, "doh:{s}", .{h.url}),
-            .doh_h3 => |h3| return std.fmt.bufPrint(buf, "h3:{s}", .{h3.url}),
-            .doq => |q| return std.fmt.bufPrint(buf, "doq://{s}:{d}", .{ q.hostname, q.port }),
+        const base = switch (self) {
+            .udp => |u| try formatIpEndpoint(buf, "udp://", u.addr),
+            .tcp => |t| try formatIpEndpoint(buf, "tcp://", t.addr),
+            .udp_and_tcp => |ut| try formatIpEndpoint(buf, "udp+tcp://", ut.addr),
+            .dot => |d| try std.fmt.bufPrint(buf, "tls://{s}:{d}", .{ d.hostname, d.port }),
+            .doh => |h| try std.fmt.bufPrint(buf, "doh:{s}", .{h.url}),
+            .doh_h3 => |h3| try std.fmt.bufPrint(buf, "h3:{s}", .{h3.url}),
+            .doq => |q| try std.fmt.bufPrint(buf, "doq://{s}:{d}", .{ q.hostname, q.port }),
+        };
+        const opts = self.options();
+        var len = base.len;
+        if (opts.mark) |m| {
+            const suffix = try std.fmt.bufPrint(buf[len..], "#mark={d}", .{m});
+            len += suffix.len;
         }
+        if (opts.bootstrap) |bs| {
+            const suffix = try std.fmt.bufPrint(buf[len..], "#bootstrap={s}", .{bs});
+            len += suffix.len;
+        }
+        return buf[0..len];
     }
 };
 
@@ -140,7 +174,7 @@ pub fn validateUpstreamResponse(query: []const u8, resp: []const u8) bool {
     var q_buf: [256]u8 = undefined;
     if (dns.parser.parseQuestion(query, &q_buf)) |q_info| {
         const qdcount = (@as(u16, resp[4]) << 8) | resp[5];
-        if (qdcount == 0) return true;
+        if (qdcount == 0) return false;
         var r_buf: [256]u8 = undefined;
         const r_info = dns.parser.parseQuestion(resp, &r_buf) orelse return false;
         if (r_info.qtype != q_info.qtype) return false;
@@ -171,8 +205,10 @@ pub fn parseUpstreamOptionsStrict(raw_opts: []const u8) ?UpstreamOptions {
             } else if (std.mem.eql(u8, key, "cert_verify") or std.mem.eql(u8, key, "verify_cert")) {
                 if (std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1")) {
                     opts.cert_verify = true;
+                    opts.cert_verify_set = true;
                 } else if (std.mem.eql(u8, val, "false") or std.mem.eql(u8, val, "0")) {
                     opts.cert_verify = false;
+                    opts.cert_verify_set = true;
                 } else {
                     return null;
                 }
@@ -185,8 +221,10 @@ pub fn parseUpstreamOptionsStrict(raw_opts: []const u8) ?UpstreamOptions {
         } else {
             if (std.mem.eql(u8, trimmed, "cert_verify") or std.mem.eql(u8, trimmed, "verify_cert")) {
                 opts.cert_verify = true;
+                opts.cert_verify_set = true;
             } else if (std.mem.eql(u8, trimmed, "insecure") or std.mem.eql(u8, trimmed, "no_verify") or std.mem.eql(u8, trimmed, "skip_cert_verify")) {
                 opts.cert_verify = false;
+                opts.cert_verify_set = true;
             } else {
                 return null;
             }
@@ -276,11 +314,14 @@ pub fn parseUpstream(input: []const u8) ?UpstreamProtocol {
             }
         } else {
             const hash_opts = parseUpstreamOptionsStrict(after_hash) orelse return null;
-            if (hash_opts.mark != null) opts.mark = hash_opts.mark;
-            if (hash_opts.ca_certs != null) opts.ca_certs = hash_opts.ca_certs;
-            if (hash_opts.bootstrap != null) opts.bootstrap = hash_opts.bootstrap;
-            if (hash_opts.user_agent != null) opts.user_agent = hash_opts.user_agent;
-            if (hash_opts.cert_verify) opts.cert_verify = true;
+            if (opts.mark == null) opts.mark = hash_opts.mark;
+            if (opts.ca_certs == null) opts.ca_certs = hash_opts.ca_certs;
+            if (opts.bootstrap == null) opts.bootstrap = hash_opts.bootstrap;
+            if (opts.user_agent == null) opts.user_agent = hash_opts.user_agent;
+            if (hash_opts.cert_verify_set and !opts.cert_verify_set) {
+                opts.cert_verify = hash_opts.cert_verify;
+                opts.cert_verify_set = true;
+            }
             s = std.mem.trim(u8, s[0..hash_pos], " \t\r\n");
         }
     }
@@ -438,21 +479,21 @@ pub fn resolveViaUdp(
     }
 
     const is_ipv6 = (addr == .ip6);
-    const family: u32 = if (is_ipv6) std.posix.AF.INET6 else std.posix.AF.INET;
+    const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
 
-    const sock_rc = std.posix.system.socket(family, std.posix.SOCK.DGRAM, 0);
-    if (std.posix.errno(sock_rc) != .SUCCESS) return null;
-    const fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(fd);
+    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM, 0);
+    if (os_compat.posix.errno(sock_rc) != .SUCCESS) return null;
+    const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(fd);
 
     try utils.configureOutboundSocket(fd, is_ipv6, mark, null);
 
     const sa_res = utils.toSockaddr(addr);
-    const conn_rc = std.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
-    if (std.posix.errno(conn_rc) != .SUCCESS) return null;
+    const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
+    if (os_compat.posix.errno(conn_rc) != .SUCCESS) return null;
 
-    const send_rc = std.posix.system.sendto(fd, query.ptr, query.len, 0, null, 0);
-    if (std.posix.errno(send_rc) != .SUCCESS) return null;
+    const send_rc = os_compat.posix.system.sendto(fd, query.ptr, query.len, 0, null, 0);
+    if (os_compat.posix.errno(send_rc) != .SUCCESS) return null;
 
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
     var buf: [udp_mux.MAX_UDP_PAYLOAD_SIZE]u8 = undefined;
@@ -461,18 +502,18 @@ pub fn resolveViaUdp(
         const rem = deadline_ms - timer.nowMs();
         if (rem <= 0) return null;
 
-        var pfd = [_]std.posix.pollfd{
-            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+        var pfd = [_]os_compat.posix.pollfd{
+            .{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
         };
-        const poll_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+        const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
             if (err == error.Interrupted) continue;
             return null;
         };
         if (poll_res == 0) return null;
-        if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) return null;
+        if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) return null;
 
-        const recv_rc = std.posix.system.recvfrom(fd, &buf, buf.len, 0, null, null);
-        const r_err = std.posix.errno(recv_rc);
+        const recv_rc = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, null, null);
+        const r_err = os_compat.posix.errno(recv_rc);
         if (r_err == .AGAIN or r_err == .INTR) continue;
         if (r_err != .SUCCESS or recv_rc <= 0) return null;
 
@@ -482,26 +523,26 @@ pub fn resolveViaUdp(
     }
 }
 
-fn pollFdDeadline(fd: std.posix.system.fd_t, events: i16, deadline_ms: i64) bool {
+fn pollFdDeadline(fd: os_compat.posix.system.fd_t, events: i16, deadline_ms: i64) bool {
     while (true) {
         const rem = deadline_ms - timer.nowMs();
         if (rem <= 0) return false;
-        var pfd = [_]std.posix.pollfd{
+        var pfd = [_]os_compat.posix.pollfd{
             .{ .fd = fd, .events = events, .revents = 0 },
         };
-        const p_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+        const p_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
             if (err == error.Interrupted) continue;
             return false;
         };
         if (p_res == 0) return false;
-        if (pfd[0].revents & std.posix.POLL.ERR != 0) return false;
-        if ((events & std.posix.POLL.OUT != 0) and (pfd[0].revents & std.posix.POLL.HUP != 0)) return false;
+        if (pfd[0].revents & os_compat.posix.POLL.ERR != 0) return false;
+        if ((events & os_compat.posix.POLL.OUT != 0) and (pfd[0].revents & os_compat.posix.POLL.HUP != 0)) return false;
         return true;
     }
 }
 
 fn exchangeTcpOnConn(
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     write_buf: []const u8,
     deadline_ms: i64,
     query: []const u8,
@@ -509,8 +550,8 @@ fn exchangeTcpOnConn(
 ) !?[]u8 {
     var total_written: usize = 0;
     while (total_written < write_buf.len) {
-        if (!pollFdDeadline(fd, std.posix.POLL.OUT, deadline_ms)) return null;
-        const rc = std.posix.system.sendto(
+        if (!pollFdDeadline(fd, os_compat.posix.POLL.OUT, deadline_ms)) return null;
+        const rc = os_compat.posix.system.sendto(
             fd,
             write_buf[total_written..].ptr,
             write_buf.len - total_written,
@@ -518,7 +559,7 @@ fn exchangeTcpOnConn(
             null,
             0,
         );
-        const err = std.posix.errno(rc);
+        const err = os_compat.posix.errno(rc);
         if (err == .AGAIN or err == .INTR) continue;
         if (err != .SUCCESS or rc <= 0) return null;
         total_written += @intCast(rc);
@@ -527,9 +568,9 @@ fn exchangeTcpOnConn(
     var len_buf: [2]u8 = undefined;
     var len_read: usize = 0;
     while (len_read < 2) {
-        if (!pollFdDeadline(fd, std.posix.POLL.IN, deadline_ms)) return null;
-        const rc = std.posix.system.recvfrom(fd, len_buf[len_read..].ptr, 2 - len_read, 0, null, null);
-        const err = std.posix.errno(rc);
+        if (!pollFdDeadline(fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
+        const rc = os_compat.posix.system.recvfrom(fd, len_buf[len_read..].ptr, 2 - len_read, 0, null, null);
+        const err = os_compat.posix.errno(rc);
         if (err == .AGAIN or err == .INTR) continue;
         if (err != .SUCCESS or rc <= 0) return null;
         len_read += @intCast(rc);
@@ -539,19 +580,21 @@ fn exchangeTcpOnConn(
     if (resp_len < 12 or resp_len > 65535) return null;
 
     var resp_buf = try allocator.alloc(u8, resp_len);
-    errdefer allocator.free(resp_buf);
+    var resp_ok = false;
+    defer if (!resp_ok) allocator.free(resp_buf);
 
     var resp_read: usize = 0;
     while (resp_read < resp_len) {
-        if (!pollFdDeadline(fd, std.posix.POLL.IN, deadline_ms)) return null;
-        const rc = std.posix.system.recvfrom(fd, resp_buf[resp_read..].ptr, resp_len - resp_read, 0, null, null);
-        const err = std.posix.errno(rc);
+        if (!pollFdDeadline(fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
+        const rc = os_compat.posix.system.recvfrom(fd, resp_buf[resp_read..].ptr, resp_len - resp_read, 0, null, null);
+        const err = os_compat.posix.errno(rc);
         if (err == .AGAIN or err == .INTR) continue;
         if (err != .SUCCESS or rc <= 0) return null;
         resp_read += @intCast(rc);
     }
 
     if (!validateUpstreamResponse(query, resp_buf)) return null;
+    resp_ok = true;
     return resp_buf;
 }
 
@@ -564,15 +607,33 @@ pub fn resolveViaTcp(
     timeout_ms: u64,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
+    return resolveViaTcpMeasured(query, addr, pool, mark, timeout_ms, allocator, null);
+}
+
+pub fn resolveViaTcpMeasured(
+    query: []const u8,
+    addr: net.IpAddress,
+    pool: ?*connection_pool.ConnectionPool,
+    mark: ?u32,
+    timeout_ms: u64,
+    allocator: std.mem.Allocator,
+    out_exchange_rtt_ms: ?*u32,
+) !?[]u8 {
     if (query.len < 2 or query.len > 65535) return null;
 
-    var prefix: [2]u8 = undefined;
-    prefix[0] = @truncate(query.len >> 8);
-    prefix[1] = @truncate(query.len & 0xFF);
+    var stack_buf: [514]u8 = undefined;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |hb| allocator.free(hb);
 
-    var write_buf = try allocator.alloc(u8, 2 + query.len);
-    defer allocator.free(write_buf);
-    @memcpy(write_buf[0..2], &prefix);
+    const write_buf: []u8 = if (2 + query.len <= stack_buf.len)
+        stack_buf[0 .. 2 + query.len]
+    else blk: {
+        const hb = try allocator.alloc(u8, 2 + query.len);
+        heap_buf = hb;
+        break :blk hb;
+    };
+    write_buf[0] = @truncate(query.len >> 8);
+    write_buf[1] = @truncate(query.len & 0xFF);
     @memcpy(write_buf[2..], query);
 
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
@@ -584,8 +645,12 @@ pub fn resolveViaTcp(
             if (rem <= 0) return null;
 
             const conn = p.lease(addr, mark, @intCast(rem)) catch return null;
+            const ex_start = timer.nowMs();
             const resp = exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator) catch null;
             if (resp) |r| {
+                if (out_exchange_rtt_ms) |rtt_ptr| {
+                    rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex_start));
+                }
                 p.release(addr, mark, conn);
                 return r;
             }
@@ -596,7 +661,14 @@ pub fn resolveViaTcp(
 
     const conn = connection_pool.connectNonBlocking(addr, mark, timeout_ms) catch return null;
     defer conn.close();
-    return try exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator);
+    const ex_start = timer.nowMs();
+    const resp = try exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator);
+    if (resp != null) {
+        if (out_exchange_rtt_ms) |rtt_ptr| {
+            rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex_start));
+        }
+    }
+    return resp;
 }
 
 // --------------------------------------------------------------------------------
@@ -787,38 +859,11 @@ fn resolveConnectIp(host: []const u8, port: u16) ?net.IpAddress {
         return net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
     }
 
-    var host_z: [256:0]u8 = undefined;
-    if (host.len >= host_z.len) return null;
-    @memcpy(host_z[0..host.len], host);
-    host_z[host.len] = 0;
-
-    var hints: std.posix.addrinfo = std.mem.zeroes(std.posix.addrinfo);
-    hints.family = std.posix.AF.UNSPEC;
-    hints.socktype = std.posix.SOCK.STREAM;
-
-    var res: ?*std.posix.addrinfo = null;
-    const rc = std.c.getaddrinfo(&host_z, null, &hints, &res);
-    if (@intFromEnum(rc) != 0 or res == null) return null;
-    defer std.c.freeaddrinfo(res.?);
-
-    var cur = res;
-    while (cur) |info| : (cur = info.next) {
-        if (info.addr) |sa| {
-            if (utils.fromSockaddr(sa)) |parsed| {
-                var a = parsed;
-                switch (a) {
-                    .ip4 => |*v4| v4.port = port,
-                    .ip6 => |*v6| v6.port = port,
-                }
-                return a;
-            }
-        }
-    }
     return null;
 }
 
 const IoStream = struct {
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     ssl: ?*tls.c.SSL = null,
 
     fn writeAll(self: *const IoStream, data: []const u8, deadline_ms: i64) bool {
@@ -833,16 +878,16 @@ const IoStream = struct {
                 } else {
                     const err = tls.c.SSL_get_error(ssl, ret);
                     if (err == tls.c.SSL_ERROR_WANT_WRITE or err == tls.c.SSL_ERROR_WANT_READ) {
-                        const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) std.posix.POLL.IN else std.posix.POLL.OUT;
+                        const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
                         if (!pollFdDeadline(self.fd, ev, deadline_ms)) return false;
                     } else {
                         return false;
                     }
                 }
             } else {
-                if (!pollFdDeadline(self.fd, std.posix.POLL.OUT, deadline_ms)) return false;
-                const rc = std.posix.system.sendto(self.fd, data[off..].ptr, data.len - off, linux.MSG.NOSIGNAL, null, 0);
-                const err = std.posix.errno(rc);
+                if (!pollFdDeadline(self.fd, os_compat.posix.POLL.OUT, deadline_ms)) return false;
+                const rc = os_compat.posix.system.sendto(self.fd, data[off..].ptr, data.len - off, linux.MSG.NOSIGNAL, null, 0);
+                const err = os_compat.posix.errno(rc);
                 if (err == .AGAIN or err == .INTR) continue;
                 if (err != .SUCCESS or rc <= 0) return false;
                 off += @intCast(rc);
@@ -860,15 +905,15 @@ const IoStream = struct {
                 const err = tls.c.SSL_get_error(ssl, r);
                 if (err == tls.c.SSL_ERROR_ZERO_RETURN) return 0;
                 if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
-                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) std.posix.POLL.IN else std.posix.POLL.OUT;
+                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
                     if (!pollFdDeadline(self.fd, ev, deadline_ms)) return null;
                     continue;
                 }
                 return null;
             } else {
-                if (!pollFdDeadline(self.fd, std.posix.POLL.IN, deadline_ms)) return null;
-                const rc = std.posix.system.recvfrom(self.fd, buf.ptr, buf.len, 0, null, null);
-                const err = std.posix.errno(rc);
+                if (!pollFdDeadline(self.fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
+                const rc = os_compat.posix.system.recvfrom(self.fd, buf.ptr, buf.len, 0, null, null);
+                const err = os_compat.posix.errno(rc);
                 if (err == .AGAIN or err == .INTR) continue;
                 if (err != .SUCCESS) return null;
                 return @intCast(rc);
@@ -886,24 +931,35 @@ const IoStream = struct {
         return true;
     }
 
-    fn isDead(self: *const IoStream) bool {
-        var pfd = [_]std.posix.pollfd{
-            .{ .fd = self.fd, .events = std.posix.POLL.IN | std.posix.POLL.ERR | std.posix.POLL.HUP, .revents = 0 },
+    fn isDead(self: *const IoStream, is_h2: bool) bool {
+        var pfd = [_]os_compat.posix.pollfd{
+            .{ .fd = self.fd, .events = os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP, .revents = 0 },
         };
-        const res = std.posix.poll(&pfd, 0) catch return true;
+        const res = os_compat.posix.poll(&pfd, 0) catch return true;
         if (res > 0) {
-            if (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP) != 0) return true;
-            if (pfd[0].revents & std.posix.POLL.IN != 0) {
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) return true;
+            if (pfd[0].revents & os_compat.posix.POLL.IN != 0) {
                 var peek_b: [1]u8 = undefined;
-                const rc = std.posix.system.recv(self.fd, &peek_b, 1, std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT);
-                const err = std.posix.errno(rc);
+                const rc = os_compat.posix.system.recv(self.fd, &peek_b, 1, os_compat.posix.MSG.PEEK | os_compat.posix.MSG.DONTWAIT);
+                const err = os_compat.posix.errno(rc);
+                if (err == .AGAIN) return false;
                 if (err != .SUCCESS or rc == 0) return true;
-                // Note: for HTTP/2, incoming server settings/ping/goaway might arrive while idle; allow H2 reader to handle if needed
+                // On HTTP/1.1, stray unread bytes on an idle connection indicate desync/pipelined junk
+                if (!is_h2 and rc > 0) return true;
             }
         }
         return false;
     }
 };
+
+fn isHttpStatus200(status_line: []const u8) bool {
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.")) return false;
+    const sp = std.mem.indexOfScalar(u8, status_line, ' ') orelse return false;
+    const after = status_line[sp + 1 ..];
+    if (after.len < 3) return false;
+    if (!std.mem.eql(u8, after[0..3], "200")) return false;
+    return after.len == 3 or after[3] == ' ';
+}
 
 fn tunnelHttpConnect(io: *const IoStream, spec: ProxySpec, target_authority: []const u8, deadline_ms: i64) bool {
     var req_buf: [1024]u8 = undefined;
@@ -935,7 +991,7 @@ fn tunnelHttpConnect(io: *const IoStream, spec: ProxySpec, target_authority: []c
         if (std.mem.indexOf(u8, resp_buf[0..rlen], "\r\n\r\n")) |_| {
             const first_line_end = std.mem.indexOf(u8, resp_buf[0..rlen], "\r\n") orelse return false;
             const status_line = resp_buf[0..first_line_end];
-            return std.mem.indexOf(u8, status_line, " 200") != null;
+            return isHttpStatus200(status_line);
         }
     }
     return false;
@@ -1234,6 +1290,7 @@ const DohConn = struct {
     io: IoStream,
     is_h2: bool = false,
     h2_initialized: bool = false,
+    h2_conn_consumed: u32 = 0,
     next_stream_id: u31 = 1,
     last_used_ms: i64 = 0,
     keep_alive_ok: bool = true,
@@ -1247,7 +1304,7 @@ const DohConn = struct {
                 self.io.ssl = null;
             }
         }
-        _ = std.posix.system.close(self.io.fd);
+        _ = os_compat.posix.system.close(self.io.fd);
         self.dead = true;
     }
 
@@ -1306,6 +1363,7 @@ const DohConn = struct {
         var waiting_continuation = false;
         var headers_ok = false;
         var headers_checked = false;
+        var stream_consumed: u32 = 0;
 
         while (true) {
             const frame = (readH2Frame(&self.io, allocator, deadline_ms, &frame_buf) catch {
@@ -1331,7 +1389,12 @@ const DohConn = struct {
                 0x07 => { // GOAWAY
                     self.keep_alive_ok = false;
                     self.dead = true;
-                    if (frame.stream_id < stream_id) return null;
+                    if (payload.len < 8) return null;
+                    const last_stream_id: u31 = @intCast(((@as(u32, payload[0] & 0x7F) << 24) |
+                        (@as(u32, payload[1]) << 16) |
+                        (@as(u32, payload[2]) << 8) |
+                        payload[3]));
+                    if (last_stream_id < stream_id) return null;
                 },
                 0x08 => {}, // WINDOW_UPDATE
                 0x03 => { // RST_STREAM
@@ -1377,6 +1440,20 @@ const DohConn = struct {
                     }
                 },
                 0x00 => { // DATA
+                    if (frame.payload_len > 0) {
+                        const inc: u32 = @intCast(@min(frame.payload_len, std.math.maxInt(u31)));
+                        self.h2_conn_consumed +|= inc;
+                        if (self.h2_conn_consumed >= 32768) {
+                            var wu: [4]u8 = undefined;
+                            std.mem.writeInt(u32, &wu, self.h2_conn_consumed & 0x7FFF_FFFF, .big);
+                            if (!sendH2Frame(&self.io, 0x08, 0x00, 0, &wu, deadline_ms)) {
+                                self.dead = true;
+                                return null;
+                            }
+                            self.h2_conn_consumed = 0;
+                        }
+                    }
+
                     if (frame.stream_id != stream_id) continue;
                     var slice = payload;
                     if ((frame.flags & 0x08) != 0) {
@@ -1390,6 +1467,21 @@ const DohConn = struct {
                         return null;
                     }
                     try body_accum.appendSlice(allocator, slice);
+
+                    if ((frame.flags & 0x01) == 0 and frame.payload_len > 0) {
+                        const s_inc: u32 = @intCast(@min(frame.payload_len, std.math.maxInt(u31)));
+                        stream_consumed +|= s_inc;
+                        if (stream_consumed >= 32768) {
+                            var swu: [4]u8 = undefined;
+                            std.mem.writeInt(u32, &swu, stream_consumed & 0x7FFF_FFFF, .big);
+                            if (!sendH2Frame(&self.io, 0x08, 0x00, stream_id, &swu, deadline_ms)) {
+                                self.dead = true;
+                                return null;
+                            }
+                            stream_consumed = 0;
+                        }
+                    }
+
                     if ((frame.flags & 0x01) != 0) break;
                 },
                 else => {},
@@ -1479,7 +1571,7 @@ const DohConn = struct {
         // Parse status line
         const line_end = std.mem.indexOf(u8, hdr_bytes, "\r\n") orelse hend;
         const status_line = hdr_bytes[0..line_end];
-        if (std.mem.indexOf(u8, status_line, " 200") == null) return null;
+        if (!isHttpStatus200(status_line)) return null;
 
         // Parse headers
         var content_length: ?usize = null;
@@ -1566,7 +1658,31 @@ const DohConn = struct {
                     return null;
                 };
                 pos += crlf_rel + 2;
-                if (chunk_len == 0) break;
+                if (chunk_len == 0) {
+                    // Drain optional trailers and final terminating \r\n to keep HTTP/1.1 keep-alive framing clean.
+                    var end_found = false;
+                    while (true) {
+                        const tail = raw.items[pos..];
+                        if (std.mem.startsWith(u8, tail, "\r\n")) {
+                            pos += 2;
+                            end_found = true;
+                            break;
+                        }
+                        if (std.mem.indexOf(u8, tail, "\r\n\r\n")) |t_end| {
+                            pos += t_end + 4;
+                            end_found = true;
+                            break;
+                        }
+                        const n = self.io.readSome(&chunk, deadline_ms) orelse break;
+                        if (n == 0) break;
+                        if (raw.items.len + n > MAX_DOH_RESPONSE_SIZE + 8192) break;
+                        try raw.appendSlice(allocator, chunk[0..n]);
+                    }
+                    if (!end_found) {
+                        self.keep_alive_ok = false;
+                    }
+                    break;
+                }
                 if (decoded.items.len + chunk_len > MAX_DOH_RESPONSE_SIZE) {
                     self.dead = true;
                     return null;
@@ -1628,12 +1744,16 @@ const SingleDohPool = struct {
 /// Thread-safe client pool for DNS-over-HTTPS (DoH, RFC 8484) supporting HTTP/1.1, HTTP/2,
 /// isolated OpenSSL TLS verification, SO_MARK, bootstrap IPs, and HTTP CONNECT / SOCKS5 proxies.
 pub const DohClientPool = struct {
+    pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8) ?net.IpAddress;
+
     lock: timer.SpinLock = .{},
     allocator: std.mem.Allocator,
     max_conns_per_upstream: usize = DEFAULT_MAX_DOH_CONNS_PER_HOST,
     idle_timeout_ms: u64 = DEFAULT_DOH_IDLE_TIMEOUT_MS,
     pools: std.StringHashMapUnmanaged(*SingleDohPool) = .empty,
     ssl_ctxs: std.StringHashMapUnmanaged(*tls.c.SSL_CTX) = .empty,
+    host_resolver_ctx: ?*anyopaque = null,
+    host_resolver_fn: ?HostResolverFn = null,
 
     pub fn init(allocator: std.mem.Allocator) DohClientPool {
         return .{ .allocator = allocator };
@@ -1647,49 +1767,102 @@ pub const DohClientPool = struct {
         };
     }
 
-    pub fn deinit(self: *DohClientPool) void {
+    pub fn setHostResolver(self: *DohClientPool, ctx: ?*anyopaque, resolver_fn: ?HostResolverFn) void {
         self.lock.lock();
         defer self.lock.unlock();
+        self.host_resolver_ctx = ctx;
+        self.host_resolver_fn = resolver_fn;
+    }
 
-        var it = self.pools.iterator();
+    pub fn deinit(self: *DohClientPool) void {
+        self.lock.lock();
+        var pools = self.pools;
+        var ssl_ctxs = self.ssl_ctxs;
+        self.pools = .empty;
+        self.ssl_ctxs = .empty;
+        self.lock.unlock();
+
+        var it = pools.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.deinit(self.allocator);
             self.allocator.destroy(entry.value_ptr.*);
         }
-        self.pools.deinit(self.allocator);
+        pools.deinit(self.allocator);
 
         if (build_options.enable_tls) {
-            var ctx_it = self.ssl_ctxs.iterator();
+            var ctx_it = ssl_ctxs.iterator();
             while (ctx_it.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
                 tls.c.SSL_CTX_free(entry.value_ptr.*);
             }
         }
-        self.ssl_ctxs.deinit(self.allocator);
+        ssl_ctxs.deinit(self.allocator);
     }
 
     pub fn pruneIdle(self: *DohClientPool) usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const Candidate = struct {
+            pool: *SingleDohPool,
+            conn: DohConn,
+        };
+        var candidates: std.ArrayList(Candidate) = .empty;
+        defer candidates.deinit(self.allocator);
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            var it = self.pools.iterator();
+            while (it.next()) |entry| {
+                const p = entry.value_ptr.*;
+                while (p.conns.pop()) |c| {
+                    candidates.append(self.allocator, .{ .pool = p, .conn = c }) catch {
+                        p.conns.append(self.allocator, c) catch {};
+                        break;
+                    };
+                }
+            }
+        }
 
         const now = timer.nowMs();
         var pruned: usize = 0;
-        var it = self.pools.iterator();
-        while (it.next()) |entry| {
-            const p = entry.value_ptr.*;
-            var i: usize = 0;
-            while (i < p.conns.items.len) {
-                var c = &p.conns.items[i];
-                const expired = (now - c.last_used_ms > @as(i64, @intCast(self.idle_timeout_ms)));
-                if (expired or c.dead or c.io.isDead()) {
-                    c.close();
-                    _ = p.conns.swapRemove(i);
+        var survivors: std.ArrayList(Candidate) = .empty;
+        defer survivors.deinit(self.allocator);
+
+        for (candidates.items) |*item| {
+            const expired = (now - item.conn.last_used_ms > @as(i64, @intCast(self.idle_timeout_ms)));
+            if (expired or item.conn.dead or item.conn.io.isDead(item.conn.is_h2)) {
+                item.conn.close();
+                pruned += 1;
+            } else {
+                survivors.append(self.allocator, item.*) catch {
+                    item.conn.close();
                     pruned += 1;
+                };
+            }
+        }
+
+        var excess: std.ArrayList(DohConn) = .empty;
+        defer excess.deinit(self.allocator);
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            for (survivors.items) |item| {
+                if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
+                    item.pool.conns.append(self.allocator, item.conn) catch {
+                        var c_mut = item.conn;
+                        excess.append(self.allocator, c_mut) catch c_mut.close();
+                    };
                 } else {
-                    i += 1;
+                    var c_mut = item.conn;
+                    excess.append(self.allocator, c_mut) catch c_mut.close();
                 }
             }
+        }
+
+        for (excess.items) |*c| {
+            c.close();
+            pruned += 1;
         }
         return pruned;
     }
@@ -1736,27 +1909,46 @@ pub const DohClientPool = struct {
         url: *const ParsedDohUrl,
         resolved_ip: ?net.IpAddress,
         opts: UpstreamOptions,
+        proxy_opt: ?ProxySpec,
     ) ![]const u8 {
-        var ip_buf: [64]u8 = undefined;
+        var ip_buf: [80]u8 = undefined;
         const ip_str = if (resolved_ip) |ip_addr| switch (ip_addr) {
             .ip4 => |v4| try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}:{d}", .{ v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3], v4.port }),
-            .ip6 => |v6| try std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}]:{d}", .{
-                v6.bytes[0], v6.bytes[1], v6.bytes[2],  v6.bytes[3],  v6.bytes[4],  v6.bytes[5],  v6.bytes[6],  v6.bytes[7],
-                v6.bytes[8], v6.bytes[9], v6.bytes[10], v6.bytes[11], v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15],
-                v6.port,
-            }),
+            .ip6 => |v6| if (v6.interface.index != 0)
+                try std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}%{d}]:{d}", .{
+                    v6.bytes[0],  v6.bytes[1],  v6.bytes[2],  v6.bytes[3],
+                    v6.bytes[4],  v6.bytes[5],  v6.bytes[6],  v6.bytes[7],
+                    v6.bytes[8],  v6.bytes[9],  v6.bytes[10], v6.bytes[11],
+                    v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15],
+                    v6.interface.index,
+                    v6.port,
+                })
+            else
+                try std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}]:{d}", .{
+                    v6.bytes[0],  v6.bytes[1],  v6.bytes[2],  v6.bytes[3],
+                    v6.bytes[4],  v6.bytes[5],  v6.bytes[6],  v6.bytes[7],
+                    v6.bytes[8],  v6.bytes[9],  v6.bytes[10], v6.bytes[11],
+                    v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15],
+                    v6.port,
+                }),
         } else "auto";
+
+        var proxy_buf: [320]u8 = undefined;
+        const proxy_str = if (proxy_opt) |p|
+            try std.fmt.bufPrint(&proxy_buf, "{d}:{s}:{d}:{s}", .{ @intFromEnum(p.kind), p.host, p.port, p.user orelse "" })
+        else
+            "none";
 
         const https_u8: u8 = if (url.is_https) 1 else 0;
         const verify_u8: u8 = if (opts.cert_verify) 1 else 0;
         const ca_str = if (opts.cert_verify) (opts.ca_certs orelse "sys") else "none";
         if (opts.mark) |m| {
-            return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|m={d}|v={d}|ca={s}", .{
-                https_u8, url.host, url.port, ip_str, m, verify_u8, ca_str,
+            return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|m={d}|v={d}|ca={s}", .{
+                https_u8, url.host, url.port, ip_str, proxy_str, m, verify_u8, ca_str,
             });
         }
-        return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|v={d}|ca={s}", .{
-            https_u8, url.host, url.port, ip_str, verify_u8, ca_str,
+        return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|v={d}|ca={s}", .{
+            https_u8, url.host, url.port, ip_str, proxy_str, verify_u8, ca_str,
         });
     }
 
@@ -1778,23 +1970,44 @@ pub const DohClientPool = struct {
     }
 
     fn acquireOrReserve(self: *DohClientPool, key: []const u8) !AcquireRes {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var holding_slot = false;
+        while (true) {
+            const popped: ?DohConn = blk: {
+                self.lock.lock();
+                defer self.lock.unlock();
 
-        const p = try self.getOrCreatePoolLocked(key);
-        while (p.conns.items.len > 0) {
-            var c = p.conns.pop() orelse break;
-            if (!c.dead and !c.io.isDead()) {
-                p.active_leases += 1;
-                return .{ .reused = c };
+                const p = self.getOrCreatePoolLocked(key) catch |err| {
+                    if (holding_slot) {
+                        if (self.pools.get(key)) |ep| {
+                            if (ep.active_leases > 0) ep.active_leases -= 1;
+                        }
+                    }
+                    return err;
+                };
+                if (p.conns.items.len > 0) {
+                    if (!holding_slot) {
+                        if (p.active_leases >= self.max_conns_per_upstream) return .limit_reached;
+                        p.active_leases += 1;
+                        holding_slot = true;
+                    }
+                    break :blk p.conns.pop();
+                } else {
+                    if (!holding_slot) {
+                        if (p.active_leases >= self.max_conns_per_upstream) return .limit_reached;
+                        p.active_leases += 1;
+                    }
+                    return .create_slot;
+                }
+            };
+
+            if (popped) |conn_val| {
+                var c = conn_val;
+                if (!c.dead and !c.io.isDead(c.is_h2)) {
+                    return .{ .reused = c };
+                }
+                c.close();
             }
-            c.close();
         }
-        if (p.active_leases >= self.max_conns_per_upstream) {
-            return .limit_reached;
-        }
-        p.active_leases += 1;
-        return .create_slot;
     }
 
     fn releaseSlot(self: *DohClientPool, key: []const u8) void {
@@ -1808,30 +2021,52 @@ pub const DohClientPool = struct {
     fn returnOrClose(self: *DohClientPool, key: []const u8, conn_in: DohConn) void {
         var c = conn_in;
         const now = timer.nowMs();
-        const unusable = c.dead or !c.keep_alive_ok or c.io.isDead();
+        const unusable = c.dead or !c.keep_alive_ok or c.io.isDead(c.is_h2);
+        var should_close = unusable;
 
-        self.lock.lock();
-        defer self.lock.unlock();
-        const p = self.getOrCreatePoolLocked(key) catch {
-            c.close();
-            return;
-        };
-        if (p.active_leases > 0) p.active_leases -= 1;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            const p = self.getOrCreatePoolLocked(key) catch {
+                should_close = true;
+                return;
+            };
+            if (p.active_leases > 0) p.active_leases -= 1;
 
-        if (unusable or p.active_leases + p.conns.items.len >= self.max_conns_per_upstream) {
-            c.close();
-            return;
+            if (!unusable) {
+                if (p.active_leases + p.conns.items.len < self.max_conns_per_upstream) {
+                    c.last_used_ms = now;
+                    p.conns.append(self.allocator, c) catch {
+                        should_close = true;
+                    };
+                } else {
+                    should_close = true;
+                }
+            }
         }
-        c.last_used_ms = now;
-        p.conns.append(self.allocator, c) catch {
+        if (should_close) {
             c.close();
+        }
+    }
+
+    fn resolveHostViaPool(self: *DohClientPool, host: []const u8, port: u16, bootstrap: ?[]const u8) ?net.IpAddress {
+        if (resolveConnectIp(host, port)) |ip| return ip;
+        const r_ctx, const r_fn = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk .{ self.host_resolver_ctx, self.host_resolver_fn };
         };
+        if (r_fn) |f| {
+            return f(r_ctx, host, port, bootstrap);
+        }
+        return null;
     }
 
     fn connectFresh(
         self: *DohClientPool,
         url: *const ParsedDohUrl,
         resolved_ip: ?net.IpAddress,
+        proxy_opt: ?ProxySpec,
         opts: UpstreamOptions,
         deadline_ms: i64,
     ) !?DohConn {
@@ -1839,20 +2074,13 @@ pub const DohClientPool = struct {
             return error.TlsDisabled;
         }
 
-        const proxy_opt = selectProxyForTarget(url.is_https, url.host);
-
         var target_ip_opt: ?net.IpAddress = resolved_ip;
-        if (target_ip_opt == null) {
-            if (opts.bootstrap) |boot| {
-                target_ip_opt = net.IpAddress.parse(boot, url.port) catch null;
-            }
-        }
         if (target_ip_opt == null and (proxy_opt == null or proxy_opt.?.kind != .socks5h)) {
-            target_ip_opt = resolveConnectIp(url.host, url.port);
+            target_ip_opt = self.resolveHostViaPool(url.host, url.port, opts.bootstrap);
         }
 
         const connect_addr: net.IpAddress = if (proxy_opt) |proxy|
-            resolveConnectIp(proxy.host, proxy.port) orelse return null
+            self.resolveHostViaPool(proxy.host, proxy.port, opts.bootstrap) orelse return null
         else
             target_ip_opt orelse return null;
 
@@ -1860,7 +2088,8 @@ pub const DohClientPool = struct {
         if (rem <= 0) return null;
 
         var tcp_conn = connection_pool.connectNonBlocking(connect_addr, opts.mark, @intCast(rem)) catch return null;
-        errdefer tcp_conn.close();
+        var conn_handed_off = false;
+        defer if (!conn_handed_off) tcp_conn.close();
 
         var io = IoStream{ .fd = tcp_conn.fd };
         if (proxy_opt) |proxy| {
@@ -1875,7 +2104,8 @@ pub const DohClientPool = struct {
         if (url.is_https and build_options.enable_tls) {
             const ctx = try self.getOrCreateSslCtx(opts.cert_verify, opts.ca_certs);
             const ssl = tls.c.SSL_new(ctx) orelse return null;
-            errdefer tls.c.SSL_free(ssl);
+            var ssl_handed_off = false;
+            defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
 
             if (tls.c.SSL_set_fd(ssl, tcp_conn.fd) != 1) return null;
             const verify_addr = target_ip_opt orelse connect_addr;
@@ -1886,7 +2116,7 @@ pub const DohClientPool = struct {
                 if (ret == 1) break;
                 const err = tls.c.SSL_get_error(ssl, ret);
                 if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
-                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) std.posix.POLL.IN else std.posix.POLL.OUT;
+                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
                     if (!pollFdDeadline(tcp_conn.fd, ev, deadline_ms)) return null;
                 } else {
                     return null;
@@ -1902,8 +2132,10 @@ pub const DohClientPool = struct {
                 }
             }
             io.ssl = ssl;
+            ssl_handed_off = true;
         }
 
+        conn_handed_off = true;
         return DohConn{
             .io = io,
             .is_h2 = is_h2,
@@ -1920,24 +2152,40 @@ pub const DohClientPool = struct {
         opts: UpstreamOptions,
         timeout_ms: u64,
     ) !?[]u8 {
+        return self.resolveWithIpMeasured(allocator, url_str, resolved_ip, query_bytes, opts, timeout_ms, null);
+    }
+
+    pub fn resolveWithIpMeasured(
+        self: *DohClientPool,
+        allocator: std.mem.Allocator,
+        url_str: []const u8,
+        resolved_ip: ?net.IpAddress,
+        query_bytes: []const u8,
+        opts: UpstreamOptions,
+        timeout_ms: u64,
+        out_exchange_rtt_ms: ?*u32,
+    ) !?[]u8 {
         if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
         const parsed = parseDohUrl(url_str) catch return null;
         if (parsed.is_https and !build_options.enable_tls) {
             return error.TlsDisabled;
         }
 
+        const proxy_opt = selectProxyForTarget(parsed.is_https, parsed.host);
         const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-        var key_buf: [1400]u8 = undefined;
-        const pool_key = try formatPoolKey(&key_buf, &parsed, resolved_ip, opts);
+        var key_buf: [1600]u8 = undefined;
+        const pool_key = try formatPoolKey(&key_buf, &parsed, resolved_ip, opts, proxy_opt);
 
         switch (try self.acquireOrReserve(pool_key)) {
             .reused => |conn_val| {
                 var conn = conn_val;
+                const ex0 = timer.nowMs();
                 const res = if (conn.is_h2)
                     conn.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
                 else
                     conn.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
                 if (res catch null) |resp| {
+                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex0));
                     self.returnOrClose(pool_key, conn);
                     return resp;
                 }
@@ -1947,18 +2195,20 @@ pub const DohClientPool = struct {
                     self.releaseSlot(pool_key);
                     return null;
                 }
-                var fresh = (self.connectFresh(&parsed, resolved_ip, opts, deadline_ms) catch |err| {
+                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms) catch |err| {
                     self.releaseSlot(pool_key);
                     return err;
                 }) orelse {
                     self.releaseSlot(pool_key);
                     return null;
                 };
+                const ex1 = timer.nowMs();
                 const retry_res = if (fresh.is_h2)
                     fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
                 else
                     fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
                 if (retry_res catch null) |resp| {
+                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnOrClose(pool_key, fresh);
                     return resp;
                 }
@@ -1968,18 +2218,20 @@ pub const DohClientPool = struct {
             },
             .limit_reached => return error.ConnectionLimitReached,
             .create_slot => {
-                var fresh = (self.connectFresh(&parsed, resolved_ip, opts, deadline_ms) catch |err| {
+                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms) catch |err| {
                     self.releaseSlot(pool_key);
                     return err;
                 }) orelse {
                     self.releaseSlot(pool_key);
                     return null;
                 };
+                const ex1 = timer.nowMs();
                 const res = if (fresh.is_h2)
                     fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
                 else
                     fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
                 if (res catch null) |resp| {
+                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnOrClose(pool_key, fresh);
                     return resp;
                 }
@@ -2173,36 +2425,36 @@ test "transport: resolveViaDoh rejects unreachable url and disabled TLS" {
 test "transport: resolveViaDoh succeeds with RFC 8484 compliant mock DoH server" {
     const allocator = std.testing.allocator;
 
-    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
-    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(listen_fd);
+    const sock_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(listen_fd, 5);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(listen_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const port = std.mem.bigToNative(u16, bound_sa.port);
 
     const ServerThread = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
-            const client_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(client_rc) != .SUCCESS) return;
-            const cfd: std.posix.system.fd_t = @intCast(client_rc);
-            defer _ = std.posix.system.close(cfd);
+        fn run(lfd: os_compat.posix.system.fd_t) void {
+            const client_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(client_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(client_rc);
+            defer _ = os_compat.posix.system.close(cfd);
 
             var req_buf: [1024]u8 = undefined;
-            const n_read = std.posix.system.read(cfd, &req_buf, req_buf.len);
+            const n_read = os_compat.posix.system.read(cfd, &req_buf, req_buf.len);
             if (n_read <= 0) return;
 
             const req = req_buf[0..@intCast(n_read)];
@@ -2211,7 +2463,7 @@ test "transport: resolveViaDoh succeeds with RFC 8484 compliant mock DoH server"
 
             // RFC 8484 200 OK reply with 12 bytes DNS response
             const http_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00";
-            _ = std.posix.system.write(cfd, http_resp, http_resp.len);
+            _ = os_compat.posix.system.write(cfd, http_resp, http_resp.len);
         }
     };
 
@@ -2249,36 +2501,36 @@ test "transport: DohClientPool init, resolve, and clean deinit" {
 test "transport: DohClientPool successful resolution with mock server" {
     const allocator = std.testing.allocator;
 
-    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
-    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(listen_fd);
+    const sock_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(listen_fd, 5);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(listen_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const port = std.mem.bigToNative(u16, bound_sa.port);
 
     const MockServer = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
-            const client_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(client_rc) != .SUCCESS) return;
-            const cfd: std.posix.system.fd_t = @intCast(client_rc);
-            defer _ = std.posix.system.close(cfd);
+        fn run(lfd: os_compat.posix.system.fd_t) void {
+            const client_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(client_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(client_rc);
+            defer _ = os_compat.posix.system.close(cfd);
 
             var req_buf: [1024]u8 = undefined;
-            const n_read = std.posix.system.read(cfd, &req_buf, req_buf.len);
+            const n_read = os_compat.posix.system.read(cfd, &req_buf, req_buf.len);
             if (n_read <= 0) return;
 
             const req = req_buf[0..@intCast(n_read)];
@@ -2286,7 +2538,7 @@ test "transport: DohClientPool successful resolution with mock server" {
             if (std.mem.indexOf(u8, req, "application/dns-message") == null) return;
 
             const http_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\xef\xbe\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00";
-            _ = std.posix.system.write(cfd, http_resp, http_resp.len);
+            _ = os_compat.posix.system.write(cfd, http_resp, http_resp.len);
         }
     };
 
@@ -2313,38 +2565,38 @@ test "transport: DohClientPool successful resolution with mock server" {
 test "transport: DohClientPool rejects invalid content-type and retries stale keepalive" {
     const allocator = std.testing.allocator;
 
-    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
-    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(listen_fd);
+    const sock_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(listen_fd, 5);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(listen_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const port = std.mem.bigToNative(u16, bound_sa.port);
 
     const BadCtServer = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
-            const client_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(client_rc) != .SUCCESS) return;
-            const cfd: std.posix.system.fd_t = @intCast(client_rc);
-            defer _ = std.posix.system.close(cfd);
+        fn run(lfd: os_compat.posix.system.fd_t) void {
+            const client_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(client_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(client_rc);
+            defer _ = os_compat.posix.system.close(cfd);
 
             var req_buf: [1024]u8 = undefined;
-            _ = std.posix.system.read(cfd, &req_buf, req_buf.len);
+            _ = os_compat.posix.system.read(cfd, &req_buf, req_buf.len);
             const http_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00";
-            _ = std.posix.system.write(cfd, http_resp, http_resp.len);
+            _ = os_compat.posix.system.write(cfd, http_resp, http_resp.len);
         }
     };
 
@@ -2364,51 +2616,51 @@ test "transport: DohClientPool rejects invalid content-type and retries stale ke
 test "transport: resolveViaTcp retries once on stale pooled connection" {
     const allocator = std.testing.allocator;
 
-    const sock_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-    try std.testing.expect(std.posix.errno(sock_rc) == .SUCCESS);
-    const listen_fd: std.posix.system.fd_t = @intCast(sock_rc);
-    defer _ = std.posix.system.close(listen_fd);
+    const sock_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(sock_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
 
-    var sa = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(listen_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&sa)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
-    const listen_rc = std.posix.system.listen(listen_fd, 5);
-    try std.testing.expect(std.posix.errno(listen_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(listen_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    const listen_rc = os_compat.posix.system.listen(listen_fd, 5);
+    try std.testing.expect(os_compat.posix.errno(listen_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(listen_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const port = std.mem.bigToNative(u16, bound_sa.port);
     const target = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
 
     const TcpMock = struct {
-        fn run(lfd: std.posix.system.fd_t) void {
+        fn run(lfd: os_compat.posix.system.fd_t) void {
             // 1st conn: reply once, then immediately close
-            const c1_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(c1_rc) == .SUCCESS) {
-                const c1: std.posix.system.fd_t = @intCast(c1_rc);
+            const c1_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(c1_rc) == .SUCCESS) {
+                const c1: os_compat.posix.system.fd_t = @intCast(c1_rc);
                 var buf: [64]u8 = undefined;
-                _ = std.posix.system.read(c1, &buf, buf.len);
+                _ = os_compat.posix.system.read(c1, &buf, buf.len);
                 const reply1 = [_]u8{ 0, 12, 0xaa, 0xbb, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0 };
-                _ = std.posix.system.write(c1, &reply1, reply1.len);
+                _ = os_compat.posix.system.write(c1, &reply1, reply1.len);
                 // Wait for second query on c1 then close without answering -> forces stale retry!
-                _ = std.posix.system.read(c1, &buf, buf.len);
-                _ = std.posix.system.close(c1);
+                _ = os_compat.posix.system.read(c1, &buf, buf.len);
+                _ = os_compat.posix.system.close(c1);
             }
             // 2nd conn: answer properly
-            const c2_rc = std.posix.system.accept(lfd, null, null);
-            if (std.posix.errno(c2_rc) == .SUCCESS) {
-                const c2: std.posix.system.fd_t = @intCast(c2_rc);
+            const c2_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(c2_rc) == .SUCCESS) {
+                const c2: os_compat.posix.system.fd_t = @intCast(c2_rc);
                 var buf: [64]u8 = undefined;
-                _ = std.posix.system.read(c2, &buf, buf.len);
+                _ = os_compat.posix.system.read(c2, &buf, buf.len);
                 const reply2 = [_]u8{ 0, 12, 0xcc, 0xdd, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0 };
-                _ = std.posix.system.write(c2, &reply2, reply2.len);
-                _ = std.posix.system.close(c2);
+                _ = os_compat.posix.system.write(c2, &reply2, reply2.len);
+                _ = os_compat.posix.system.close(c2);
             }
         }
     };
@@ -2427,4 +2679,65 @@ test "transport: resolveViaTcp retries once on stale pooled connection" {
     const r2 = (try resolveViaTcp(&q2, target, &tcp_pool, null, 1000, allocator)).?;
     defer allocator.free(r2);
     try std.testing.expectEqual(@as(u8, 0xcc), r2[0]);
+}
+
+test "transport: UpstreamProtocol.format preserves default and distinguishes mark/bootstrap" {
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var b3: [256]u8 = undefined;
+    var b4: [256]u8 = undefined;
+
+    const up_plain = parseUpstream("8.8.8.8:53").?;
+    try std.testing.expectEqualStrings("udp+tcp://8.8.8.8:53", try up_plain.format(&b1));
+
+    const up_mark = parseUpstream("8.8.8.8:53#mark=42").?;
+    try std.testing.expectEqualStrings("udp+tcp://8.8.8.8:53#mark=42", try up_mark.format(&b2));
+
+    const up_boot = parseUpstream("tls://dns.google:853#bootstrap=1.1.1.1").?;
+    try std.testing.expectEqualStrings("tls://dns.google:853#bootstrap=1.1.1.1", try up_boot.format(&b3));
+
+    const up_both = parseUpstream("tls://dns.google:853#mark=7,bootstrap=9.9.9.9,insecure").?;
+    try std.testing.expectEqualStrings("tls://dns.google:853#mark=7#bootstrap=9.9.9.9", try up_both.format(&b4));
+    try std.testing.expect(up_both.dot.opts.cert_verify_set);
+    try std.testing.expect(!up_both.dot.opts.cert_verify);
+}
+
+test "transport: validateUpstreamResponse rejects QDCOUNT==0 when query has question" {
+    var qbuf: [128]u8 = undefined;
+    const query = dns.builder.buildQuery("example.com", 1, 0x1234, &qbuf).?;
+    const resp_no_qd = [_]u8{ 0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    try std.testing.expect(!validateUpstreamResponse(query, &resp_no_qd));
+}
+
+test "transport: isHttpStatus200 strict status line and scope_id keys" {
+    try std.testing.expect(isHttpStatus200("HTTP/1.1 200 OK"));
+    try std.testing.expect(isHttpStatus200("HTTP/1.0 200"));
+    try std.testing.expect(!isHttpStatus200("HTTP/1.1 404 Not Found 200"));
+    try std.testing.expect(!isHttpStatus200("HTTP/1.1 2000 OK"));
+    try std.testing.expect(!isHttpStatus200("NOTHTTP 200 OK"));
+
+    const a1 = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .port = 53,
+        .flow = 0,
+        .interface = .{ .index = 2 },
+    } };
+    const a2 = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .port = 53,
+        .flow = 0,
+        .interface = .{ .index = 3 },
+    } };
+    var eb1: [128]u8 = undefined;
+    var eb2: [128]u8 = undefined;
+    const e1 = try UpstreamProtocol.formatIpEndpoint(&eb1, "udp://", a1);
+    const e2 = try UpstreamProtocol.formatIpEndpoint(&eb2, "udp://", a2);
+    try std.testing.expect(!std.mem.eql(u8, e1, e2));
+
+    const parsed = try parseDohUrl("https://dns.example/dns-query");
+    var kb1: [256]u8 = undefined;
+    var kb2: [256]u8 = undefined;
+    const k1 = try DohClientPool.formatPoolKey(&kb1, &parsed, a1, .{}, null);
+    const k2 = try DohClientPool.formatPoolKey(&kb2, &parsed, a2, .{}, null);
+    try std.testing.expect(!std.mem.eql(u8, k1, k2));
 }

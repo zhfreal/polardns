@@ -1,51 +1,23 @@
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 
 pub const RwLock = struct {
-    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-
-    const WRITER_BIT: u32 = 1 << 31;
+    inner: std.Io.RwLock = .init,
 
     pub fn lockShared(self: *RwLock) void {
-        var spins: usize = 0;
-        while (true) {
-            const s = self.state.load(.monotonic);
-            if (s & WRITER_BIT == 0) {
-                if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) {
-                    return;
-                }
-            }
-            spins += 1;
-            if (spins > 1000) {
-                std.Thread.yield() catch {};
-                spins = 0;
-            } else {
-                std.atomic.spinLoopHint();
-            }
-        }
+        self.inner.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn unlockShared(self: *RwLock) void {
-        _ = self.state.fetchSub(1, .release);
+        self.inner.unlockShared(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn lock(self: *RwLock) void {
-        var spins: usize = 0;
-        while (true) {
-            if (self.state.cmpxchgWeak(0, WRITER_BIT, .acquire, .monotonic) == null) {
-                return;
-            }
-            spins += 1;
-            if (spins > 1000) {
-                std.Thread.yield() catch {};
-                spins = 0;
-            } else {
-                std.atomic.spinLoopHint();
-            }
-        }
+        self.inner.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn unlock(self: *RwLock) void {
-        self.state.store(0, .release);
+        self.inner.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 };
 
@@ -107,8 +79,8 @@ pub const Hosts = struct {
     }
 
     pub fn normalizeDomain(domain: []const u8, out_buf: []u8) ?[]const u8 {
-        var trimmed = std.mem.trimEnd(u8, domain, ".");
-        trimmed = std.mem.trim(u8, trimmed, " \t\r\n");
+        var trimmed = std.mem.trim(u8, domain, " \t\r\n");
+        trimmed = std.mem.trimEnd(u8, trimmed, ".");
         if (trimmed.len == 0 or trimmed.len > out_buf.len) return null;
 
         for (trimmed, 0..) |c, i| {
@@ -128,6 +100,7 @@ pub const Hosts = struct {
             .v4 => |ipv4| {
                 const gop = try self.v4.getOrPut(norm);
                 if (!gop.found_existing) {
+                    errdefer _ = self.v4.remove(norm);
                     const owned_key = try self.allocator.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = std.ArrayList([4]u8).empty;
@@ -148,12 +121,14 @@ pub const Hosts = struct {
                 // Reverse PTR
                 if (!self.ptr4.contains(ipv4)) {
                     const owned_domain = try self.allocator.dupe(u8, norm);
+                    errdefer self.allocator.free(owned_domain);
                     try self.ptr4.put(ipv4, owned_domain);
                 }
             },
             .v6 => |ipv6| {
                 const gop = try self.v6.getOrPut(norm);
                 if (!gop.found_existing) {
+                    errdefer _ = self.v6.remove(norm);
                     const owned_key = try self.allocator.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = std.ArrayList([16]u8).empty;
@@ -173,6 +148,7 @@ pub const Hosts = struct {
                 // Reverse PTR
                 if (!self.ptr6.contains(ipv6)) {
                     const owned_domain = try self.allocator.dupe(u8, norm);
+                    errdefer self.allocator.free(owned_domain);
                     try self.ptr6.put(ipv6, owned_domain);
                 }
             },
@@ -182,34 +158,60 @@ pub const Hosts = struct {
     }
 
     pub fn loadFromFile(self: *Hosts, path: []const u8) !void {
-        var path_z: [512:0]u8 = undefined;
+        var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
         if (path.len >= path_z.len) return error.NameTooLong;
         @memcpy(path_z[0..path.len], path);
         path_z[path.len] = 0;
 
-        const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
         const signed_res: isize = @bitCast(res);
         if (signed_res < 0) return error.FileNotFound;
         const fd: i32 = @intCast(signed_res);
-        defer _ = std.os.linux.close(fd);
+        defer _ = os_compat.linux.close(fd);
 
-        var content = std.ArrayListUnmanaged(u8).empty;
-        defer content.deinit(self.allocator);
+        const max_line_bytes: usize = 256 * 1024;
+        var leftover = std.ArrayListUnmanaged(u8).empty;
+        defer leftover.deinit(self.allocator);
 
         var chunk: [4096]u8 = undefined;
         while (true) {
-            const rc = std.os.linux.read(fd, &chunk, chunk.len);
+            const rc = os_compat.linux.read(fd, &chunk, chunk.len);
             const n_signed: isize = @bitCast(rc);
             if (n_signed < 0) {
-                if (std.os.linux.errno(rc) == .INTR) continue;
+                if (os_compat.linux.errno(rc) == .INTR) continue;
                 return error.ReadFailed;
             }
             if (n_signed == 0) break;
             const n: usize = @intCast(n_signed);
-            try content.appendSlice(self.allocator, chunk[0..n]);
+            var data: []const u8 = chunk[0..n];
+
+            if (leftover.items.len > 0) {
+                if (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
+                    if (leftover.items.len + nl > max_line_bytes) return error.LineTooLong;
+                    try leftover.appendSlice(self.allocator, data[0..nl]);
+                    try self.parseLine(leftover.items);
+                    leftover.clearRetainingCapacity();
+                    data = data[nl + 1 ..];
+                } else {
+                    if (leftover.items.len + data.len > max_line_bytes) return error.LineTooLong;
+                    try leftover.appendSlice(self.allocator, data);
+                    continue;
+                }
+            }
+
+            while (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
+                try self.parseLine(data[0..nl]);
+                data = data[nl + 1 ..];
+            }
+            if (data.len > 0) {
+                if (data.len > max_line_bytes) return error.LineTooLong;
+                try leftover.appendSlice(self.allocator, data);
+            }
         }
 
-        try self.parseContent(content.items);
+        if (leftover.items.len > 0) {
+            try self.parseLine(leftover.items);
+        }
     }
 
     pub fn parseContent(self: *Hosts, content: []const u8) !void {
@@ -489,8 +491,8 @@ fn initResponseHeader(out: []u8, query_header: []const u8, q_bytes: []const u8, 
     @memcpy(out[0..2], query_header[0..2]); // TXID
     // QR=1, AA=0, TC=0, preserve OPCODE + RD
     out[2] = (query_header[2] & 0x79) | 0x80;
-    // RA=1, preserve Z/AD/CD, RCODE=0 (NOERROR)
-    out[3] = (query_header[3] & 0x70) | 0x80;
+    // RA=1, clear AD, preserve Z/CD, RCODE=0 (NOERROR)
+    out[3] = (query_header[3] & 0x50) | 0x80;
 
     @memcpy(out[4..6], query_header[4..6]); // QDCOUNT
     std.mem.writeInt(u16, out[6..8][0..2], ancount, .big); // ANCOUNT
@@ -651,15 +653,15 @@ test "hosts file loading and case insensitivity" {
 
     const tmp_path = "/tmp/test_hosts_file.txt";
     const path_z = "/tmp/test_hosts_file.txt\x00";
-    defer _ = std.os.linux.unlink(path_z.ptr);
+    defer _ = os_compat.linux.unlink(path_z.ptr);
 
-    const fd_res = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     const fd: i32 = @intCast(fd_res);
     try std.testing.expect(fd >= 0);
 
     const content = "192.168.2.1 CaSe-TeSt.OrG.\n";
-    _ = std.os.linux.write(fd, content.ptr, content.len);
-    _ = std.os.linux.close(fd);
+    _ = os_compat.linux.write(fd, content.ptr, content.len);
+    _ = os_compat.linux.close(fd);
 
     try hosts.loadFromFile(tmp_path);
 
@@ -690,8 +692,8 @@ test "hosts default TTL 3600, AA=0 RA=1 preserve AD/CD, and QDCOUNT" {
 
     // QR=1, AA=0, TC=0, RD=1 -> 0x81
     try std.testing.expectEqual(@as(u8, 0x81), resp[2]);
-    // RA=1 (0x80) | preserved AD/CD (0x30) -> 0xB0
-    try std.testing.expectEqual(@as(u8, 0xB0), resp[3]);
+    // RA=1 (0x80) | preserved CD (0x10), cleared AD (0x20) -> 0x90
+    try std.testing.expectEqual(@as(u8, 0x90), resp[3]);
     // Check TTL = 3600 (last 10 bytes: ttl(4) + rdlen(2) + ip(4))
     const ttl_off = resp.len - 10;
     try std.testing.expectEqual(@as(u32, 3600), std.mem.readInt(u32, resp[ttl_off..][0..4], .big));
@@ -705,4 +707,43 @@ test "hosts default TTL 3600, AA=0 RA=1 preserve AD/CD, and QDCOUNT" {
     // QDCOUNT = 0 -> null
     const q0 = "\x12\x34\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
     try std.testing.expect(getQuestionEnd(q0) == null);
+}
+
+test "hosts streaming loadFromFile across 4KB chunk boundary" {
+    const allocator = std.testing.allocator;
+    var hosts = Hosts.init(allocator);
+    defer hosts.deinit();
+
+    const tmp_path = "/tmp/test_hosts_streaming_4k.txt";
+    const path_z = "/tmp/test_hosts_streaming_4k.txt\x00";
+    defer _ = os_compat.linux.unlink(path_z.ptr);
+
+    const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd: i32 = @intCast(fd_res);
+    try std.testing.expect(fd >= 0);
+
+    var buf = std.ArrayListUnmanaged(u8).empty;
+    defer buf.deinit(allocator);
+    for (0..220) |i| {
+        const line = try std.fmt.allocPrint(allocator, "10.0.{d}.{d} host-{d}.example.com\n", .{ i / 250, (i % 250) + 1, i });
+        defer allocator.free(line);
+        try buf.appendSlice(allocator, line);
+    }
+    // Last line without trailing newline
+    try buf.appendSlice(allocator, "192.0.2.99 tail.example.org");
+
+    var written: usize = 0;
+    while (written < buf.items.len) {
+        const w = os_compat.linux.write(fd, buf.items[written..].ptr, buf.items.len - written);
+        written += @intCast(w);
+    }
+    _ = os_compat.linux.close(fd);
+
+    try hosts.loadFromFile(tmp_path);
+
+    var ips: [4]IpAddr = undefined;
+    try std.testing.expectEqual(@as(usize, 1), hosts.getIps("host-0.example.com", 1, &ips));
+    try std.testing.expectEqual(@as(usize, 1), hosts.getIps("host-219.example.com", 1, &ips));
+    try std.testing.expectEqual(@as(usize, 1), hosts.getIps("tail.example.org", 1, &ips));
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 99 }, ips[0].v4);
 }

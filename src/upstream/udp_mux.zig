@@ -1,11 +1,12 @@
 //! Outbound UDP multiplexer sharing a non-blocking socket keyed by 16-bit transaction ID.
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
 const dns = @import("../dns.zig");
 const net = utils.net;
-const linux = std.os.linux;
+const linux = os_compat.linux;
 
 pub const MUX_SHARD_COUNT: usize = 64;
 pub const MUX_SHARD_MASK: u16 = 63;
@@ -15,9 +16,10 @@ pub const PendingQuery = struct {
     id: u16,
     addr: net.IpAddress,
     allocator: std.mem.Allocator,
+    mux: ?*UdpMultiplexer = null,
     resp: ?[]u8 = null,
     done: std.atomic.Value(bool) = .init(false),
-    eventfd: std.posix.system.fd_t,
+    eventfd: os_compat.posix.system.fd_t,
     ref_count: std.atomic.Value(usize) = .init(1),
     has_question: bool = false,
     qtype: u16 = 0,
@@ -26,7 +28,11 @@ pub const PendingQuery = struct {
 
     pub fn release(self: *PendingQuery) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
-            _ = std.posix.system.close(self.eventfd);
+            if (self.mux) |m| {
+                m.releaseEventFd(self.eventfd);
+            } else {
+                _ = os_compat.posix.system.close(self.eventfd);
+            }
             if (self.resp) |r| self.allocator.free(r);
             self.allocator.destroy(self);
         }
@@ -78,17 +84,39 @@ pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
     }
 }
 
+threadlocal var tl_txid_rng: ?std.Random.ChaCha = null;
+
+fn nextRandomTxid() u16 {
+    if (tl_txid_rng == null) {
+        var seed: [32]u8 = undefined;
+        const got = os_compat.posix.system.getrandom(&seed, seed.len, 0);
+        if (os_compat.posix.errno(got) != .SUCCESS or got != seed.len) {
+            const t: u64 = @bitCast(timer.nowMs());
+            const p: u64 = @intFromPtr(&tl_txid_rng);
+            var fallback = std.Random.DefaultPrng.init(t ^ p);
+            fallback.random().bytes(&seed);
+        }
+        tl_txid_rng = std.Random.ChaCha.init(seed);
+    }
+    return tl_txid_rng.?.random().int(u16);
+}
+
+const EV_POOL_CAP: usize = 256;
+
 /// Outbound UDP Multiplexer for PolarDNS.
 /// Reuses a single non-blocking socket to transmit thousands of concurrent
 /// DNS queries to upstreams, demultiplexing incoming replies by 16-bit transaction ID.
 pub const UdpMultiplexer = struct {
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     is_ipv6: bool,
     shards: [MUX_SHARD_COUNT]Shard,
-    next_id: std.atomic.Value(u16),
+    last_assigned_id: std.atomic.Value(u16),
     running: std.atomic.Value(bool),
     receiver_thread: ?std.Thread,
-    cancel_fd: std.posix.system.fd_t,
+    cancel_fd: os_compat.posix.system.fd_t,
+    ev_pool_lock: timer.SpinLock = .{},
+    ev_pool: [EV_POOL_CAP]os_compat.posix.system.fd_t = undefined,
+    ev_pool_len: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -97,61 +125,98 @@ pub const UdpMultiplexer = struct {
         buffer_size: usize,
         mark: ?u32,
     ) !*UdpMultiplexer {
-        const family: u32 = if (is_ipv6) std.posix.AF.INET6 else std.posix.AF.INET;
-        const sock_rc = std.posix.system.socket(family, std.posix.SOCK.DGRAM, 0);
-        if (std.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
-        const fd: std.posix.system.fd_t = @intCast(sock_rc);
-        errdefer _ = std.posix.system.close(fd);
+        const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
+        const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM, 0);
+        const sock_err = os_compat.posix.errno(sock_rc);
+        if (sock_err != .SUCCESS) {
+            if (sock_err == .AFNOSUPPORT) return error.AddressFamilyNotSupported;
+            return error.SocketCreateFailed;
+        }
+        const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
+        errdefer _ = os_compat.posix.system.close(fd);
 
         try utils.configureOutboundSocket(fd, is_ipv6, mark, null);
         utils.setBufferSize(fd, buffer_size, buffer_size) catch {};
 
         // Bind to wildcard address with port 0 (ephemeral port)
         if (!is_ipv6) {
-            var sa_in = std.posix.sockaddr.in{
-                .family = std.posix.AF.INET,
+            var sa_in = os_compat.posix.sockaddr.in{
+                .family = os_compat.posix.AF.INET,
                 .port = 0,
                 .addr = 0,
             };
-            const bind_rc = std.posix.system.bind(fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-            if (std.posix.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
+            const bind_rc = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+            if (os_compat.posix.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
         } else {
-            var sa_in6 = std.posix.sockaddr.in6{
-                .family = std.posix.AF.INET6,
+            var sa_in6 = os_compat.posix.sockaddr.in6{
+                .family = os_compat.posix.AF.INET6,
                 .port = 0,
                 .flowinfo = 0,
                 .addr = std.mem.zeroes([16]u8),
                 .scope_id = 0,
             };
-            const bind_rc = std.posix.system.bind(fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in6)), @sizeOf(std.posix.sockaddr.in6));
-            if (std.posix.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
+            const bind_rc = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in6)), @sizeOf(os_compat.posix.sockaddr.in6));
+            if (os_compat.posix.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
         }
 
         const cancel_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (std.posix.errno(cancel_rc) != .SUCCESS) return error.EventFdCreateFailed;
-        const cancel_fd: std.posix.system.fd_t = @intCast(cancel_rc);
-        errdefer _ = std.posix.system.close(cancel_fd);
+        if (os_compat.posix.errno(cancel_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        const cancel_fd: os_compat.posix.system.fd_t = @intCast(cancel_rc);
+        errdefer _ = os_compat.posix.system.close(cancel_fd);
 
         const self = try allocator.create(UdpMultiplexer);
         errdefer allocator.destroy(self);
-
-        // Seed next_id with pseudo-random start based on monotonic timestamp
-        const rand_val: u16 = @truncate(@as(u64, @bitCast(timer.nowMs())));
 
         self.* = .{
             .fd = fd,
             .is_ipv6 = is_ipv6,
             .shards = std.mem.zeroes([MUX_SHARD_COUNT]Shard),
-            .next_id = .init(rand_val),
+            .last_assigned_id = .init(0),
             .running = .init(true),
             .receiver_thread = null,
             .cancel_fd = cancel_fd,
             .allocator = allocator,
         };
 
-        self.receiver_thread = try std.Thread.spawn(.{}, receiverLoop, .{self});
+        self.receiver_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, receiverLoop, .{self});
 
         return self;
+    }
+
+    fn acquireEventFd(self: *UdpMultiplexer) !os_compat.posix.system.fd_t {
+        {
+            self.ev_pool_lock.lock();
+            defer self.ev_pool_lock.unlock();
+            if (self.ev_pool_len > 0) {
+                self.ev_pool_len -= 1;
+                return self.ev_pool[self.ev_pool_len];
+            }
+        }
+        const ev_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (os_compat.posix.errno(ev_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        return @intCast(ev_rc);
+    }
+
+    fn drainEventFd(ev_fd: os_compat.posix.system.fd_t) void {
+        var drain: u64 = 0;
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            const rc = os_compat.posix.system.read(ev_fd, std.mem.asBytes(&drain).ptr, 8);
+            if (os_compat.posix.errno(rc) != .SUCCESS or rc <= 0) break;
+        }
+    }
+
+    fn releaseEventFd(self: *UdpMultiplexer, ev_fd: os_compat.posix.system.fd_t) void {
+        drainEventFd(ev_fd);
+        self.ev_pool_lock.lock();
+        if (self.ev_pool_len < EV_POOL_CAP) {
+            self.ev_pool[self.ev_pool_len] = ev_fd;
+            self.ev_pool_len += 1;
+            self.ev_pool_lock.unlock();
+            return;
+        }
+        self.ev_pool_lock.unlock();
+        _ = os_compat.posix.system.close(ev_fd);
     }
 
     pub fn deinit(self: *UdpMultiplexer) void {
@@ -159,15 +224,15 @@ pub const UdpMultiplexer = struct {
 
         // Signal cancel_fd to wake up receiver thread
         const val: u64 = 1;
-        _ = std.posix.system.write(self.cancel_fd, std.mem.asBytes(&val).ptr, 8);
+        _ = os_compat.posix.system.write(self.cancel_fd, std.mem.asBytes(&val).ptr, 8);
 
         if (self.receiver_thread) |t| {
             t.join();
             self.receiver_thread = null;
         }
 
-        _ = std.posix.system.close(self.cancel_fd);
-        _ = std.posix.system.close(self.fd);
+        _ = os_compat.posix.system.close(self.cancel_fd);
+        _ = os_compat.posix.system.close(self.fd);
 
         // Cleanup any pending queries left in shards
         for (&self.shards) |*shard| {
@@ -181,34 +246,57 @@ pub const UdpMultiplexer = struct {
             shard.lock.unlock();
         }
 
+        self.ev_pool_lock.lock();
+        for (self.ev_pool[0..self.ev_pool_len]) |ev_fd| {
+            _ = os_compat.posix.system.close(ev_fd);
+        }
+        self.ev_pool_len = 0;
+        self.ev_pool_lock.unlock();
+
         const alloc = self.allocator;
         alloc.destroy(self);
     }
 
     /// Background receiver worker loop.
     fn receiverLoop(self: *UdpMultiplexer) void {
-        var pfds = [_]std.posix.pollfd{
-            .{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = self.cancel_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        var pfds = [_]os_compat.posix.pollfd{
+            .{ .fd = self.fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
         };
 
         var buf: [MAX_UDP_PAYLOAD_SIZE]u8 = undefined;
 
         while (self.running.load(.acquire)) {
-            const poll_res = std.posix.poll(&pfds, 200) catch continue;
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            const poll_res = os_compat.posix.poll(&pfds, 200) catch continue;
             if (poll_res == 0) continue;
 
-            if (pfds[1].revents & std.posix.POLL.IN != 0) {
-                // Cancel signaled
+            if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                // Cancel signaled or cancel_fd closed
                 break;
             }
 
-            if (pfds[0].revents & std.posix.POLL.IN != 0) {
+            if (pfds[0].revents & os_compat.posix.POLL.NVAL != 0) {
+                break;
+            }
+
+            if (pfds[0].revents & os_compat.posix.POLL.ERR != 0) {
+                var sock_err: c_int = 0;
+                var opt_len: os_compat.posix.socklen_t = @sizeOf(c_int);
+                _ = os_compat.posix.system.getsockopt(self.fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.ERROR, &sock_err, &opt_len);
+            }
+
+            if ((pfds[0].revents & os_compat.posix.POLL.HUP != 0) and (pfds[0].revents & os_compat.posix.POLL.IN == 0)) {
+                break;
+            }
+
+            if (pfds[0].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR) != 0) {
                 while (true) {
                     var src_sa: utils.SockAddr = std.mem.zeroes(utils.SockAddr);
-                    var sa_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+                    var sa_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-                    const rc = std.posix.system.recvfrom(
+                    const rc = os_compat.posix.system.recvfrom(
                         self.fd,
                         &buf,
                         buf.len,
@@ -217,7 +305,8 @@ pub const UdpMultiplexer = struct {
                         &sa_len,
                     );
 
-                    const err = std.posix.errno(rc);
+                    const err = os_compat.posix.errno(rc);
+                    if (err == .INTR) continue;
                     if (err != .SUCCESS) {
                         break; // WouldBlock or error
                     }
@@ -225,20 +314,21 @@ pub const UdpMultiplexer = struct {
                     const len: usize = @intCast(rc);
                     if (len < 2) continue;
 
-                    // Extract 16-bit transaction ID
+                    // Extract 16-bit transaction ID and parse question outside shard.lock
                     const id = (@as(u16, buf[0]) << 8) | @as(u16, buf[1]);
                     const shard_idx = id & MUX_SHARD_MASK;
 
                     const src_addr = utils.fromSockaddr(&src_sa.any) orelse continue;
                     const key = MuxKey.init(src_addr, id);
 
+                    var resp_qname_buf: [256]u8 = undefined;
+                    const resp_q = dns.parser.parseQuestion(buf[0..len], &resp_qname_buf);
+
                     const shard = &self.shards[shard_idx];
                     shard.lock.lock();
                     if (shard.map.get(key)) |q| {
                         // Validate Question (QNAME and QTYPE)
                         if (q.has_question) {
-                            var resp_qname_buf: [256]u8 = undefined;
-                            const resp_q = dns.parser.parseQuestion(buf[0..len], &resp_qname_buf);
                             if (resp_q == null) {
                                 // Invalid packet without question when question expected: drop packet
                                 shard.lock.unlock();
@@ -262,7 +352,7 @@ pub const UdpMultiplexer = struct {
                         q.done.store(true, .release);
 
                         const wake: u64 = 1;
-                        _ = std.posix.system.write(q.eventfd, std.mem.asBytes(&wake).ptr, 8);
+                        _ = os_compat.posix.system.write(q.eventfd, std.mem.asBytes(&wake).ptr, 8);
 
                         // receiverLoop is done with its reference
                         q.release();
@@ -275,7 +365,7 @@ pub const UdpMultiplexer = struct {
     }
 
     /// Send a DNS query through the multiplexer socket and await the matching response.
-    /// Replaces the query's transaction ID with a unique allocated multiplexer ID.
+    /// Replaces the query's transaction ID with a unique randomized multiplexer ID.
     pub fn sendQuery(
         self: *UdpMultiplexer,
         dest_addr: net.IpAddress,
@@ -285,12 +375,10 @@ pub const UdpMultiplexer = struct {
     ) !?[]u8 {
         if (query.len < 2) return null;
 
-        const ev_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (std.posix.errno(ev_rc) != .SUCCESS) return error.EventFdCreateFailed;
-        const eventfd: std.posix.system.fd_t = @intCast(ev_rc);
+        const eventfd = try self.acquireEventFd();
         var eventfd_owned = false;
         errdefer if (!eventfd_owned) {
-            _ = std.posix.system.close(eventfd);
+            self.releaseEventFd(eventfd);
         };
 
         const pending = try allocator.create(PendingQuery);
@@ -315,13 +403,18 @@ pub const UdpMultiplexer = struct {
             qname_len = @intCast(copy_len);
         }
 
-        // Find an unused transaction ID slot scoped by destination (addr, port)
+        // Find an unused randomized transaction ID slot scoped by destination (addr, port)
+        const start_id = nextRandomTxid();
+        const step: u16 = nextRandomTxid() | 1;
+        var candidate = start_id;
         var selected_id: ?u16 = null;
         var selected_key: MuxKey = undefined;
         var attempts: usize = 0;
 
-        while (attempts < 65536) : (attempts += 1) {
-            const candidate = self.next_id.fetchAdd(1, .monotonic);
+        while (attempts < 65536) : ({
+            attempts += 1;
+            candidate +%= step;
+        }) {
             const shard_idx = candidate & MUX_SHARD_MASK;
             const shard = &self.shards[shard_idx];
             const key = MuxKey.init(dest_addr, candidate);
@@ -332,6 +425,7 @@ pub const UdpMultiplexer = struct {
                     .id = candidate,
                     .addr = dest_addr,
                     .allocator = allocator,
+                    .mux = self,
                     .resp = null,
                     .done = .init(false),
                     .eventfd = eventfd,
@@ -345,6 +439,7 @@ pub const UdpMultiplexer = struct {
                     shard.lock.unlock();
                     return err;
                 };
+                self.last_assigned_id.store(candidate, .release);
                 shard.lock.unlock();
                 eventfd_owned = true;
                 selected_id = candidate;
@@ -399,7 +494,7 @@ pub const UdpMultiplexer = struct {
 
         // Send datagram to destination address
         const sa_res = utils.toSockaddr(dest_addr);
-        const send_rc = std.posix.system.sendto(
+        const send_rc = os_compat.posix.system.sendto(
             self.fd,
             wire_query.ptr,
             wire_query.len,
@@ -407,7 +502,7 @@ pub const UdpMultiplexer = struct {
             &sa_res.sa.any,
             sa_res.len,
         );
-        if (std.posix.errno(send_rc) != .SUCCESS) return null;
+        if (os_compat.posix.errno(send_rc) != .SUCCESS) return null;
 
         // Await response or overall deadline
         const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
@@ -416,10 +511,10 @@ pub const UdpMultiplexer = struct {
             const rem = deadline_ms - now;
             if (rem <= 0) break;
 
-            var pfd = [_]std.posix.pollfd{
-                .{ .fd = eventfd, .events = std.posix.POLL.IN, .revents = 0 },
+            var pfd = [_]os_compat.posix.pollfd{
+                .{ .fd = eventfd, .events = os_compat.posix.POLL.IN, .revents = 0 },
             };
-            const poll_res = std.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
+            const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
                 if (err == error.Interrupted) continue;
                 return err;
             };
@@ -458,23 +553,23 @@ test "udp_mux: query transmission and loopback loop" {
     const allocator = std.testing.allocator;
 
     // 1. Create a dummy UDP echo server on 127.0.0.1
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0, // OS assigns port
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const target_addr = net.IpAddress{
@@ -490,16 +585,16 @@ test "udp_mux: query transmission and loopback loop" {
 
     // 3. Spawn a thread to act as server responder
     const Responder = struct {
-        fn run(fd: std.posix.system.fd_t) void {
+        fn run(fd: os_compat.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
             var client_sa: utils.SockAddr = undefined;
-            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            var client_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-            const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
-            if (std.posix.errno(n) != .SUCCESS) return;
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+            if (os_compat.posix.errno(n) != .SUCCESS) return;
 
             // Echo back packet with same ID
-            _ = std.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
+            _ = os_compat.posix.system.sendto(fd, &buf, @intCast(n), 0, &client_sa.any, client_len);
         }
     };
 
@@ -558,19 +653,19 @@ test "udp_mux: spoofed response with mismatched sender address is dropped" {
     const allocator = std.testing.allocator;
 
     // 1. Create a rogue UDP socket that will try to inject a spoofed answer
-    const rogue_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    try std.testing.expect(std.posix.errno(rogue_rc) == .SUCCESS);
-    const rogue_fd: std.posix.system.fd_t = @intCast(rogue_rc);
-    defer _ = std.posix.system.close(rogue_fd);
+    const rogue_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(rogue_rc) == .SUCCESS);
+    const rogue_fd: os_compat.posix.system.fd_t = @intCast(rogue_rc);
+    defer _ = os_compat.posix.system.close(rogue_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(rogue_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(rogue_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(rogue_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(rogue_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
 
     // 2. Start UdpMultiplexer
     const mux = try UdpMultiplexer.init(allocator, false, 65536, null);
@@ -585,20 +680,20 @@ test "udp_mux: spoofed response with mismatched sender address is dropped" {
     };
 
     // 3. Sender thread simulates a rogue third-party sending an unsolicited response to the multiplexer port
-    var mux_sa: std.posix.sockaddr.in = undefined;
-    var mux_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(mux.fd, @as(*std.posix.sockaddr, @ptrCast(&mux_sa)), &mux_len);
+    var mux_sa: os_compat.posix.sockaddr.in = undefined;
+    var mux_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(mux.fd, @as(*os_compat.posix.sockaddr, @ptrCast(&mux_sa)), &mux_len);
 
     const Spoofer = struct {
-        fn run(r_fd: std.posix.system.fd_t, dest: std.posix.sockaddr.in, m: *UdpMultiplexer) void {
+        fn run(r_fd: os_compat.posix.system.fd_t, dest: os_compat.posix.sockaddr.in, m: *UdpMultiplexer) void {
             // Sleep briefly to allow sendQuery to register pending ID
-            var req = std.posix.timespec{ .sec = 0, .nsec = 10_000_000 };
-            _ = std.posix.system.nanosleep(&req, null);
+            var req = os_compat.posix.timespec{ .sec = 0, .nsec = 10_000_000 };
+            _ = os_compat.posix.system.nanosleep(&req, null);
 
-            // Fetch the assigned ID from next_id - 1
-            const id = m.next_id.load(.monotonic) -% 1;
+            // Fetch the assigned ID
+            const id = m.last_assigned_id.load(.acquire);
             var spoofed_pkt = [_]u8{ @truncate(id >> 8), @truncate(id & 0xFF), 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0 };
-            _ = std.posix.system.sendto(r_fd, &spoofed_pkt, spoofed_pkt.len, 0, @as(*const std.posix.sockaddr, @ptrCast(&dest)), @sizeOf(std.posix.sockaddr.in));
+            _ = os_compat.posix.system.sendto(r_fd, &spoofed_pkt, spoofed_pkt.len, 0, @as(*const os_compat.posix.sockaddr, @ptrCast(&dest)), @sizeOf(os_compat.posix.sockaddr.in));
         }
     };
 
@@ -614,23 +709,23 @@ test "udp_mux: spoofed response with mismatched sender address is dropped" {
 test "udp_mux: mismatched question QNAME or QTYPE responses are dropped" {
     const allocator = std.testing.allocator;
 
-    const s_rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    try std.testing.expect(std.posix.errno(s_rc) == .SUCCESS);
-    const server_fd: std.posix.system.fd_t = @intCast(s_rc);
-    defer _ = std.posix.system.close(server_fd);
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
 
-    var sa_in = std.posix.sockaddr.in{
-        .family = std.posix.AF.INET,
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
         .port = 0,
         .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
     };
-    try std.posix.setsockopt(server_fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
-    const bind_rc = std.posix.system.bind(server_fd, @as(*std.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(std.posix.sockaddr.in));
-    try std.testing.expect(std.posix.errno(bind_rc) == .SUCCESS);
+    try os_compat.posix.setsockopt(server_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&@as(c_int, 1)));
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
 
-    var bound_sa: std.posix.sockaddr.in = undefined;
-    var bound_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
-    _ = std.posix.system.getsockname(server_fd, @as(*std.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
     const server_port = std.mem.bigToNative(u16, bound_sa.port);
 
     const target_addr = net.IpAddress{
@@ -645,13 +740,13 @@ test "udp_mux: mismatched question QNAME or QTYPE responses are dropped" {
 
     // Responder thread responds with question for a DIFFERENT domain ("other.com" instead of "example.com")
     const MismatchResponder = struct {
-        fn run(fd: std.posix.system.fd_t) void {
+        fn run(fd: os_compat.posix.system.fd_t) void {
             var buf: [512]u8 = undefined;
             var client_sa: utils.SockAddr = undefined;
-            var client_len: std.posix.socklen_t = @sizeOf(utils.SockAddr);
+            var client_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-            const n = std.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
-            if (std.posix.errno(n) != .SUCCESS) return;
+            const n = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, &client_sa.any, &client_len);
+            if (os_compat.posix.errno(n) != .SUCCESS) return;
 
             // Craft response with same ID, but question name = "other.com" (5 'o' 't' 'h' 'e' 'r' 3 'c' 'o' 'm' 0)
             const id_high = buf[0];
@@ -663,7 +758,7 @@ test "udp_mux: mismatched question QNAME or QTYPE responses are dropped" {
                 0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
             };
 
-            _ = std.posix.system.sendto(fd, &resp_bad_qname, resp_bad_qname.len, 0, &client_sa.any, client_len);
+            _ = os_compat.posix.system.sendto(fd, &resp_bad_qname, resp_bad_qname.len, 0, &client_sa.any, client_len);
         }
     };
 
@@ -695,4 +790,33 @@ test "udp_mux: MuxKey isolates pending IDs per destination (ip, port)" {
 
     try std.testing.expect(!std.meta.eql(k1, k2));
     try std.testing.expect(std.meta.eql(k1, k_mapped));
+}
+
+test "udp_mux: eventfd pooling reuses fds and generates randomized TXIDs" {
+    const allocator = std.testing.allocator;
+    const mux = try UdpMultiplexer.init(allocator, false, 65536, null);
+    defer mux.deinit();
+
+    const blackhole = net.IpAddress{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 5353 } };
+    const q = [_]u8{ 0x11, 0x22, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+
+    var ids: [6]u16 = undefined;
+    for (0..ids.len) |i| {
+        const res = try mux.sendQuery(blackhole, &q, 1, allocator);
+        try std.testing.expect(res == null);
+        ids[i] = mux.last_assigned_id.load(.acquire);
+    }
+
+    // Eventfd should be pooled after queries finish
+    try std.testing.expect(mux.ev_pool_len >= 1);
+
+    // TXIDs must not be purely +1 sequential
+    var all_plus_one = true;
+    for (1..ids.len) |i| {
+        if (ids[i] != ids[i - 1] +% 1) {
+            all_plus_one = false;
+            break;
+        }
+    }
+    try std.testing.expect(!all_plus_one);
 }

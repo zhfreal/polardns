@@ -62,6 +62,7 @@ pub const normalizeTtlInPlace = builder.normalizeTtlInPlace;
 pub const setTtlToOne = builder.setTtlToOne;
 pub const setIdInPlace = builder.setIdInPlace;
 pub const setIdInPlaceBytes = builder.setIdInPlaceBytes;
+pub const restoreQuestionCaseInPlace = builder.restoreQuestionCaseInPlace;
 
 test {
     _ = msg;

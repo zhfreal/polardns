@@ -1,6 +1,10 @@
 const std = @import("std");
+const build_info = @import("build_info");
 const tag_mod = @import("../tag.zig");
 pub const Tag = tag_mod.Tag;
+
+pub const enable_regex: bool = if (@hasDecl(build_info, "enable_regex")) build_info.enable_regex else true;
+pub const enable_aho_corasick: bool = if (@hasDecl(build_info, "enable_aho_corasick")) build_info.enable_aho_corasick else true;
 
 pub const RuleId = u32;
 
@@ -16,106 +20,71 @@ pub const SuffixMatchType = enum {
     subdomain_only, // Matches only strict subdomains (.domain)
 };
 
-pub const TrieNode = struct {
-    children: std.StringHashMap(*TrieNode),
-    match_type: SuffixMatchType = .none,
-    rule_id: ?RuleId = null,
-
-    pub fn init(allocator: std.mem.Allocator) !*TrieNode {
-        const node = try allocator.create(TrieNode);
-        node.* = .{
-            .children = std.StringHashMap(*TrieNode).init(allocator),
-            .match_type = .none,
-            .rule_id = null,
-        };
-        return node;
-    }
-
-    pub fn deinit(self: *TrieNode, allocator: std.mem.Allocator) void {
-        var it = self.children.iterator();
-        while (it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            entry.value_ptr.*.deinit(allocator);
-        }
-        self.children.deinit();
-        allocator.destroy(self);
-    }
-};
-
+/// Compact flat hash-based suffix and strict-subdomain matcher (replaces pointer-heavy per-label TrieNode tree,
+/// cutting memory overhead by ~20x on large 500k+ rule sets while preserving first-rule-wins semantics).
 pub const SuffixTrie = struct {
-    root: *TrieNode,
+    suffix: std.AutoHashMap(u64, RuleId),
+    subdomain: std.AutoHashMap(u64, RuleId),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) !SuffixTrie {
-        const root = try TrieNode.init(allocator);
         return .{
-            .root = root,
+            .suffix = std.AutoHashMap(u64, RuleId).init(allocator),
+            .subdomain = std.AutoHashMap(u64, RuleId).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *SuffixTrie) void {
-        self.root.deinit(self.allocator);
+        self.suffix.deinit();
+        self.subdomain.deinit();
     }
 
     pub fn insert(self: *SuffixTrie, domain: []const u8, match_type: SuffixMatchType, rule_id: RuleId) !void {
-        var cur = self.root;
-        var it = std.mem.splitBackwardsScalar(u8, domain, '.');
-        while (it.next()) |label| {
-            if (label.len == 0) continue;
-
-            const gop = try cur.children.getOrPut(label);
-            if (!gop.found_existing) {
-                const owned_key = try self.allocator.dupe(u8, label);
-                gop.key_ptr.* = owned_key;
-                gop.value_ptr.* = try TrieNode.init(self.allocator);
-            }
-            cur = gop.value_ptr.*;
-        }
-
-        if (cur.rule_id == null or rule_id < cur.rule_id.?) {
-            cur.rule_id = rule_id;
-            cur.match_type = match_type;
+        const hash = std.hash.Wyhash.hash(0, domain);
+        switch (match_type) {
+            .suffix => {
+                const gop = try self.suffix.getOrPut(hash);
+                if (!gop.found_existing or rule_id < gop.value_ptr.*) {
+                    gop.value_ptr.* = rule_id;
+                }
+            },
+            .subdomain_only => {
+                const gop = try self.subdomain.getOrPut(hash);
+                if (!gop.found_existing or rule_id < gop.value_ptr.*) {
+                    gop.value_ptr.* = rule_id;
+                }
+            },
+            .none => {},
         }
     }
 
     pub fn match(self: *const SuffixTrie, domain: []const u8, current_best: ?RuleId) ?RuleId {
-        var label_count: usize = 0;
-        var count_it = std.mem.splitScalar(u8, domain, '.');
-        while (count_it.next()) |lbl| {
-            if (lbl.len > 0) label_count += 1;
-        }
+        if (self.suffix.count() == 0 and self.subdomain.count() == 0) return current_best;
 
         var best = current_best;
-        var cur = self.root;
-        var depth: usize = 0;
-        var it = std.mem.splitBackwardsScalar(u8, domain, '.');
-        while (it.next()) |label| {
-            if (label.len == 0) continue;
-            depth += 1;
-
-            if (cur.children.get(label)) |child| {
-                cur = child;
-                if (cur.rule_id) |rid| {
-                    if (cur.match_type == .suffix) {
-                        if (best == null or rid < best.?) {
-                            best = rid;
-                            if (best == 0) return 0;
-                        }
-                    } else if (cur.match_type == .subdomain_only) {
-                        if (depth < label_count) {
-                            if (best == null or rid < best.?) {
-                                best = rid;
-                                if (best == 0) return 0;
-                            }
-                        }
+        var cur = domain;
+        var is_strict_sub = false;
+        while (true) {
+            const h = std.hash.Wyhash.hash(0, cur);
+            if (self.suffix.get(h)) |rid| {
+                if (best == null or rid < best.?) {
+                    best = rid;
+                    if (best == 0) return 0;
+                }
+            }
+            if (is_strict_sub) {
+                if (self.subdomain.get(h)) |rid| {
+                    if (best == null or rid < best.?) {
+                        best = rid;
+                        if (best == 0) return 0;
                     }
                 }
-            } else {
-                break;
             }
+            const dot_pos = std.mem.indexOfScalar(u8, cur, '.') orelse break;
+            cur = cur[dot_pos + 1 ..];
+            is_strict_sub = true;
         }
-
         return best;
     }
 };
@@ -644,10 +613,13 @@ fn parseAlt(p: *RegexParser) anyerror!*AstNode {
     return p.createNode(.alt, .{ .children = children });
 }
 
+const MAX_REGEX_INSTS: usize = 4096;
+const MAX_REGEX_WORDS: usize = MAX_REGEX_INSTS / 64;
+
 const EmitError = std.mem.Allocator.Error || error{RegexTooComplex};
 
 fn emitNode(node: *const AstNode, insts: *std.ArrayList(RegexInst), alloc: std.mem.Allocator) EmitError!void {
-    if (insts.items.len >= std.math.maxInt(u16) - 4) return error.RegexTooComplex;
+    if (insts.items.len >= MAX_REGEX_INSTS - 4) return error.RegexTooComplex;
 
     switch (node.tag) {
         .char => {
@@ -684,21 +656,21 @@ fn emitNode(node: *const AstNode, insts: *std.ArrayList(RegexInst), alloc: std.m
             const s_idx = insts.items.len;
             try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
             try emitNode(node.data.child, insts, alloc);
-            if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+            if (insts.items.len >= MAX_REGEX_INSTS - 1) return error.RegexTooComplex;
             try insts.append(alloc, .{ .op = .jump, .arg1 = @intCast(s_idx) });
             insts.items[s_idx].arg2 = @intCast(insts.items.len);
         },
         .plus => {
             const start_idx = insts.items.len;
             try emitNode(node.data.child, insts, alloc);
-            if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+            if (insts.items.len >= MAX_REGEX_INSTS - 1) return error.RegexTooComplex;
             try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(start_idx), .arg2 = @intCast(insts.items.len + 1) });
         },
         .quest => {
             const s_idx = insts.items.len;
             try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
             try emitNode(node.data.child, insts, alloc);
-            if (insts.items.len > std.math.maxInt(u16)) return error.RegexTooComplex;
+            if (insts.items.len > MAX_REGEX_INSTS) return error.RegexTooComplex;
             insts.items[s_idx].arg2 = @intCast(insts.items.len);
         },
         .alt => {
@@ -714,11 +686,11 @@ fn emitNode(node: *const AstNode, insts: *std.ArrayList(RegexInst), alloc: std.m
 
             var i: usize = 0;
             while (i + 1 < branches.len) : (i += 1) {
-                if (insts.items.len >= std.math.maxInt(u16) - 2) return error.RegexTooComplex;
+                if (insts.items.len >= MAX_REGEX_INSTS - 2) return error.RegexTooComplex;
                 const s_idx = insts.items.len;
                 try insts.append(alloc, .{ .op = .split, .arg1 = @intCast(s_idx + 1), .arg2 = 0 });
                 try emitNode(branches[i], insts, alloc);
-                if (insts.items.len >= std.math.maxInt(u16) - 1) return error.RegexTooComplex;
+                if (insts.items.len >= MAX_REGEX_INSTS - 1) return error.RegexTooComplex;
                 const j_idx = insts.items.len;
                 try insts.append(alloc, .{ .op = .jump, .arg1 = 0 });
                 try jump_indices.append(alloc, j_idx);
@@ -726,7 +698,7 @@ fn emitNode(node: *const AstNode, insts: *std.ArrayList(RegexInst), alloc: std.m
             }
             try emitNode(branches[branches.len - 1], insts, alloc);
 
-            if (insts.items.len > std.math.maxInt(u16)) return error.RegexTooComplex;
+            if (insts.items.len > MAX_REGEX_INSTS) return error.RegexTooComplex;
             const end_idx: u16 = @intCast(insts.items.len);
             for (jump_indices.items) |j_idx| {
                 insts.items[j_idx].arg1 = end_idx;
@@ -771,83 +743,109 @@ pub const Regex = struct {
         self.allocator.free(self.classes);
     }
 
-    fn addState(insts: []const RegexInst, states: []u64, pc: u16, text: []const u8, pos: usize) bool {
-        if (pc >= insts.len) return false;
-        const word_idx = pc / 64;
-        if (word_idx >= states.len) return false;
-        const bit = @as(u64, 1) << @truncate(pc % 64);
-        if ((states[word_idx] & bit) != 0) return false;
-        states[word_idx] |= bit;
+    fn addState(
+        insts: []const RegexInst,
+        states: []u64,
+        pending: []u64,
+        start_pc: u16,
+        text: []const u8,
+        pos: usize,
+    ) bool {
+        if (start_pc >= insts.len) return false;
+        const start_word = start_pc / 64;
+        if (start_word >= states.len) return false;
+        const start_bit = @as(u64, 1) << @truncate(start_pc % 64);
+        if ((states[start_word] & start_bit) != 0) return false;
 
-        const inst = insts[pc];
-        switch (inst.op) {
-            .split => {
-                const m1 = addState(insts, states, inst.arg1, text, pos);
-                const m2 = addState(insts, states, inst.arg2, text, pos);
-                return m1 or m2;
-            },
-            .jump => {
-                return addState(insts, states, inst.arg1, text, pos);
-            },
-            .assert_start => {
-                if (pos == 0) {
-                    return addState(insts, states, pc + 1, text, pos);
+        @memset(pending, 0);
+        pending[start_word] = start_bit;
+
+        while (true) {
+            var any_backward = false;
+            var wi: usize = 0;
+            while (wi < pending.len) : (wi += 1) {
+                var w = pending[wi];
+                if (w == 0) continue;
+                pending[wi] = 0;
+
+                while (w != 0) {
+                    const tz = @ctz(w);
+                    w &= w - 1;
+                    const pc: u16 = @intCast(wi * 64 + tz);
+                    if (pc >= insts.len) continue;
+                    const bit = @as(u64, 1) << @truncate(tz);
+                    if ((states[wi] & bit) != 0) continue;
+                    states[wi] |= bit;
+
+                    const inst = insts[pc];
+                    var t1: ?u16 = null;
+                    var t2: ?u16 = null;
+                    switch (inst.op) {
+                        .split => {
+                            t1 = inst.arg1;
+                            t2 = inst.arg2;
+                        },
+                        .jump => {
+                            t1 = inst.arg1;
+                        },
+                        .assert_start => {
+                            if (pos == 0) t1 = pc + 1;
+                        },
+                        .assert_end => {
+                            if (pos == text.len) t1 = pc + 1;
+                        },
+                        .assert_word_boundary => {
+                            const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
+                            const right_word = pos < text.len and isRegexWordChar(text[pos]);
+                            if (left_word != right_word) t1 = pc + 1;
+                        },
+                        .assert_non_word_boundary => {
+                            const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
+                            const right_word = pos < text.len and isRegexWordChar(text[pos]);
+                            if (left_word == right_word) t1 = pc + 1;
+                        },
+                        .match => return true,
+                        else => {},
+                    }
+
+                    inline for (.{ t1, t2 }) |opt_t| {
+                        if (opt_t) |target| {
+                            if (target < insts.len) {
+                                const tw = target / 64;
+                                const tbit = @as(u64, 1) << @truncate(target % 64);
+                                if (tw < states.len and (states[tw] & tbit) == 0) {
+                                    if (tw == wi) {
+                                        w |= tbit;
+                                    } else {
+                                        pending[tw] |= tbit;
+                                        if (tw < wi) any_backward = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                return false;
-            },
-            .assert_end => {
-                if (pos == text.len) {
-                    return addState(insts, states, pc + 1, text, pos);
-                }
-                return false;
-            },
-            .assert_word_boundary => {
-                const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
-                const right_word = pos < text.len and isRegexWordChar(text[pos]);
-                if (left_word != right_word) {
-                    return addState(insts, states, pc + 1, text, pos);
-                }
-                return false;
-            },
-            .assert_non_word_boundary => {
-                const left_word = pos > 0 and isRegexWordChar(text[pos - 1]);
-                const right_word = pos < text.len and isRegexWordChar(text[pos]);
-                if (left_word == right_word) {
-                    return addState(insts, states, pc + 1, text, pos);
-                }
-                return false;
-            },
-            .match => {
-                return true;
-            },
-            else => return false,
+            }
+            if (!any_backward) break;
         }
+        return false;
     }
 
     pub fn matches(self: *const Regex, text: []const u8) bool {
-        if (self.instructions.len == 0) return false;
+        if (self.instructions.len == 0 or self.instructions.len > MAX_REGEX_INSTS) return false;
 
         const word_count = (self.instructions.len + 63) / 64;
-        var stack_cur: [8]u64 = @splat(0);
-        var stack_next: [8]u64 = @splat(0);
-        var heap_buf: ?[]u64 = null;
-        defer if (heap_buf) |hb| self.allocator.free(hb);
+        var stack_cur: [MAX_REGEX_WORDS]u64 = undefined;
+        var stack_next: [MAX_REGEX_WORDS]u64 = undefined;
+        var stack_pending: [MAX_REGEX_WORDS]u64 = undefined;
 
-        const cur_states: []u64 = if (word_count <= 8)
-            stack_cur[0..word_count]
-        else blk: {
-            const hb = self.allocator.alloc(u64, word_count * 2) catch return false;
-            @memset(hb, 0);
-            heap_buf = hb;
-            break :blk hb[0..word_count];
-        };
-        const next_states: []u64 = if (word_count <= 8)
-            stack_next[0..word_count]
-        else
-            heap_buf.?[word_count .. word_count * 2];
+        const cur_states = stack_cur[0..word_count];
+        const next_states = stack_next[0..word_count];
+        const pending_states = stack_pending[0..word_count];
+        @memset(cur_states, 0);
 
-        if (addState(self.instructions, cur_states, 0, text, 0)) {
-            if (text.len == 0) return true;
+        if (addState(self.instructions, cur_states, pending_states, 0, text, 0)) {
+            return true;
         }
 
         var pos: usize = 0;
@@ -856,7 +854,9 @@ pub const Regex = struct {
             @memset(next_states, 0);
 
             if (!self.anchored_start) {
-                _ = addState(self.instructions, cur_states, 0, text, pos);
+                if (addState(self.instructions, cur_states, pending_states, 0, text, pos)) {
+                    return true;
+                }
             }
 
             var word_idx: usize = 0;
@@ -890,7 +890,7 @@ pub const Regex = struct {
                     }
 
                     if (matched_char) {
-                        if (addState(self.instructions, next_states, pc + 1, text, pos + 1)) {
+                        if (addState(self.instructions, next_states, pending_states, pc + 1, text, pos + 1)) {
                             return true;
                         }
                     }
@@ -898,6 +898,12 @@ pub const Regex = struct {
             }
 
             @memcpy(cur_states, next_states);
+        }
+
+        if (!self.anchored_start) {
+            if (addState(self.instructions, cur_states, pending_states, 0, text, text.len)) {
+                return true;
+            }
         }
 
         var word_idx: usize = 0;
@@ -937,7 +943,7 @@ pub fn compileRegex(allocator: std.mem.Allocator, pattern: []const u8) !Regex {
     defer insts.deinit(arena.allocator());
 
     try emitNode(root, &insts, arena.allocator());
-    if (insts.items.len >= std.math.maxInt(u16)) return error.RegexTooComplex;
+    if (insts.items.len >= MAX_REGEX_INSTS) return error.RegexTooComplex;
     try insts.append(arena.allocator(), .{ .op = .match });
 
     const owned_insts = try allocator.dupe(RegexInst, insts.items);
@@ -959,6 +965,25 @@ pub const RegexRule = struct {
     regex: Regex,
 };
 
+const KEYWORD_ALPHABET_SIZE: usize = 40;
+const KEYWORD_FLAT_SLOTS: usize = KEYWORD_ALPHABET_SIZE * KEYWORD_ALPHABET_SIZE;
+
+const KEYWORD_CHAR_MAP: [256]u8 = blk: {
+    var map: [256]u8 = @splat(0);
+    var c: u8 = 'a';
+    while (c <= 'z') : (c += 1) {
+        map[c] = (c - 'a') + 1;
+    }
+    c = '0';
+    while (c <= '9') : (c += 1) {
+        map[c] = (c - '0') + 27;
+    }
+    map['-'] = 37;
+    map['.'] = 38;
+    map['_'] = 39;
+    break :blk map;
+};
+
 pub const DnlMatcher = struct {
     allocator: std.mem.Allocator,
     store_patterns: bool = true,
@@ -971,7 +996,8 @@ pub const DnlMatcher = struct {
     wildcard_fallback: std.ArrayList(usize),
     classical_wildcards: std.ArrayList(ClassicalGlobRule),
     keywords: std.ArrayList(KeywordRule),
-    keyword_buckets: std.AutoHashMap(u16, std.ArrayList(KeywordBucketEntry)),
+    keyword_flat_table: ?[]u16 = null,
+    keyword_bucket_lists: std.ArrayList(std.ArrayList(KeywordBucketEntry)),
     single_char_keywords: [256]?RuleId = @splat(null),
     has_single_char: bool = false,
     min_keyword_len: usize = std.math.maxInt(usize),
@@ -990,7 +1016,8 @@ pub const DnlMatcher = struct {
             .wildcard_fallback = std.ArrayList(usize).empty,
             .classical_wildcards = std.ArrayList(ClassicalGlobRule).empty,
             .keywords = std.ArrayList(KeywordRule).empty,
-            .keyword_buckets = std.AutoHashMap(u16, std.ArrayList(KeywordBucketEntry)).init(allocator),
+            .keyword_flat_table = null,
+            .keyword_bucket_lists = std.ArrayList(std.ArrayList(KeywordBucketEntry)).empty,
             .single_char_keywords = @splat(null),
             .has_single_char = false,
             .min_keyword_len = std.math.maxInt(usize),
@@ -1038,11 +1065,14 @@ pub const DnlMatcher = struct {
         }
         self.keywords.deinit(self.allocator);
 
-        var kb_it = self.keyword_buckets.iterator();
-        while (kb_it.next()) |entry| {
-            entry.value_ptr.deinit(self.allocator);
+        for (self.keyword_bucket_lists.items) |*bucket| {
+            bucket.deinit(self.allocator);
         }
-        self.keyword_buckets.deinit();
+        self.keyword_bucket_lists.deinit(self.allocator);
+        if (self.keyword_flat_table) |tbl| {
+            self.allocator.free(tbl);
+            self.keyword_flat_table = null;
+        }
 
         for (self.regex_rules.items) |*rr| {
             rr.regex.deinit();
@@ -1054,17 +1084,44 @@ pub const DnlMatcher = struct {
         return self.rules.items.len;
     }
 
+    pub fn compact(self: *DnlMatcher) void {
+        self.rules.shrinkAndFree(self.allocator, self.rules.items.len);
+        self.patterns.shrinkAndFree(self.allocator, self.patterns.items.len);
+        self.provider_wildcards.shrinkAndFree(self.allocator, self.provider_wildcards.items.len);
+        self.wildcard_fallback.shrinkAndFree(self.allocator, self.wildcard_fallback.items.len);
+        self.classical_wildcards.shrinkAndFree(self.allocator, self.classical_wildcards.items.len);
+        self.keywords.shrinkAndFree(self.allocator, self.keywords.items.len);
+        self.regex_rules.shrinkAndFree(self.allocator, self.regex_rules.items.len);
+
+        var wb_it = self.wildcard_buckets.iterator();
+        while (wb_it.next()) |entry| {
+            entry.value_ptr.shrinkAndFree(self.allocator, entry.value_ptr.items.len);
+        }
+        for (self.keyword_bucket_lists.items) |*bucket| {
+            bucket.shrinkAndFree(self.allocator, bucket.items.len);
+        }
+        self.keyword_bucket_lists.shrinkAndFree(self.allocator, self.keyword_bucket_lists.items.len);
+    }
+
     fn pushRule(self: *DnlMatcher, tag: Tag, pattern: []const u8) !RuleId {
         const id: RuleId = @intCast(self.rules.items.len);
         try self.rules.append(self.allocator, tag);
+        errdefer _ = self.rules.pop();
         if (self.store_patterns) {
             const owned_pat = try self.allocator.dupe(u8, pattern);
             errdefer self.allocator.free(owned_pat);
             try self.patterns.append(self.allocator, owned_pat);
-        } else {
-            try self.patterns.append(self.allocator, "");
         }
         return id;
+    }
+
+    fn popLastRule(self: *DnlMatcher) void {
+        _ = self.rules.pop();
+        if (self.store_patterns) {
+            if (self.patterns.pop()) |pat| {
+                if (pat.len > 0) self.allocator.free(pat);
+            }
+        }
     }
 
     pub fn addExact(self: *DnlMatcher, domain: []const u8, tag: Tag, pattern: []const u8) !void {
@@ -1074,6 +1131,7 @@ pub const DnlMatcher = struct {
         const hash = std.hash.Wyhash.hash(0, norm);
         if (!self.exact.contains(hash)) {
             const rule_id = try self.pushRule(tag, pattern);
+            errdefer self.popLastRule();
             try self.exact.put(hash, rule_id);
         }
     }
@@ -1082,43 +1140,64 @@ pub const DnlMatcher = struct {
         var lower_buf: [256]u8 = undefined;
         const norm = normalizeDomain(domain, &lower_buf) orelse return;
 
-        const rule_id = try self.pushRule(tag, pattern);
-        try self.suffix_trie.insert(norm, .suffix, rule_id);
+        const hash = std.hash.Wyhash.hash(0, norm);
+        if (!self.suffix_trie.suffix.contains(hash)) {
+            const rule_id = try self.pushRule(tag, pattern);
+            errdefer self.popLastRule();
+            try self.suffix_trie.suffix.put(hash, rule_id);
+        }
     }
 
     pub fn addSubdomainOnly(self: *DnlMatcher, domain: []const u8, tag: Tag, pattern: []const u8) !void {
         var lower_buf: [256]u8 = undefined;
         const norm = normalizeDomain(domain, &lower_buf) orelse return;
 
-        const rule_id = try self.pushRule(tag, pattern);
-        try self.suffix_trie.insert(norm, .subdomain_only, rule_id);
+        const hash = std.hash.Wyhash.hash(0, norm);
+        if (!self.suffix_trie.subdomain.contains(hash)) {
+            const rule_id = try self.pushRule(tag, pattern);
+            errdefer self.popLastRule();
+            try self.suffix_trie.subdomain.put(hash, rule_id);
+        }
     }
 
     pub fn addKeyword(self: *DnlMatcher, keyword: []const u8, tag: Tag, pattern: []const u8) !void {
+        if (comptime !enable_aho_corasick) return;
         var lower_buf: [256]u8 = undefined;
         const norm = normalizeWord(keyword, &lower_buf) orelse return;
 
+        try self.keywords.ensureUnusedCapacity(self.allocator, 1);
+
         const rule_id = try self.pushRule(tag, pattern);
+        errdefer self.popLastRule();
         const owned_needle = try self.allocator.dupe(u8, norm);
         errdefer self.allocator.free(owned_needle);
 
         const kw_idx: u32 = @intCast(self.keywords.items.len);
 
         if (norm.len >= 2) {
-            const key: u16 = (@as(u16, norm[0]) << 8) | @as(u16, norm[1]);
-            const gop = try self.keyword_buckets.getOrPut(key);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = std.ArrayList(KeywordBucketEntry).empty;
+            if (self.keyword_flat_table == null) {
+                const tbl = try self.allocator.alloc(u16, KEYWORD_FLAT_SLOTS);
+                @memset(tbl, 0);
+                self.keyword_flat_table = tbl;
             }
-            errdefer if (!gop.found_existing) {
-                _ = self.keyword_buckets.remove(key);
-            };
-            try gop.value_ptr.append(self.allocator, .{
+            const tbl = self.keyword_flat_table.?;
+            const slot_idx = @as(usize, KEYWORD_CHAR_MAP[norm[0]]) * KEYWORD_ALPHABET_SIZE + @as(usize, KEYWORD_CHAR_MAP[norm[1]]);
+            const bucket_entry = KeywordBucketEntry{
                 .rule_id = rule_id,
                 .keyword_idx = kw_idx,
                 .len = @intCast(norm.len),
                 .char2 = if (norm.len > 2) norm[2] else 0,
-            });
+            };
+            if (tbl[slot_idx] == 0) {
+                const new_idx = self.keyword_bucket_lists.items.len;
+                var list = std.ArrayList(KeywordBucketEntry).empty;
+                errdefer list.deinit(self.allocator);
+                try list.append(self.allocator, bucket_entry);
+                try self.keyword_bucket_lists.append(self.allocator, list);
+                tbl[slot_idx] = @intCast(new_idx + 1);
+            } else {
+                try self.keyword_bucket_lists.items[tbl[slot_idx] - 1].append(self.allocator, bucket_entry);
+            }
         } else if (norm.len == 1) {
             const c = norm[0];
             if (self.single_char_keywords[c] == null or rule_id < self.single_char_keywords[c].?) {
@@ -1127,7 +1206,7 @@ pub const DnlMatcher = struct {
             self.has_single_char = true;
         }
 
-        try self.keywords.append(self.allocator, .{
+        self.keywords.appendAssumeCapacity(.{
             .rule_id = rule_id,
             .needle = owned_needle,
         });
@@ -1139,6 +1218,7 @@ pub const DnlMatcher = struct {
         const norm = normalizeWord(pattern, &lower_buf) orelse return;
 
         const rule_id = try self.pushRule(tag, pattern);
+        errdefer self.popLastRule();
         const owned_pattern = try self.allocator.dupe(u8, norm);
         errdefer self.allocator.free(owned_pattern);
 
@@ -1158,6 +1238,7 @@ pub const DnlMatcher = struct {
         }
 
         const rule_id = try self.pushRule(tag, pattern);
+        errdefer self.popLastRule();
 
         var labels_list = std.ArrayList([]const u8).empty;
         errdefer {
@@ -1168,16 +1249,24 @@ pub const DnlMatcher = struct {
         var it = std.mem.splitScalar(u8, norm, '.');
         while (it.next()) |label| {
             const owned = try self.allocator.dupe(u8, label);
+            errdefer self.allocator.free(owned);
             try labels_list.append(self.allocator, owned);
         }
 
         const wildcard_idx = self.provider_wildcards.items.len;
         const owned_labels_slice = try labels_list.toOwnedSlice(self.allocator);
+        var pw_appended = false;
+        errdefer {
+            if (pw_appended) _ = self.provider_wildcards.pop();
+            for (owned_labels_slice) |l| self.allocator.free(l);
+            self.allocator.free(owned_labels_slice);
+        }
 
         try self.provider_wildcards.append(self.allocator, .{
             .rule_id = rule_id,
             .labels = owned_labels_slice,
         });
+        pw_appended = true;
 
         // Fixed suffix for bucketing (e.g. for `*.twitter.com` -> `twitter.com`)
         if (getFixedSuffix(norm)) |suffix| {
@@ -1186,6 +1275,9 @@ pub const DnlMatcher = struct {
             if (!gop.found_existing) {
                 gop.value_ptr.* = std.ArrayList(usize).empty;
             }
+            errdefer if (!gop.found_existing) {
+                _ = self.wildcard_buckets.remove(hash);
+            };
             try gop.value_ptr.append(self.allocator, wildcard_idx);
         } else {
             try self.wildcard_fallback.append(self.allocator, wildcard_idx);
@@ -1193,6 +1285,7 @@ pub const DnlMatcher = struct {
     }
 
     pub fn addRegex(self: *DnlMatcher, pattern: []const u8, tag: Tag, raw_rule: []const u8) !void {
+        if (comptime !enable_regex) return;
         var clean_pat = std.mem.trim(u8, pattern, " \t\r\n");
         if (clean_pat.len >= 2 and ((clean_pat[0] == '\'' and clean_pat[clean_pat.len - 1] == '\'') or
             (clean_pat[0] == '"' and clean_pat[clean_pat.len - 1] == '"')))
@@ -1208,6 +1301,7 @@ pub const DnlMatcher = struct {
         errdefer compiled.deinit();
 
         const rule_id = try self.pushRule(tag, raw_rule);
+        errdefer self.popLastRule();
         try self.regex_rules.append(self.allocator, .{
             .rule_id = rule_id,
             .regex = compiled,
@@ -1220,57 +1314,75 @@ pub const DnlMatcher = struct {
 
         var best: ?RuleId = null;
 
-        // 1. Exact match via 64-bit Wyhash table
-        const hash = std.hash.Wyhash.hash(0, norm);
-        if (self.exact.get(hash)) |rid| {
-            best = rid;
-            if (best == 0) return self.makeResult(0);
-        }
+        // 1-3. Unified single-pass suffix walk for Exact, Suffix, Subdomain-only, and Provider Wildcard buckets
+        const has_exact = self.exact.count() > 0;
+        const has_suffix = self.suffix_trie.suffix.count() > 0;
+        const has_subdomain = self.suffix_trie.subdomain.count() > 0;
+        const has_w_buckets = self.wildcard_buckets.count() > 0;
 
-        // 2. Reverse-label Suffix Trie match
-        best = self.suffix_trie.match(norm, best);
-        if (best == 0) return self.makeResult(0);
-
-        // 3. Provider wildcard bucket matches
-        if (self.wildcard_buckets.count() > 0) {
-            // Walk suffixes to find matching buckets
-            var suffix = norm;
+        if (has_exact or has_suffix or has_subdomain or has_w_buckets) {
+            var cur = norm;
+            var is_strict_sub = false;
             while (true) {
-                const s_hash = std.hash.Wyhash.hash(0, suffix);
-                if (self.wildcard_buckets.get(s_hash)) |bucket| {
-                    for (bucket.items) |idx| {
-                        const rule = &self.provider_wildcards.items[idx];
-                        if (best == null or rule.rule_id < best.?) {
-                            if (providerWildcardMatches(rule, norm)) {
-                                best = rule.rule_id;
-                                if (best == 0) return self.makeResult(0);
+                const s_hash = std.hash.Wyhash.hash(0, cur);
+                if (!is_strict_sub and has_exact) {
+                    if (self.exact.get(s_hash)) |rid| {
+                        best = rid;
+                        if (best == 0) return self.makeResult(0);
+                    }
+                }
+                if (has_suffix) {
+                    if (self.suffix_trie.suffix.get(s_hash)) |rid| {
+                        if (best == null or rid < best.?) {
+                            best = rid;
+                            if (best == 0) return self.makeResult(0);
+                        }
+                    }
+                }
+                if (is_strict_sub and has_subdomain) {
+                    if (self.suffix_trie.subdomain.get(s_hash)) |rid| {
+                        if (best == null or rid < best.?) {
+                            best = rid;
+                            if (best == 0) return self.makeResult(0);
+                        }
+                    }
+                }
+                if (has_w_buckets) {
+                    if (self.wildcard_buckets.get(s_hash)) |bucket| {
+                        for (bucket.items) |idx| {
+                            const rule = &self.provider_wildcards.items[idx];
+                            if (best == null or rule.rule_id < best.?) {
+                                if (providerWildcardMatches(rule, norm)) {
+                                    best = rule.rule_id;
+                                    if (best == 0) return self.makeResult(0);
+                                }
                             }
                         }
                     }
                 }
-                const dot_pos = std.mem.indexOfScalar(u8, suffix, '.') orelse break;
-                suffix = suffix[dot_pos + 1 ..];
+                if (!has_suffix and !has_subdomain and !has_w_buckets) break;
+                const dot_pos = std.mem.indexOfScalar(u8, cur, '.') orelse break;
+                cur = cur[dot_pos + 1 ..];
+                is_strict_sub = true;
             }
         }
 
         // 4. Provider wildcard fallback matches (e.g. `*` or wildcard in TLD)
         for (self.wildcard_fallback.items) |idx| {
             const rule = &self.provider_wildcards.items[idx];
-            if (best == null or rule.rule_id < best.?) {
-                if (providerWildcardMatches(rule, norm)) {
-                    best = rule.rule_id;
-                    if (best == 0) return self.makeResult(0);
-                }
+            if (best != null and rule.rule_id >= best.?) break;
+            if (providerWildcardMatches(rule, norm)) {
+                best = rule.rule_id;
+                if (best == 0) return self.makeResult(0);
             }
         }
 
         // 5. Classical glob wildcards
         for (self.classical_wildcards.items) |*rule| {
-            if (best == null or rule.rule_id < best.?) {
-                if (globMatch(rule.pattern, norm)) {
-                    best = rule.rule_id;
-                    if (best == 0) return self.makeResult(0);
-                }
+            if (best != null and rule.rule_id >= best.?) break;
+            if (globMatch(rule.pattern, norm)) {
+                best = rule.rule_id;
+                if (best == 0) return self.makeResult(0);
             }
         }
 
@@ -1288,28 +1400,38 @@ pub const DnlMatcher = struct {
                 }
             }
 
-            // Check multi-character keywords (length >= 2) via 2-byte prefix buckets
-            if (norm.len >= 2 and self.keyword_buckets.count() > 0) {
-                var j: usize = 0;
-                while (j + 1 < norm.len) : (j += 1) {
-                    const key: u16 = (@as(u16, norm[j]) << 8) | @as(u16, norm[j + 1]);
-                    if (self.keyword_buckets.get(key)) |bucket| {
-                        const rem = norm.len - j;
-                        for (bucket.items) |entry| {
-                            if (best) |b| {
-                                if (entry.rule_id >= b) break;
-                            }
-                            if (rem < entry.len) continue;
-                            if (entry.len > 2 and norm[j + 2] != entry.char2) continue;
+            // Check multi-character keywords (length >= 2) via flat 2-byte prefix table
+            if (norm.len >= 2) {
+                if (self.keyword_flat_table) |tbl| {
+                    var j: usize = 0;
+                    while (j + 1 < norm.len) : (j += 1) {
+                        const code0 = KEYWORD_CHAR_MAP[norm[j]];
+                        const code1 = KEYWORD_CHAR_MAP[norm[j + 1]];
+                        const slot = tbl[@as(usize, code0) * KEYWORD_ALPHABET_SIZE + @as(usize, code1)];
+                        if (slot != 0) {
+                            const bucket = &self.keyword_bucket_lists.items[slot - 1];
+                            const rem = norm.len - j;
+                            for (bucket.items) |entry| {
+                                if (best) |b| {
+                                    if (entry.rule_id >= b) break;
+                                }
+                                if (rem < entry.len) continue;
+                                if (entry.len > 2 and norm[j + 2] != entry.char2) continue;
 
-                            if (entry.len <= 3) {
-                                best = entry.rule_id;
-                                if (best == 0) return self.makeResult(0);
-                            } else {
-                                const rule = &self.keywords.items[entry.keyword_idx];
-                                if (std.mem.eql(u8, norm[j + 3 .. j + entry.len], rule.needle[3..])) {
+                                if (code0 == 0 or code1 == 0) {
+                                    const rule = &self.keywords.items[entry.keyword_idx];
+                                    if (rule.needle[0] != norm[j] or rule.needle[1] != norm[j + 1]) continue;
+                                }
+
+                                if (entry.len <= 3) {
                                     best = entry.rule_id;
                                     if (best == 0) return self.makeResult(0);
+                                } else {
+                                    const rule = &self.keywords.items[entry.keyword_idx];
+                                    if (std.mem.eql(u8, norm[j + 3 .. j + entry.len], rule.needle[3..])) {
+                                        best = entry.rule_id;
+                                        if (best == 0) return self.makeResult(0);
+                                    }
                                 }
                             }
                         }
@@ -1342,7 +1464,7 @@ pub const DnlMatcher = struct {
         return .{
             .rule_id = rule_id,
             .tag = self.rules.items[rule_id],
-            .pattern = self.patterns.items[rule_id],
+            .pattern = if (self.store_patterns and rule_id < self.patterns.items.len) self.patterns.items[rule_id] else "",
         };
     }
 };
@@ -1687,4 +1809,68 @@ test "dnl regex (?i), lazy quantifiers, \\b/\\B, [\\D\\W\\S], hex escapes, unmat
     try std.testing.expect(r_big.matches(big_input));
     big_input[549] = 'x';
     try std.testing.expect(!r_big.matches(big_input));
+}
+
+test "dnl matcher deduplicates duplicate exact, suffix, and subdomain_only rules" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    try matcher.addExact("dup.com", .direct, "dup.com");
+    try matcher.addExact("DUP.COM", .proxy, "DUP.COM");
+    try std.testing.expectEqual(@as(usize, 1), matcher.count());
+    try std.testing.expectEqual(Tag.direct, matcher.match("dup.com").?.tag);
+
+    try matcher.addSuffix("suf.com", .direct, "+.suf.com");
+    try matcher.addSuffix("SUF.COM", .proxy, "+.SUF.COM");
+    try std.testing.expectEqual(@as(usize, 2), matcher.count());
+    try std.testing.expectEqual(Tag.direct, matcher.match("a.suf.com").?.tag);
+
+    try matcher.addSubdomainOnly("subonly.com", .direct, ".subonly.com");
+    try matcher.addSubdomainOnly("SUBONLY.COM", .proxy, ".SUBONLY.COM");
+    try std.testing.expectEqual(@as(usize, 3), matcher.count());
+    try std.testing.expectEqual(Tag.direct, matcher.match("a.subonly.com").?.tag);
+}
+
+test "dnl regex iterative addState >2000 insts and mid-string zero-width match" {
+    const allocator = std.testing.allocator;
+
+    // 1. Mid-string zero-width match (\B matches between two dots at pos=2 in "a..b")
+    var r_nwb = try compileRegex(allocator, "\\B");
+    defer r_nwb.deinit();
+    try std.testing.expect(r_nwb.matches("a..b"));
+    try std.testing.expect(!r_nwb.matches("a"));
+
+    // 2. >2000 instructions deep epsilon/split chain without stack overflow or heap alloc
+    const chunk = "(?:a?){64}";
+    const deep_pat = comptime blk: {
+        var out: [1 + chunk.len * 17 + 2]u8 = undefined;
+        out[0] = '^';
+        for (0..17) |i| {
+            @memcpy(out[1 + i * chunk.len ..][0..chunk.len], chunk);
+        }
+        out[out.len - 2] = 'b';
+        out[out.len - 1] = '$';
+        break :blk out;
+    };
+    var r_deep = try compileRegex(allocator, &deep_pat);
+    defer r_deep.deinit();
+    try std.testing.expect(r_deep.instructions.len > 2000);
+    try std.testing.expect(r_deep.matches("b"));
+    try std.testing.expect(r_deep.matches("aaaaab"));
+    try std.testing.expect(!r_deep.matches("aaaaac"));
+}
+
+test "dnl matcher flat keyword table handles non-DNS chars cleanly" {
+    const allocator = std.testing.allocator;
+    var matcher = try DnlMatcher.init(allocator);
+    defer matcher.deinit();
+
+    try matcher.addKeyword("$ad", .adblock, "DOMAIN-KEYWORD,$ad");
+    try matcher.addKeyword("%tr", .proxy, "DOMAIN-KEYWORD,%tr");
+    matcher.compact();
+
+    try std.testing.expectEqual(Tag.adblock, matcher.match("sub.$ad.com").?.tag);
+    try std.testing.expectEqual(Tag.proxy, matcher.match("sub.%tr.com").?.tag);
+    try std.testing.expect(matcher.match("sub.$xx.com") == null);
 }

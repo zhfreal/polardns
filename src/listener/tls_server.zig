@@ -7,9 +7,13 @@
 //! - SNI-based multi-certificate dispatch, cert_pairs[0] fallback, single-label wildcards, DER SAN parser
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const os_compat = @import("../os_compat.zig");
+const linux = os_compat.linux;
+const posix = os_compat.posix;
 const build_options = @import("build_options");
+const enable_dot_feature: bool = if (@hasDecl(build_options, "enable_server_dot")) build_options.enable_server_dot else build_options.enable_tls;
+const enable_doh_feature: bool = if (@hasDecl(build_options, "enable_server_doh")) build_options.enable_server_doh else build_options.enable_tls;
+const enable_tls12_feature: bool = if (@hasDecl(build_options, "enable_tls12")) build_options.enable_tls12 else build_options.enable_tls;
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
 const IpAddr = iface_watcher.IpAddr;
@@ -26,6 +30,8 @@ pub fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 }
 
 pub const DNS_MAX_PACKET_SIZE: usize = 65535;
+pub const INITIAL_DOT_BUF_SIZE: usize = 4096;
+pub const INITIAL_DOH_BUF_SIZE: usize = 8192;
 pub const DOH_HTTP_BUF_SIZE: usize = 65535 + 8192;
 pub const SERVER_TCP_KEEPALIVE_IDLE_SECS: c_int = 60;
 pub const SERVER_TCP_KEEPALIVE_INTVL_SECS: c_int = 10;
@@ -96,15 +102,15 @@ pub const HUFFMAN_CODE_LENS: [256]u8 = [256]u8{
     22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 };
 
-const HuffmanNode = struct {
+pub const HuffmanNode = struct {
     left: u16 = 0,
     right: u16 = 0,
     sym: ?u8 = null,
 };
 
-fn buildHuffmanTree() [1024]HuffmanNode {
+fn buildHuffmanTree() [512]HuffmanNode {
     @setEvalBranchQuota(500000);
-    var tree: [1024]HuffmanNode = @splat(.{});
+    var tree: [512]HuffmanNode = @splat(.{});
     var node_count: usize = 1;
 
     for (0..256) |sym| {
@@ -134,13 +140,16 @@ fn buildHuffmanTree() [1024]HuffmanNode {
     return tree;
 }
 
-const HUFFMAN_TREE = buildHuffmanTree();
+pub const HUFFMAN_TREE = buildHuffmanTree();
 
 pub fn decodeHuffman(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
 
     var curr: usize = 0;
+    var bits_in_partial: usize = 0;
+    var partial_all_ones = true;
+
     for (bytes) |b| {
         var bit_idx: u5 = 8;
         while (bit_idx > 0) {
@@ -148,11 +157,21 @@ pub fn decodeHuffman(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
             const bit = (b >> @as(u3, @intCast(bit_idx))) & 1;
             curr = if (bit == 0) HUFFMAN_TREE[curr].left else HUFFMAN_TREE[curr].right;
             if (curr == 0) return error.InvalidHuffman;
+            bits_in_partial += 1;
+            if (bit == 0) partial_all_ones = false;
+
             if (HUFFMAN_TREE[curr].sym) |s| {
                 try out.append(allocator, s);
                 curr = 0;
+                bits_in_partial = 0;
+                partial_all_ones = true;
+            } else if (bits_in_partial >= 30 and partial_all_ones) {
+                return error.InvalidHuffman;
             }
         }
+    }
+    if (curr != 0) {
+        if (!partial_all_ones or bits_in_partial > 7) return error.InvalidHuffman;
     }
     return out.toOwnedSlice(allocator);
 }
@@ -456,8 +475,8 @@ fn readHpackString(allocator: std.mem.Allocator, slice: []const u8) !struct { st
     if (slice.len == 0) return error.UnexpectedEof;
     const is_huff = (slice[0] & 0x80) != 0;
     const len_res = try decodePrefixedInt(slice, 7);
+    if (len_res.val > slice.len - len_res.len) return error.UnexpectedEof;
     const str_len: usize = @intCast(len_res.val);
-    if (slice.len < len_res.len + str_len) return error.UnexpectedEof;
     const raw = slice[len_res.len .. len_res.len + str_len];
     if (is_huff) {
         return .{ .str = try decodeHuffman(allocator, raw), .len = len_res.len + str_len };
@@ -520,7 +539,7 @@ pub fn decodeHpackHeaders(allocator: std.mem.Allocator, block: []const u8) !H2De
                 idx += ns.len;
                 name_owned = ns.str;
                 break :blk ns.str;
-            } else (h2StaticName(@intCast(name_idx_res.val)) orelse "");
+            } else if (name_idx_res.val <= 61) (h2StaticName(@intCast(name_idx_res.val)) orelse "") else "";
 
             const val_res = try readHpackString(allocator, block[idx..]);
             idx += val_res.len;
@@ -779,7 +798,7 @@ fn formatIpSan(allocator: std.mem.Allocator, raw: []const u8) !?[]const u8 {
         var v6: [16]u8 = undefined;
         @memcpy(&v6, raw);
         const ip = IpAddr{ .v6 = v6 };
-        return try std.fmt.allocPrint(allocator, "{}", .{ip});
+        return try std.fmt.allocPrint(allocator, "{f}", .{ip});
     }
     return null;
 }
@@ -931,7 +950,7 @@ fn setupTlsContexts(
     const default_ctx = c.SSL_CTX_new(meth) orelse return error.OpenSslInitFailed;
     errdefer c.SSL_CTX_free(default_ctx);
 
-    const min_ver: c_long = if (tls_config.enable_tls12) 0x0303 else 0x0304;
+    const min_ver: c_long = if (enable_tls12_feature and tls_config.enable_tls12) 0x0303 else 0x0304;
     _ = c.SSL_CTX_ctrl(default_ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, null);
     c.SSL_CTX_set_alpn_select_cb(default_ctx, alpn_cb, null);
 
@@ -964,6 +983,7 @@ fn setupTlsContexts(
 
         if (loadCtxCertAndKey(allocator, pair_ctx, cp.cert, key_path)) {
             var entry = SniContextEntry{ .ctx = pair_ctx };
+            errdefer entry.deinit(allocator);
             extractCertDomains(allocator, cp.cert, &entry.domains) catch {};
             try sni_entries.append(allocator, entry);
         } else |_| {
@@ -1027,6 +1047,7 @@ const DotConn = struct {
     write_buf: std.ArrayListUnmanaged(u8) = .empty,
     write_off: usize = 0,
     in_flight: bool = false,
+    ssl_read_wants_write: bool = false,
     events: u32 = linux.EPOLL.IN | linux.EPOLL.RDHUP,
     last_activity_ms: i64,
     write_started_ms: ?i64 = null,
@@ -1047,11 +1068,10 @@ const DotQueryJob = struct {
     fd: i32,
     client_addr: SocketAddr,
     query: []u8,
-    resp_backing: []u8,
-    resp_len: ?usize = null,
+    resp_data: ?[]u8 = null,
 };
 
-pub const DotServer = if (build_options.enable_tls) struct {
+pub const DotServer = if (enable_dot_feature) struct {
     fd: i32,
     stop_fd: i32,
     notify_fd: i32,
@@ -1073,6 +1093,8 @@ pub const DotServer = if (build_options.enable_tls) struct {
     next_conn_id: u64 = 1,
     completed_lock: timer.SpinLock = .{},
     completed_jobs: std.ArrayListUnmanaged(*DotQueryJob) = .empty,
+    submitted_jobs: usize = 0,
+    resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -1153,7 +1175,7 @@ pub const DotServer = if (build_options.enable_tls) struct {
         _ = c.SSL_CTX_callback_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, cb_fn);
         _ = c.SSL_CTX_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, @ptrCast(self));
 
-        self.accept_thread = try std.Thread.spawn(.{}, reactorLoop, .{self});
+        self.accept_thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, reactorLoop, .{self});
         return self;
     }
 
@@ -1164,12 +1186,11 @@ pub const DotServer = if (build_options.enable_tls) struct {
         if (self.accept_thread) |t| t.join();
 
         self.worker_pool.deinit();
+        self.resp_pool.deinit(self.allocator);
 
         self.completed_lock.lock();
         for (self.completed_jobs.items) |job| {
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
+            self.freeQueryJob(job);
         }
         self.completed_jobs.deinit(self.allocator);
         self.completed_lock.unlock();
@@ -1207,6 +1228,16 @@ pub const DotServer = if (build_options.enable_tls) struct {
         var ev = linux.epoll_event{ .events = desired, .data = .{ .fd = conn.fd } };
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, conn.fd, &ev);
         conn.events = desired;
+    }
+
+    fn syncConnEvents(self: *DotServer, conn: *DotConn) void {
+        if (conn.handshaking) return;
+        const allow_in = !(conn.in_flight and conn.read_len >= conn.read_buf.len);
+        const need_out = (conn.write_off < conn.write_buf.items.len) or conn.ssl_read_wants_write;
+        var desired: u32 = linux.EPOLL.RDHUP;
+        if (allow_in) desired |= linux.EPOLL.IN;
+        if (need_out) desired |= linux.EPOLL.OUT;
+        self.updateConnEvents(conn, desired);
     }
 
     fn reactorLoop(self: *DotServer) void {
@@ -1283,7 +1314,7 @@ pub const DotServer = if (build_options.enable_tls) struct {
                 continue;
             }
 
-            const read_buf = self.allocator.alloc(u8, 2 + DNS_MAX_PACKET_SIZE) catch {
+            const read_buf = self.allocator.alloc(u8, INITIAL_DOT_BUF_SIZE) catch {
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
                 continue;
@@ -1340,6 +1371,47 @@ pub const DotServer = if (build_options.enable_tls) struct {
         }
     }
 
+    fn drainSslAndDispatch(self: *DotServer, conn: *DotConn, now: i64) bool {
+        var eof = false;
+        while (true) {
+            if (conn.read_len == conn.read_buf.len) {
+                if (!conn.in_flight and c.SSL_pending(conn.ssl) > 0 and conn.read_buf.len < 2 + DNS_MAX_PACKET_SIZE) {
+                    const next_cap = @min(conn.read_buf.len * 2, 2 + DNS_MAX_PACKET_SIZE);
+                    conn.read_buf = self.allocator.realloc(conn.read_buf, next_cap) catch return false;
+                } else {
+                    break;
+                }
+            }
+            const n = c.SSL_read(conn.ssl, conn.read_buf[conn.read_len..].ptr, @intCast(conn.read_buf.len - conn.read_len));
+            if (n > 0) {
+                conn.ssl_read_wants_write = false;
+                conn.read_len += @intCast(n);
+                conn.last_activity_ms = now;
+                if (!self.tryDispatchFrame(conn)) return false;
+                continue;
+            }
+            const ssl_err = c.SSL_get_error(conn.ssl, n);
+            if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                conn.ssl_read_wants_write = false;
+                break;
+            }
+            if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                conn.ssl_read_wants_write = true;
+                break;
+            }
+            if (ssl_err == c.SSL_ERROR_ZERO_RETURN) {
+                eof = true;
+                break;
+            }
+            return false;
+        }
+
+        if (!self.tryDispatchFrame(conn)) return false;
+        self.syncConnEvents(conn);
+        if (eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) return false;
+        return true;
+    }
+
     fn handleConnEvent(self: *DotServer, fd: i32, events: u32) void {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
@@ -1349,39 +1421,18 @@ pub const DotServer = if (build_options.enable_tls) struct {
             return;
         }
 
+        var should_read = (events & linux.EPOLL.IN) != 0;
         if (conn.handshaking) {
             self.advanceHandshake(conn, now);
-            return;
+            if (!self.conns.contains(fd) or conn.handshaking) return;
+            should_read = true;
+        }
+        if (conn.ssl_read_wants_write and (events & linux.EPOLL.OUT) != 0) {
+            should_read = true;
         }
 
-        if ((events & linux.EPOLL.IN) != 0) {
-            var eof = false;
-            while (conn.read_len < conn.read_buf.len) {
-                const n = c.SSL_read(conn.ssl, conn.read_buf[conn.read_len..].ptr, @intCast(conn.read_buf.len - conn.read_len));
-                if (n > 0) {
-                    conn.read_len += @intCast(n);
-                    conn.last_activity_ms = now;
-                    continue;
-                }
-                const ssl_err = c.SSL_get_error(conn.ssl, n);
-                if (ssl_err == c.SSL_ERROR_WANT_READ) break;
-                if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                    self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
-                    break;
-                }
-                if (ssl_err == c.SSL_ERROR_ZERO_RETURN) {
-                    eof = true;
-                    break;
-                }
-                self.closeConn(fd);
-                return;
-            }
-
-            if (!self.tryDispatchFrame(conn)) {
-                self.closeConn(fd);
-                return;
-            }
-            if (eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
+        if (should_read) {
+            if (!self.drainSslAndDispatch(conn, now)) {
                 self.closeConn(fd);
                 return;
             }
@@ -1405,17 +1456,15 @@ pub const DotServer = if (build_options.enable_tls) struct {
 
         const query_len = (@as(usize, conn.read_buf[0]) << 8) | @as(usize, conn.read_buf[1]);
         if (query_len < 12 or query_len > DNS_MAX_PACKET_SIZE) return false;
+        if (2 + query_len > conn.read_buf.len) {
+            conn.read_buf = self.allocator.realloc(conn.read_buf, 2 + query_len) catch return false;
+        }
         if (conn.read_len < 2 + query_len) return true;
 
         const query_copy = self.allocator.alloc(u8, query_len) catch return false;
         @memcpy(query_copy, conn.read_buf[2 .. 2 + query_len]);
-        const resp_backing = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE) catch {
-            self.allocator.free(query_copy);
-            return false;
-        };
         const job = self.allocator.create(DotQueryJob) catch {
             self.allocator.free(query_copy);
-            self.allocator.free(resp_backing);
             return false;
         };
         job.* = .{
@@ -1424,8 +1473,18 @@ pub const DotServer = if (build_options.enable_tls) struct {
             .fd = conn.fd,
             .client_addr = conn.client_addr,
             .query = query_copy,
-            .resp_backing = resp_backing,
+            .resp_data = null,
         };
+
+        self.completed_lock.lock();
+        self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
+            self.completed_lock.unlock();
+            self.allocator.free(query_copy);
+            self.allocator.destroy(job);
+            return false;
+        };
+        self.submitted_jobs += 1;
+        self.completed_lock.unlock();
 
         const consumed = 2 + query_len;
         if (conn.read_len > consumed) {
@@ -1433,12 +1492,15 @@ pub const DotServer = if (build_options.enable_tls) struct {
             conn.read_len -= consumed;
         } else {
             conn.read_len = 0;
+            event_loop.shrinkSliceToInitial(self.allocator, &conn.read_buf, INITIAL_DOT_BUF_SIZE);
         }
 
         conn.in_flight = true;
         self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            self.completed_lock.lock();
+            if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+            self.completed_lock.unlock();
             self.allocator.free(query_copy);
-            self.allocator.free(resp_backing);
             self.allocator.destroy(job);
             conn.in_flight = false;
             return false;
@@ -1449,75 +1511,103 @@ pub const DotServer = if (build_options.enable_tls) struct {
     fn executeQueryJob(ctx: *anyopaque) void {
         const job: *DotQueryJob = @ptrCast(@alignCast(ctx));
         const self = job.server;
-        job.resp_len = self.handler(self.handler_ctx, job.query, job.client_addr, false, job.resp_backing);
+        if (self.resp_pool.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
+            defer self.resp_pool.release(self.allocator, resp_buf);
+            if (self.handler(self.handler_ctx, job.query, job.client_addr, false, resp_buf)) |r_len| {
+                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
+                    job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+                }
+            }
+        }
 
         self.completed_lock.lock();
-        self.completed_jobs.append(self.allocator, job) catch {
-            self.completed_lock.unlock();
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
-            return;
-        };
+        self.completed_jobs.appendAssumeCapacity(job);
         self.completed_lock.unlock();
 
         const one: u64 = 1;
         _ = posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
     }
 
+    fn freeQueryJob(self: *DotServer, job: *DotQueryJob) void {
+        self.allocator.free(job.query);
+        if (job.resp_data) |rd| self.allocator.free(rd);
+        self.allocator.destroy(job);
+    }
+
+    fn finishCompletedJob(self: *DotServer, job: *DotQueryJob) void {
+        defer self.freeQueryJob(job);
+
+        const conn = self.conns.get(job.fd) orelse return;
+        if (conn.id != job.conn_id) return;
+
+        conn.in_flight = false;
+        const now = timer.nowMs();
+        conn.last_activity_ms = now;
+
+        if (job.resp_data) |resp_slice| {
+            if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                const r_len_u16: u16 = @intCast(resp_slice.len);
+                const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
+                conn.write_buf.appendSlice(self.allocator, &prefix) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+                conn.write_buf.appendSlice(self.allocator, resp_slice) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+                if (conn.write_started_ms == null) conn.write_started_ms = now;
+                if (!self.flushConnWrites(conn, now)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+                if (!self.tryDispatchFrame(conn)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+                if (!conn.in_flight and c.SSL_pending(conn.ssl) > 0) {
+                    if (!self.drainSslAndDispatch(conn, now)) {
+                        self.closeConn(conn.fd);
+                        return;
+                    }
+                }
+                self.syncConnEvents(conn);
+            } else {
+                self.closeConn(conn.fd);
+            }
+        } else {
+            self.closeConn(conn.fd);
+        }
+    }
+
     fn handleCompletedJobs(self: *DotServer) void {
         var drain: u64 = 0;
         _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
 
-        while (true) {
-            self.completed_lock.lock();
-            const job_opt: ?*DotQueryJob = if (self.completed_jobs.items.len > 0)
-                self.completed_jobs.orderedRemove(0)
-            else
-                null;
-            self.completed_lock.unlock();
-
-            const job = job_opt orelse break;
+        var batch: std.ArrayListUnmanaged(*DotQueryJob) = .empty;
+        if (event_loop.swapCompletedBatch(*DotQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &batch)) {
+            var processed: usize = 0;
             defer {
-                self.allocator.free(job.query);
-                self.allocator.free(job.resp_backing);
-                self.allocator.destroy(job);
+                for (batch.items[processed..]) |rem| self.freeQueryJob(rem);
+                batch.deinit(self.allocator);
             }
-
-            const conn = self.conns.get(job.fd) orelse continue;
-            if (conn.id != job.conn_id) continue;
-
-            conn.in_flight = false;
-            const now = timer.nowMs();
-            conn.last_activity_ms = now;
-
-            if (job.resp_len) |r_len| {
-                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                    const r_len_u16: u16 = @intCast(r_len);
-                    const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
-                    conn.write_buf.appendSlice(self.allocator, &prefix) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                    conn.write_buf.appendSlice(self.allocator, job.resp_backing[0..r_len]) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                    if (conn.write_started_ms == null) conn.write_started_ms = now;
-                    if (!self.flushConnWrites(conn, now)) {
-                        self.closeConn(conn.fd);
-                        continue;
-                    }
-                    if (!self.tryDispatchFrame(conn)) {
-                        self.closeConn(conn.fd);
-                        continue;
-                    }
-                } else {
-                    self.closeConn(conn.fd);
-                }
-            } else {
-                self.closeConn(conn.fd);
+            for (batch.items) |job| {
+                processed += 1;
+                self.finishCompletedJob(job);
             }
+            return;
+        }
+
+        while (true) {
+            const job_opt: ?*DotQueryJob = blk: {
+                self.completed_lock.lock();
+                defer self.completed_lock.unlock();
+                if (self.completed_jobs.items.len == 0) break :blk null;
+                if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+                break :blk self.completed_jobs.orderedRemove(0);
+            };
+            const job = job_opt orelse break;
+            self.finishCompletedJob(job);
         }
     }
 
@@ -1532,19 +1622,20 @@ pub const DotServer = if (build_options.enable_tls) struct {
             }
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
+                const allow_in = !(conn.in_flight and conn.read_len >= conn.read_buf.len);
+                self.updateConnEvents(conn, @as(u32, if (allow_in) linux.EPOLL.IN else 0) | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
                 return true;
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
-                self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+                self.updateConnEvents(conn, linux.EPOLL.IN | @as(u32, if (conn.ssl_read_wants_write) linux.EPOLL.OUT else 0) | linux.EPOLL.RDHUP);
                 return true;
             }
             return false;
         }
-        conn.write_buf.clearRetainingCapacity();
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
         conn.write_off = 0;
         conn.write_started_ms = null;
-        self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+        self.syncConnEvents(conn);
         return true;
     }
 
@@ -1629,11 +1720,13 @@ const DohConn = struct {
     write_buf: std.ArrayListUnmanaged(u8) = .empty,
     write_off: usize = 0,
     in_flight: bool = false,
+    ssl_read_wants_write: bool = false,
     close_after_write: bool = false,
     events: u32 = linux.EPOLL.IN | linux.EPOLL.RDHUP,
     last_activity_ms: i64,
     write_started_ms: ?i64 = null,
     h2_streams: std.AutoHashMapUnmanaged(u32, *H2Stream) = .empty,
+    h2_in_flight: usize = 0,
     h2_peer_max_frame: usize = 16384,
 
     fn deinit(self: *DohConn, allocator: std.mem.Allocator) void {
@@ -1660,11 +1753,10 @@ const DohQueryJob = struct {
     stream_id: u32,
     client_addr: SocketAddr,
     query: []u8,
-    resp_backing: []u8,
-    resp_len: ?usize = null,
+    resp_data: ?[]u8 = null,
 };
 
-pub const DohServer = if (build_options.enable_tls) struct {
+pub const DohServer = if (enable_doh_feature) struct {
     fd: i32,
     stop_fd: i32,
     notify_fd: i32,
@@ -1686,6 +1778,8 @@ pub const DohServer = if (build_options.enable_tls) struct {
     next_conn_id: u64 = 1,
     completed_lock: timer.SpinLock = .{},
     completed_jobs: std.ArrayListUnmanaged(*DohQueryJob) = .empty,
+    submitted_jobs: usize = 0,
+    resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -1766,7 +1860,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
         _ = c.SSL_CTX_callback_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, cb_fn);
         _ = c.SSL_CTX_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, @ptrCast(self));
 
-        self.accept_thread = try std.Thread.spawn(.{}, reactorLoop, .{self});
+        self.accept_thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, reactorLoop, .{self});
         return self;
     }
 
@@ -1777,12 +1871,11 @@ pub const DohServer = if (build_options.enable_tls) struct {
         if (self.accept_thread) |t| t.join();
 
         self.worker_pool.deinit();
+        self.resp_pool.deinit(self.allocator);
 
         self.completed_lock.lock();
         for (self.completed_jobs.items) |job| {
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
+            self.freeQueryJob(job);
         }
         self.completed_jobs.deinit(self.allocator);
         self.completed_lock.unlock();
@@ -1820,6 +1913,16 @@ pub const DohServer = if (build_options.enable_tls) struct {
         var ev = linux.epoll_event{ .events = desired, .data = .{ .fd = conn.fd } };
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, conn.fd, &ev);
         conn.events = desired;
+    }
+
+    fn syncConnEvents(self: *DohServer, conn: *DohConn) void {
+        if (conn.proto == .handshaking) return;
+        const allow_in = !(conn.in_flight and conn.http_len >= conn.http_buf.len);
+        const need_out = (conn.write_off < conn.write_buf.items.len) or conn.ssl_read_wants_write;
+        var desired: u32 = linux.EPOLL.RDHUP;
+        if (allow_in) desired |= linux.EPOLL.IN;
+        if (need_out) desired |= linux.EPOLL.OUT;
+        self.updateConnEvents(conn, desired);
     }
 
     fn reactorLoop(self: *DohServer) void {
@@ -1896,7 +1999,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
                 continue;
             }
 
-            const http_buf = self.allocator.alloc(u8, DOH_HTTP_BUF_SIZE) catch {
+            const http_buf = self.allocator.alloc(u8, INITIAL_DOH_BUF_SIZE) catch {
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
                 continue;
@@ -1976,6 +2079,56 @@ pub const DohServer = if (build_options.enable_tls) struct {
         }
     }
 
+    fn drainSslAndProcess(self: *DohServer, conn: *DohConn, now: i64) bool {
+        var eof = false;
+        while (true) {
+            var made_progress = false;
+            while (true) {
+                if (conn.http_len == conn.http_buf.len) {
+                    if (conn.in_flight or conn.http_buf.len >= DOH_HTTP_BUF_SIZE) break;
+                    const next_cap = @min(conn.http_buf.len * 2, DOH_HTTP_BUF_SIZE);
+                    conn.http_buf = self.allocator.realloc(conn.http_buf, next_cap) catch return false;
+                }
+                const n = c.SSL_read(conn.ssl, conn.http_buf[conn.http_len..].ptr, @intCast(conn.http_buf.len - conn.http_len));
+                if (n > 0) {
+                    conn.ssl_read_wants_write = false;
+                    conn.http_len += @intCast(n);
+                    conn.last_activity_ms = now;
+                    made_progress = true;
+                    continue;
+                }
+                const ssl_err = c.SSL_get_error(conn.ssl, n);
+                if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                    conn.ssl_read_wants_write = false;
+                    break;
+                }
+                if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                    conn.ssl_read_wants_write = true;
+                    break;
+                }
+                if (ssl_err == c.SSL_ERROR_ZERO_RETURN) {
+                    eof = true;
+                    break;
+                }
+                return false;
+            }
+
+            const len_before = conn.http_len;
+            if (!self.processIncomingData(conn, now)) return false;
+            if (conn.close_after_write and conn.write_off >= conn.write_buf.items.len) return false;
+            const consumed = conn.http_len < len_before;
+
+            if (eof or conn.close_after_write) break;
+            if (c.SSL_pending(conn.ssl) <= 0) break;
+            if (!made_progress and !consumed) break;
+            if (conn.http_len >= DOH_HTTP_BUF_SIZE and !consumed) break;
+        }
+
+        self.syncConnEvents(conn);
+        if (eof and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_off >= conn.write_buf.items.len) return false;
+        return true;
+    }
+
     fn handleConnEvent(self: *DohServer, fd: i32, events: u32) void {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
@@ -1985,39 +2138,18 @@ pub const DohServer = if (build_options.enable_tls) struct {
             return;
         }
 
+        var should_read = (events & linux.EPOLL.IN) != 0;
         if (conn.proto == .handshaking) {
             self.advanceHandshake(conn, now);
-            return;
+            if (!self.conns.contains(fd) or conn.proto == .handshaking) return;
+            should_read = true;
+        }
+        if (conn.ssl_read_wants_write and (events & linux.EPOLL.OUT) != 0) {
+            should_read = true;
         }
 
-        if ((events & linux.EPOLL.IN) != 0) {
-            var eof = false;
-            while (conn.http_len < conn.http_buf.len) {
-                const n = c.SSL_read(conn.ssl, conn.http_buf[conn.http_len..].ptr, @intCast(conn.http_buf.len - conn.http_len));
-                if (n > 0) {
-                    conn.http_len += @intCast(n);
-                    conn.last_activity_ms = now;
-                    continue;
-                }
-                const ssl_err = c.SSL_get_error(conn.ssl, n);
-                if (ssl_err == c.SSL_ERROR_WANT_READ) break;
-                if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                    self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
-                    break;
-                }
-                if (ssl_err == c.SSL_ERROR_ZERO_RETURN) {
-                    eof = true;
-                    break;
-                }
-                self.closeConn(fd);
-                return;
-            }
-
-            if (!self.processIncomingData(conn, now)) {
-                self.closeConn(fd);
-                return;
-            }
-            if (eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
+        if (should_read) {
+            if (!self.drainSslAndProcess(conn, now)) {
                 self.closeConn(fd);
                 return;
             }
@@ -2034,7 +2166,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
             }
         }
 
-        if ((events & linux.EPOLL.RDHUP) != 0 and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
+        if ((events & linux.EPOLL.RDHUP) != 0 and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_off >= conn.write_buf.items.len) {
             self.closeConn(fd);
         }
     }
@@ -2048,7 +2180,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
     }
 
     fn processHttp1Buffer(self: *DohServer, conn: *DohConn, now: i64) bool {
-        if (conn.in_flight or conn.http_len == 0) return true;
+        if (conn.close_after_write or conn.in_flight or conn.http_len == 0) return true;
 
         const parse_res = parseHttpDohRequest(self.allocator, conn.http_buf[0..conn.http_len], self.tls_config.doh_path) catch |err| {
             const status_code: u16 = switch (err) {
@@ -2073,13 +2205,8 @@ pub const DohServer = if (build_options.enable_tls) struct {
             return true;
         };
 
-        const resp_backing = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE) catch {
-            self.allocator.free(res.dns_query);
-            return false;
-        };
         const job = self.allocator.create(DohQueryJob) catch {
             self.allocator.free(res.dns_query);
-            self.allocator.free(resp_backing);
             return false;
         };
         job.* = .{
@@ -2090,26 +2217,43 @@ pub const DohServer = if (build_options.enable_tls) struct {
             .stream_id = 0,
             .client_addr = conn.client_addr,
             .query = res.dns_query,
-            .resp_backing = resp_backing,
+            .resp_data = null,
         };
 
+        self.completed_lock.lock();
+        self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
+            self.completed_lock.unlock();
+            self.allocator.free(res.dns_query);
+            self.allocator.destroy(job);
+            return false;
+        };
+        self.submitted_jobs += 1;
+        self.completed_lock.unlock();
+
         // Shift buffer by consumed_len (headers_len for GET, headers_len + body_len for POST)
-        if (conn.http_len > res.consumed_len) {
-            std.mem.copyForwards(u8, conn.http_buf[0 .. conn.http_len - res.consumed_len], conn.http_buf[res.consumed_len..conn.http_len]);
-            conn.http_len -= res.consumed_len;
-        } else {
-            conn.http_len = 0;
-        }
+        consumeHttpBuf(self.allocator, conn, res.consumed_len);
 
         conn.in_flight = true;
         self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            self.completed_lock.lock();
+            if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+            self.completed_lock.unlock();
             self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
             self.allocator.destroy(job);
             conn.in_flight = false;
             return false;
         };
         return true;
+    }
+
+    fn consumeHttpBuf(allocator: std.mem.Allocator, conn: *DohConn, consumed: usize) void {
+        if (conn.http_len > consumed) {
+            std.mem.copyForwards(u8, conn.http_buf[0 .. conn.http_len - consumed], conn.http_buf[consumed..conn.http_len]);
+            conn.http_len -= consumed;
+        } else {
+            conn.http_len = 0;
+            event_loop.shrinkSliceToInitial(allocator, &conn.http_buf, INITIAL_DOH_BUF_SIZE);
+        }
     }
 
     fn processH2Buffer(self: *DohServer, conn: *DohConn, now: i64) bool {
@@ -2118,12 +2262,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
             if (!std.mem.eql(u8, conn.http_buf[0..H2_CLIENT_PREFACE.len], H2_CLIENT_PREFACE)) {
                 return false;
             }
-            if (conn.http_len > H2_CLIENT_PREFACE.len) {
-                std.mem.copyForwards(u8, conn.http_buf[0 .. conn.http_len - H2_CLIENT_PREFACE.len], conn.http_buf[H2_CLIENT_PREFACE.len..conn.http_len]);
-                conn.http_len -= H2_CLIENT_PREFACE.len;
-            } else {
-                conn.http_len = 0;
-            }
+            consumeHttpBuf(self.allocator, conn, H2_CLIENT_PREFACE.len);
             conn.proto = .h2_active;
         }
 
@@ -2132,7 +2271,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
             const f_len: usize = (@as(usize, conn.http_buf[off]) << 16) |
                 (@as(usize, conn.http_buf[off + 1]) << 8) |
                 @as(usize, conn.http_buf[off + 2]);
-            if (f_len > conn.http_buf.len) return false;
+            if (f_len > 65535) return false;
             if (off + 9 + f_len > conn.http_len) break;
 
             const f_type = conn.http_buf[off + 3];
@@ -2191,6 +2330,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
                     frag = frag[0 .. frag.len - pad_len];
 
                     const st = conn.h2_streams.get(stream_id) orelse blk: {
+                        if (conn.h2_streams.count() >= 128) return false;
                         const created = self.allocator.create(H2Stream) catch return false;
                         created.* = .{ .stream_id = stream_id };
                         conn.h2_streams.put(self.allocator, stream_id, created) catch {
@@ -2199,6 +2339,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
                         };
                         break :blk created;
                     };
+                    if (st.header_block.items.len + frag.len > 16384) return false;
                     st.header_block.appendSlice(self.allocator, frag) catch return false;
                     if ((flags & 0x01) != 0) st.end_stream = true;
                     if ((flags & 0x04) != 0) {
@@ -2207,6 +2348,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
                 },
                 0x09 => { // CONTINUATION
                     if (conn.h2_streams.get(stream_id)) |st| {
+                        if (st.header_block.items.len + payload.len > 16384) return false;
                         st.header_block.appendSlice(self.allocator, payload) catch return false;
                         if ((flags & 0x04) != 0) {
                             if (!self.finalizeH2Headers(conn, st, now)) return false;
@@ -2253,12 +2395,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
         }
 
         if (off > 0) {
-            if (conn.http_len > off) {
-                std.mem.copyForwards(u8, conn.http_buf[0 .. conn.http_len - off], conn.http_buf[off..conn.http_len]);
-                conn.http_len -= off;
-            } else {
-                conn.http_len = 0;
-            }
+            consumeHttpBuf(self.allocator, conn, off);
         }
 
         if (conn.write_off < conn.write_buf.items.len) {
@@ -2277,6 +2414,9 @@ pub const DohServer = if (build_options.enable_tls) struct {
             }
             return true;
         };
+        if (st.method) |m| self.allocator.free(m);
+        if (st.path) |p| self.allocator.free(p);
+        if (st.content_type) |ct| self.allocator.free(ct);
         st.method = hdrs.method;
         st.path = hdrs.path;
         st.content_type = hdrs.content_type;
@@ -2338,13 +2478,8 @@ pub const DohServer = if (build_options.enable_tls) struct {
             self.allocator.destroy(kv.value);
         }
 
-        const resp_backing = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE) catch {
-            self.allocator.free(query_alloc);
-            return false;
-        };
         const job = self.allocator.create(DohQueryJob) catch {
             self.allocator.free(query_alloc);
-            self.allocator.free(resp_backing);
             return false;
         };
         job.* = .{
@@ -2355,12 +2490,26 @@ pub const DohServer = if (build_options.enable_tls) struct {
             .stream_id = sid,
             .client_addr = conn.client_addr,
             .query = query_alloc,
-            .resp_backing = resp_backing,
+            .resp_data = null,
         };
 
-        self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+        self.completed_lock.lock();
+        self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
+            self.completed_lock.unlock();
             self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
+            self.allocator.destroy(job);
+            return false;
+        };
+        self.submitted_jobs += 1;
+        self.completed_lock.unlock();
+
+        conn.h2_in_flight += 1;
+        self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            if (conn.h2_in_flight > 0) conn.h2_in_flight -= 1;
+            self.completed_lock.lock();
+            if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+            self.completed_lock.unlock();
+            self.allocator.free(job.query);
             self.allocator.destroy(job);
             return false;
         };
@@ -2370,119 +2519,156 @@ pub const DohServer = if (build_options.enable_tls) struct {
     fn executeQueryJob(ctx: *anyopaque) void {
         const job: *DohQueryJob = @ptrCast(@alignCast(ctx));
         const self = job.server;
-        job.resp_len = self.handler(self.handler_ctx, job.query, job.client_addr, false, job.resp_backing);
+        if (self.resp_pool.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
+            defer self.resp_pool.release(self.allocator, resp_buf);
+            if (self.handler(self.handler_ctx, job.query, job.client_addr, false, resp_buf)) |r_len| {
+                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
+                    job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+                }
+            }
+        }
 
         self.completed_lock.lock();
-        self.completed_jobs.append(self.allocator, job) catch {
-            self.completed_lock.unlock();
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
-            return;
-        };
+        self.completed_jobs.appendAssumeCapacity(job);
         self.completed_lock.unlock();
 
         const one: u64 = 1;
         _ = posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
     }
 
+    fn freeQueryJob(self: *DohServer, job: *DohQueryJob) void {
+        self.allocator.free(job.query);
+        if (job.resp_data) |rd| self.allocator.free(rd);
+        self.allocator.destroy(job);
+    }
+
+    fn finishCompletedJob(self: *DohServer, job: *DohQueryJob) void {
+        defer self.freeQueryJob(job);
+
+        const conn = self.conns.get(job.fd) orelse return;
+        if (conn.id != job.conn_id) return;
+
+        const now = timer.nowMs();
+        conn.last_activity_ms = now;
+
+        if (job.is_h2) {
+            if (conn.h2_in_flight > 0) conn.h2_in_flight -= 1;
+            if (job.resp_data) |resp_slice| {
+                if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                    appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 200, resp_slice, conn.h2_peer_max_frame) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                } else {
+                    appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 503, &.{}, conn.h2_peer_max_frame) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                }
+            } else {
+                appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 503, &.{}, conn.h2_peer_max_frame) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+            }
+            if (conn.write_started_ms == null) conn.write_started_ms = now;
+            if (!self.flushConnWrites(conn, now)) {
+                self.closeConn(conn.fd);
+                return;
+            }
+            if (c.SSL_pending(conn.ssl) > 0) {
+                if (!self.drainSslAndProcess(conn, now)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+            }
+            self.syncConnEvents(conn);
+        } else {
+            conn.in_flight = false;
+            const payload_cap = (if (job.resp_data) |rd| rd.len else 64) + 512;
+            const http_resp_buf = self.allocator.alloc(u8, payload_cap) catch {
+                self.closeConn(conn.fd);
+                return;
+            };
+            defer self.allocator.free(http_resp_buf);
+
+            if (job.resp_data) |resp_slice| {
+                if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                    const out = formatHttpDohResponse(http_resp_buf, resp_slice, 200) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                    conn.write_buf.appendSlice(self.allocator, out) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                } else {
+                    const err_out = formatHttpDohResponse(http_resp_buf, "Service Unavailable", 503) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                    conn.write_buf.appendSlice(self.allocator, err_out) catch {
+                        self.closeConn(conn.fd);
+                        return;
+                    };
+                }
+            } else {
+                const err_out = formatHttpDohResponse(http_resp_buf, "Service Unavailable", 503) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+                conn.write_buf.appendSlice(self.allocator, err_out) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+            }
+            if (conn.write_started_ms == null) conn.write_started_ms = now;
+            if (!self.flushConnWrites(conn, now)) {
+                self.closeConn(conn.fd);
+                return;
+            }
+            if (!self.processHttp1Buffer(conn, now)) {
+                self.closeConn(conn.fd);
+                return;
+            }
+            if (!conn.in_flight and c.SSL_pending(conn.ssl) > 0) {
+                if (!self.drainSslAndProcess(conn, now)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+            }
+            self.syncConnEvents(conn);
+        }
+    }
+
     fn handleCompletedJobs(self: *DohServer) void {
         var drain: u64 = 0;
         _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
 
-        while (true) {
-            self.completed_lock.lock();
-            const job_opt: ?*DohQueryJob = if (self.completed_jobs.items.len > 0)
-                self.completed_jobs.orderedRemove(0)
-            else
-                null;
-            self.completed_lock.unlock();
-
-            const job = job_opt orelse break;
+        var batch: std.ArrayListUnmanaged(*DohQueryJob) = .empty;
+        if (event_loop.swapCompletedBatch(*DohQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &batch)) {
+            var processed: usize = 0;
             defer {
-                self.allocator.free(job.query);
-                self.allocator.free(job.resp_backing);
-                self.allocator.destroy(job);
+                for (batch.items[processed..]) |rem| self.freeQueryJob(rem);
+                batch.deinit(self.allocator);
             }
-
-            const conn = self.conns.get(job.fd) orelse continue;
-            if (conn.id != job.conn_id) continue;
-
-            const now = timer.nowMs();
-            conn.last_activity_ms = now;
-
-            if (job.is_h2) {
-                if (job.resp_len) |r_len| {
-                    if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                        appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 200, job.resp_backing[0..r_len], conn.h2_peer_max_frame) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                    } else {
-                        appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 503, &.{}, conn.h2_peer_max_frame) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                    }
-                } else {
-                    appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 503, &.{}, conn.h2_peer_max_frame) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                }
-                if (conn.write_started_ms == null) conn.write_started_ms = now;
-                if (!self.flushConnWrites(conn, now)) {
-                    self.closeConn(conn.fd);
-                    continue;
-                }
-            } else {
-                conn.in_flight = false;
-                const http_resp_buf = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE + 1024) catch {
-                    self.closeConn(conn.fd);
-                    continue;
-                };
-                defer self.allocator.free(http_resp_buf);
-
-                if (job.resp_len) |r_len| {
-                    if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                        const out = formatHttpDohResponse(http_resp_buf, job.resp_backing[0..r_len], 200) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                        conn.write_buf.appendSlice(self.allocator, out) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                    } else {
-                        const err_out = formatHttpDohResponse(http_resp_buf, "Service Unavailable", 503) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                        conn.write_buf.appendSlice(self.allocator, err_out) catch {
-                            self.closeConn(conn.fd);
-                            continue;
-                        };
-                    }
-                } else {
-                    const err_out = formatHttpDohResponse(http_resp_buf, "Service Unavailable", 503) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                    conn.write_buf.appendSlice(self.allocator, err_out) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                }
-                if (conn.write_started_ms == null) conn.write_started_ms = now;
-                if (!self.flushConnWrites(conn, now)) {
-                    self.closeConn(conn.fd);
-                    continue;
-                }
-                if (!self.processHttp1Buffer(conn, now)) {
-                    self.closeConn(conn.fd);
-                    continue;
-                }
+            for (batch.items) |job| {
+                processed += 1;
+                self.finishCompletedJob(job);
             }
+            return;
+        }
+
+        while (true) {
+            const job_opt: ?*DohQueryJob = blk: {
+                self.completed_lock.lock();
+                defer self.completed_lock.unlock();
+                if (self.completed_jobs.items.len == 0) break :blk null;
+                if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+                break :blk self.completed_jobs.orderedRemove(0);
+            };
+            const job = job_opt orelse break;
+            self.finishCompletedJob(job);
         }
     }
 
@@ -2497,19 +2683,20 @@ pub const DohServer = if (build_options.enable_tls) struct {
             }
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
-                self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
+                const allow_in = !(conn.in_flight and conn.http_len >= conn.http_buf.len);
+                self.updateConnEvents(conn, @as(u32, if (allow_in) linux.EPOLL.IN else 0) | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
                 return true;
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
-                self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+                self.updateConnEvents(conn, linux.EPOLL.IN | @as(u32, if (conn.ssl_read_wants_write) linux.EPOLL.OUT else 0) | linux.EPOLL.RDHUP);
                 return true;
             }
             return false;
         }
-        conn.write_buf.clearRetainingCapacity();
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
         conn.write_off = 0;
         conn.write_started_ms = null;
-        self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+        self.syncConnEvents(conn);
         return true;
     }
 
@@ -2523,7 +2710,7 @@ pub const DohServer = if (build_options.enable_tls) struct {
             const timeout_i64: i64 = @intCast(self.idle_timeout_ms);
             const handshake_expired = (conn.proto == .handshaking) and (now - conn.last_activity_ms >= timeout_i64);
             const write_expired = if (conn.write_started_ms) |ws| (now - ws >= timeout_i64) else false;
-            const body_or_idle_expired = (conn.proto != .handshaking) and !conn.in_flight and conn.write_started_ms == null and (now - conn.last_activity_ms >= timeout_i64);
+            const body_or_idle_expired = (conn.proto != .handshaking) and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_started_ms == null and (now - conn.last_activity_ms >= timeout_i64);
             if (handshake_expired or write_expired or body_or_idle_expired) {
                 if (count < expired.len) {
                     expired[count] = conn.fd;
@@ -2881,4 +3068,11 @@ test "DotServer and DohServer fail startup if no certificate is configured" {
         try std.testing.expectError(error.NoCertificateConfigured, DotServer.init(allocator, sa, null, false, 5000, 16, .{}, noop, &dummy));
         try std.testing.expectError(error.NoCertificateConfigured, DohServer.init(allocator, sa, null, false, 5000, 16, .{}, noop, &dummy));
     }
+}
+
+test "HPACK bounds check rejects huge string length without intCast panic" {
+    const allocator = std.testing.allocator;
+    // Literal without indexing, static name idx 4 (:path), string length > 2^32 (0x7F + varint > 0xFFFFFFFF)
+    const bad = [_]u8{ 0x04, 0x7F, 0x80, 0x80, 0x80, 0x80, 0x10 };
+    try std.testing.expectError(error.UnexpectedEof, decodeHpackHeaders(allocator, &bad));
 }

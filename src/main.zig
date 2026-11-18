@@ -13,6 +13,7 @@
 //! - POSIX signal handling (SIGINT/SIGTERM for graceful exit, SIGHUP for log rotation, SIGPIPE ignored)
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const build_info = @import("build_info");
 
 pub const opt = @import("opt.zig");
@@ -35,7 +36,9 @@ pub const event_loop = @import("event_loop.zig");
 pub const timer = @import("timer.zig");
 pub const utils = @import("utils.zig");
 pub const web_rule = if (build_info.enable_web_rule) @import("web_rule.zig") else struct {
+    pub const RefreshCallback = *const fn (ctx: ?*anyopaque, tag: []const u8, path: []const u8) void;
     pub fn initAndSpawn(_: std.mem.Allocator, _: anytype, _: []const u8) !void {}
+    pub fn setOnRefresh(_: ?*anyopaque, _: ?RefreshCallback) void {}
     pub fn deinitGlobal() void {}
 };
 pub const RequestId = @import("request_id.zig").RequestId;
@@ -79,8 +82,8 @@ fn isFalseLiteral(s: []const u8) bool {
 }
 
 fn nowUtcSecs() u64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(.REALTIME, &ts);
+    var ts: os_compat.posix.timespec = undefined;
+    _ = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
     if (ts.sec < 0) return 0;
     return @intCast(ts.sec);
 }
@@ -160,21 +163,21 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
-    const res = std.os.linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.FileNotFound;
     const fd: i32 = @intCast(signed_res);
-    defer _ = std.os.linux.close(fd);
+    defer _ = os_compat.linux.close(fd);
 
     var content = std.ArrayListUnmanaged(u8).empty;
     errdefer content.deinit(allocator);
 
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const rc = std.os.linux.read(fd, &chunk, chunk.len);
+        const rc = os_compat.linux.read(fd, &chunk, chunk.len);
         const n_signed: isize = @bitCast(rc);
         if (n_signed < 0) {
-            if (std.os.linux.errno(rc) == .INTR) continue;
+            if (os_compat.linux.errno(rc) == .INTR) continue;
             return error.ReadFailed;
         }
         if (n_signed == 0) break;
@@ -185,11 +188,17 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return try content.toOwnedSlice(allocator);
 }
 
-fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
+fn posixSignalHandler(sig: std.posix.SIG) callconv(.c) void {
     if (sig == .INT or sig == .TERM) {
         global_running.store(false, .release);
     } else if (sig == .HUP) {
         global_hup_received.store(true, .release);
+    }
+}
+
+fn winSignalHandler(sig: c_int) callconv(.c) void {
+    if (sig == 2 or sig == 15) {
+        global_running.store(false, .release);
     }
 }
 
@@ -376,8 +385,13 @@ pub const PolarApp = struct {
     direct_sets: []ipset.SetTarget = &.{},
     proxy_sets: []ipset.SetTarget = &.{},
     custom_group_sets: [256][]ipset.SetTarget = @splat(&.{}),
+    no_ipv6_tags: [256]bool = @splat(false),
+    group_filter_qtype: [256][]const u16 = @splat(&.{}),
     cache_ignore: [][]const u8 = &.{},
     workers: ?*event_loop.WorkerPool = null,
+    prefetch_pool: ?*event_loop.TaskWorkerPool = null,
+    maintenance_pool: ?*event_loop.TaskWorkerPool = null,
+    maintenance_pool_lock: timer.SpinLock = .{},
     maintenance_timer_ids: [4]timer.TimerId = @splat(0),
     maintenance_timer_count: usize = 0,
     default_tag: Tag = Tag.Direct,
@@ -385,17 +399,24 @@ pub const PolarApp = struct {
     active_queries: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     active_refreshes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     refresh_inflight_lock: timer.SpinLock = .{},
-    refresh_inflight: std.StringHashMapUnmanaged(void) = .empty,
-    saved_stderr_fd: ?std.posix.system.fd_t = null,
-    result_log_fd: ?std.posix.system.fd_t = null,
+    refresh_inflight: std.StringHashMapUnmanaged(i64) = .empty,
+    saved_stderr_fd: ?os_compat.posix.system.fd_t = null,
+    result_log_fd: ?os_compat.posix.system.fd_t = null,
     last_log_rotate_bucket: u64 = 0,
+    log_rotate_lock: std.Io.Mutex = .init,
+    cleanup_running: std.atomic.Value(bool) = .init(false),
+    probe_running: std.atomic.Value(bool) = .init(false),
+    prune_running: std.atomic.Value(bool) = .init(false),
 
     fn shouldLog(self: *const PolarApp, level: LogLevel) bool {
-        return @intFromEnum(self.log_level) >= @intFromEnum(level);
+        return @backingInt(self.log_level) >= @backingInt(level);
     }
 
     fn effectiveThreadStackSize(self: *const PolarApp) usize {
-        return if (self.options.thread_stack_size > 0) self.options.thread_stack_size else 512 * 1024;
+        return if (self.options.thread_stack_size > 0)
+            @max(self.options.thread_stack_size, event_loop.MIN_STACK_SIZE)
+        else
+            512 * 1024;
     }
 
     fn hasMultipleUpstreams(self: *const PolarApp) bool {
@@ -423,8 +444,8 @@ pub const PolarApp = struct {
                 std.debug.print("Error: HTTPS DoH upstream ({s}) is configured, but TLS support is disabled in this build (rebuild with -Denable-tls=true).\n", .{h.url});
                 return error.TlsSupportDisabled;
             },
-            .doq, .doh_h3 => if (!build_info.enable_quic) {
-                std.debug.print("Error: QUIC/DoH3/DoQ upstream is configured, but QUIC support is disabled in this build (rebuild with -Denable-quic=true).\n", .{});
+            .doq, .doh_h3 => if (!build_info.enable_upstream_h3) {
+                std.debug.print("Error: QUIC/DoH3/DoQ upstream is configured, but upstream QUIC support is disabled in this build (rebuild with -Denable-quic=true or -Denable-upstream-h3=true).\n", .{});
                 return error.QuicSupportDisabled;
             },
             else => {},
@@ -440,12 +461,16 @@ pub const PolarApp = struct {
     }
 
     pub fn validateCompileTimeOptions(options: opt.Opt) !void {
-        if ((options.enable_dot or options.enable_doh) and !build_info.enable_tls) {
-            std.debug.print("Error: DoT/DoH listeners are configured, but TLS support is disabled in this build (rebuild with -Denable-tls=true).\n", .{});
+        if (options.enable_dot and !build_info.enable_server_dot) {
+            std.debug.print("Error: DoT listener is configured, but DoT server support is disabled in this build (rebuild with -Denable-tls=true or -Denable-server-dot=true).\n", .{});
             return error.TlsSupportDisabled;
         }
-        if ((options.enable_doh3 or options.enable_doq) and !build_info.enable_quic) {
-            std.debug.print("Error: DoH3/DoQ listeners are configured, but QUIC support is disabled in this build (rebuild with -Denable-quic=true).\n", .{});
+        if (options.enable_doh and !build_info.enable_server_doh) {
+            std.debug.print("Error: DoH listener is configured, but DoH server support is disabled in this build (rebuild with -Denable-tls=true or -Denable-server-doh=true).\n", .{});
+            return error.TlsSupportDisabled;
+        }
+        if ((options.enable_doh3 or options.enable_doq) and !build_info.enable_server_h3) {
+            std.debug.print("Error: DoH3/DoQ listeners are configured, but QUIC server support is disabled in this build (rebuild with -Denable-quic=true or -Denable-server-h3=true).\n", .{});
             return error.QuicSupportDisabled;
         }
 
@@ -502,13 +527,17 @@ pub const PolarApp = struct {
 
     pub fn init(allocator: std.mem.Allocator, options: opt.Opt) !*PolarApp {
         const self = try allocator.create(PolarApp);
+        const eff_period: ?[]const u8 = options.log_rotation_period orelse if (options.log_dir != null) "daily" else null;
         self.* = .{
             .allocator = allocator,
             .options = options,
             .log_level = parseLogLevel(options.log_level, options.verbose),
-            .last_log_rotate_bucket = getLogRotationBucket(options.log_rotation_period, nowUtcSecs()) orelse 0,
+            .last_log_rotate_bucket = getLogRotationBucket(eff_period, nowUtcSecs()) orelse 0,
         };
         errdefer self.deinit();
+
+        // Configure global runtime worker count & thread stack size for listeners and task pools
+        event_loop.setRuntimeConfig(options.worker_threads, self.effectiveThreadStackSize());
 
         // Handle logging.log_file or logging.log_dir: Redirect STDERR_FILENO (gated by enable_file_log)
         if (options.log_file != null or options.log_dir != null) {
@@ -519,25 +548,29 @@ pub const PolarApp = struct {
                     const trimmed_dir = std.mem.trimEnd(u8, log_dir, "/");
                     if (trimmed_dir.len > 0) {
                         self.active_log_file_path = std.fmt.allocPrint(allocator, "{s}/polardns.log", .{trimmed_dir}) catch null;
+                    } else if (log_dir.len > 0) {
+                        self.active_log_file_path = allocator.dupe(u8, "/polardns.log") catch null;
                     }
                 }
                 if (self.active_log_file_path) |log_path| {
                     cache.cache.makePath(log_path) catch {};
                     if (allocator.dupeSentinel(u8, log_path, 0)) |path_z| {
                         defer allocator.free(path_z);
-                        const flags: std.posix.O = .{
+                        const flags: os_compat.posix.O = .{
                             .ACCMODE = .WRONLY,
                             .CREAT = true,
                             .APPEND = true,
                         };
-                        if (std.posix.openat(std.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
-                            defer _ = std.posix.system.close(fd);
-                            const orig_stderr = std.posix.system.dup(std.posix.STDERR_FILENO);
-                            if (std.posix.errno(orig_stderr) == .SUCCESS) {
+                        if (os_compat.posix.openat(os_compat.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
+                            defer if (fd != os_compat.posix.STDERR_FILENO) {
+                                _ = os_compat.posix.system.close(fd);
+                            };
+                            const orig_stderr = os_compat.posix.system.dup(os_compat.posix.STDERR_FILENO);
+                            if (os_compat.posix.errno(orig_stderr) == .SUCCESS) {
                                 self.saved_stderr_fd = @intCast(orig_stderr);
                             }
-                            const rc = std.posix.system.dup2(fd, std.posix.STDERR_FILENO);
-                            if (std.posix.errno(rc) != .SUCCESS and self.shouldLog(.warn)) {
+                            const rc = os_compat.posix.system.dup2(fd, os_compat.posix.STDERR_FILENO);
+                            if (os_compat.posix.errno(rc) != .SUCCESS and self.shouldLog(.warn)) {
                                 std.debug.print("Warning: Failed to redirect stderr to '{s}'\n", .{log_path});
                             }
                         } else |err| {
@@ -559,12 +592,12 @@ pub const PolarApp = struct {
                     cache.cache.makePath(res_path) catch {};
                     if (allocator.dupeSentinel(u8, res_path, 0)) |path_z| {
                         defer allocator.free(path_z);
-                        const flags: std.posix.O = .{
+                        const flags: os_compat.posix.O = .{
                             .ACCMODE = .WRONLY,
                             .CREAT = true,
                             .APPEND = true,
                         };
-                        if (std.posix.openat(std.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
+                        if (os_compat.posix.openat(os_compat.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
                             self.result_log_fd = fd;
                         } else |err| {
                             if (self.shouldLog(.warn)) {
@@ -630,7 +663,10 @@ pub const PolarApp = struct {
         }
 
         var re = try dnl.RuleEngine.init(allocator);
-        errdefer if (self.rule_engine == null) re.deinit();
+        errdefer if (self.rule_engine == null) {
+            re.setLogger(null);
+            re.deinit();
+        };
         re.adblock.setStorePatterns(self.match_logger != null);
         re.routing.setStorePatterns(self.match_logger != null);
         if (self.match_logger) |ml| {
@@ -643,16 +679,18 @@ pub const PolarApp = struct {
             routing_file: dnl.hot_reload.RoutingRuleFile,
             routing_inline: dnl.hot_reload.InlineRule,
         };
-        var ordered_watch = std.ArrayListUnmanaged(OrderedWatchItem).empty;
-        defer ordered_watch.deinit(allocator);
-        var seen_adblock = std.ArrayListUnmanaged([]const u8).empty;
-        defer seen_adblock.deinit(allocator);
-        var has_watch_files = false;
         var manifest_owned_paths = std.ArrayListUnmanaged([]u8).empty;
         defer {
             for (manifest_owned_paths.items) |p| allocator.free(p);
             manifest_owned_paths.deinit(allocator);
         }
+        var ordered_watch = std.ArrayListUnmanaged(OrderedWatchItem).empty;
+        defer ordered_watch.deinit(allocator);
+        var seen_adblock = std.ArrayListUnmanaged([]const u8).empty;
+        defer seen_adblock.deinit(allocator);
+        var seen_routing_paths = std.ArrayListUnmanaged([]const u8).empty;
+        defer seen_routing_paths.deinit(allocator);
+        var has_watch_files = false;
 
         const recordAdblockFile = struct {
             fn add(
@@ -667,6 +705,29 @@ pub const PolarApp = struct {
                 }
                 try seen.append(alloc, path);
                 try ordered.append(alloc, .{ .adblock_file = path });
+                has_files.* = true;
+            }
+        }.add;
+
+        const recordRoutingFile = struct {
+            fn add(
+                alloc: std.mem.Allocator,
+                seen_paths: *std.ArrayListUnmanaged([]const u8),
+                ordered: *std.ArrayListUnmanaged(OrderedWatchItem),
+                has_files: *bool,
+                path: []const u8,
+                rule_tag: Tag,
+            ) !void {
+                try appendStrUnique(alloc, seen_paths, path);
+                for (ordered.items) |item| {
+                    switch (item) {
+                        .routing_file => |rf| {
+                            if (rf.tag.eql(rule_tag) and std.mem.eql(u8, rf.path, path)) return;
+                        },
+                        else => {},
+                    }
+                }
+                try ordered.append(alloc, .{ .routing_file = .{ .path = path, .tag = rule_tag } });
                 has_files.* = true;
             }
         }.add;
@@ -699,6 +760,7 @@ pub const PolarApp = struct {
         // Initialize web rules BEFORE loading rules so missing/stale files are fetched first
         if (options.parsed_config) |cfg| {
             if (build_info.enable_web_rule and cfg.web_rules.len > 0) {
+                web_rule.setOnRefresh(@ptrCast(self), onWebRuleRefresh);
                 web_rule.initAndSpawn(allocator, cfg.web_rules, options.user_agent) catch |err| {
                     if (self.shouldLog(.warn)) {
                         std.debug.print("Warning: Failed to initialize web rules: {}\n", .{err});
@@ -707,23 +769,12 @@ pub const PolarApp = struct {
             }
         }
 
-        const isWebRulePath = struct {
-            fn check(cfg_opt: ?config.ConfigFile, path: []const u8) bool {
-                const cfg = cfg_opt orelse return false;
-                for (cfg.web_rules) |w| {
-                    if (std.mem.eql(u8, w.path, path)) return true;
-                }
-                return false;
-            }
-        }.check;
-
-        // Load adblock lists (skip entries already covered by cfg.web_rules to avoid double-loading)
+        // Load adblock lists in exact declaration order (remote web_rules have already been fetched above)
         for (options.adblock_file) |entry| {
             var it = std.mem.splitScalar(u8, entry, ',');
             while (it.next()) |raw_f| {
                 const f = std.mem.trim(u8, raw_f, " \t");
                 if (f.len == 0) continue;
-                if (isWebRulePath(options.parsed_config, f)) continue;
                 re.loadAdblockFile(f) catch |err| {
                     if (self.shouldLog(.warn)) {
                         std.debug.print("Warning: Failed to load adblock file '{s}': {}\n", .{ f, err });
@@ -740,7 +791,9 @@ pub const PolarApp = struct {
         if (has_upstream_rules) {
             for (upstream_entries) |rule_entry| {
                 const parsed_direct: ?struct { file: []const u8, tag: []const u8 } = blk: {
-                    if (parseRuleLine(rule_entry)) |r| break :blk .{ .file = r.file, .tag = r.tag };
+                    if (std.mem.indexOfScalar(u8, rule_entry, '@') != null) {
+                        if (parseRuleLine(rule_entry)) |r| break :blk .{ .file = r.file, .tag = r.tag };
+                    }
                     if (!std.mem.startsWith(u8, rule_entry, "inline:")) {
                         if (splitTagEntry(rule_entry)) |kv| {
                             const f = std.mem.trim(u8, kv.val, " \t\r\n");
@@ -748,6 +801,7 @@ pub const PolarApp = struct {
                             if (f.len > 0 and t.len > 0) break :blk .{ .file = f, .tag = t };
                         }
                     }
+                    if (parseRuleLine(rule_entry)) |r| break :blk .{ .file = r.file, .tag = r.tag };
                     break :blk null;
                 };
 
@@ -758,7 +812,10 @@ pub const PolarApp = struct {
                         if (f.len == 0) continue;
 
                         const resolved_spec = try resolveRulePath(allocator, f, options.workspace, ".");
-                        try manifest_owned_paths.append(allocator, resolved_spec);
+                        manifest_owned_paths.append(allocator, resolved_spec) catch |err| {
+                            allocator.free(resolved_spec);
+                            return err;
+                        };
 
                         _ = tag.Tag.register(direct_rule.tag) catch {};
                         const rule_tag = tag.Tag.fromName(direct_rule.tag) orelse continue;
@@ -776,8 +833,7 @@ pub const PolarApp = struct {
                                     std.debug.print("Warning: Failed to load routing upstream-rule '{s}': {}\n", .{ resolved_spec, err });
                                 }
                             };
-                            try ordered_watch.append(allocator, .{ .routing_file = .{ .path = resolved_spec, .tag = rule_tag } });
-                            has_watch_files = true;
+                            try recordRoutingFile(allocator, &seen_routing_paths, &ordered_watch, &has_watch_files, resolved_spec, rule_tag);
                         }
                     }
                 } else {
@@ -801,7 +857,10 @@ pub const PolarApp = struct {
                         const rule_tag = tag.Tag.fromName(parsed_line.tag) orelse continue;
 
                         const resolved_spec = try resolveRulePath(allocator, parsed_line.file, options.workspace, manifest_dir);
-                        try manifest_owned_paths.append(allocator, resolved_spec);
+                        manifest_owned_paths.append(allocator, resolved_spec) catch |err| {
+                            allocator.free(resolved_spec);
+                            return err;
+                        };
 
                         if (rule_tag.eql(Tag.Adblock)) {
                             re.loadAdblockFile(resolved_spec) catch |err| {
@@ -816,8 +875,7 @@ pub const PolarApp = struct {
                                     std.debug.print("Warning: Failed to load routing manifest entry '{s}': {}\n", .{ resolved_spec, err });
                                 }
                             };
-                            try ordered_watch.append(allocator, .{ .routing_file = .{ .path = resolved_spec, .tag = rule_tag } });
-                            has_watch_files = true;
+                            try recordRoutingFile(allocator, &seen_routing_paths, &ordered_watch, &has_watch_files, resolved_spec, rule_tag);
                         }
                     }
                 }
@@ -844,8 +902,7 @@ pub const PolarApp = struct {
                                     std.debug.print("Warning: Failed to load group-dnl file '{s}' for tag '{s}': {}\n", .{ f, kv.tag, err });
                                 }
                             };
-                            try ordered_watch.append(allocator, .{ .routing_file = .{ .path = f, .tag = group_tag } });
-                            has_watch_files = true;
+                            try recordRoutingFile(allocator, &seen_routing_paths, &ordered_watch, &has_watch_files, f, group_tag);
                         }
                     }
                 }
@@ -856,9 +913,11 @@ pub const PolarApp = struct {
                     app: *PolarApp,
                     alloc: std.mem.Allocator,
                     engine: *dnl.RuleEngine,
+                    seen_paths: *std.ArrayListUnmanaged([]const u8),
                     ordered: *std.ArrayListUnmanaged(OrderedWatchItem),
                     has_files: *bool,
                     files: []const []const u8,
+                    record_fn: *const fn (std.mem.Allocator, *std.ArrayListUnmanaged([]const u8), *std.ArrayListUnmanaged(OrderedWatchItem), *bool, []const u8, Tag) anyerror!void,
                 ) !void {
                     for (files) |entry| {
                         var f_it = std.mem.splitScalar(u8, entry, ',');
@@ -870,8 +929,7 @@ pub const PolarApp = struct {
                                     std.debug.print("Warning: Failed to load chnlist file '{s}': {}\n", .{ f, err });
                                 }
                             };
-                            try ordered.append(alloc, .{ .routing_file = .{ .path = f, .tag = Tag.Direct } });
-                            has_files.* = true;
+                            try record_fn(alloc, seen_paths, ordered, has_files, f, Tag.Direct);
                         }
                     }
                 }
@@ -882,9 +940,11 @@ pub const PolarApp = struct {
                     app: *PolarApp,
                     alloc: std.mem.Allocator,
                     engine: *dnl.RuleEngine,
+                    seen_paths: *std.ArrayListUnmanaged([]const u8),
                     ordered: *std.ArrayListUnmanaged(OrderedWatchItem),
                     has_files: *bool,
                     files: []const []const u8,
+                    record_fn: *const fn (std.mem.Allocator, *std.ArrayListUnmanaged([]const u8), *std.ArrayListUnmanaged(OrderedWatchItem), *bool, []const u8, Tag) anyerror!void,
                 ) !void {
                     for (files) |entry| {
                         var f_it = std.mem.splitScalar(u8, entry, ',');
@@ -896,96 +956,147 @@ pub const PolarApp = struct {
                                     std.debug.print("Warning: Failed to load gfwlist file '{s}': {}\n", .{ f, err });
                                 }
                             };
-                            try ordered.append(alloc, .{ .routing_file = .{ .path = f, .tag = Tag.Proxy } });
-                            has_files.* = true;
+                            try record_fn(alloc, seen_paths, ordered, has_files, f, Tag.Proxy);
                         }
                     }
                 }
             }.load;
 
             if (options.chnlist_first) {
-                try loadChnFn(self, allocator, &re, &ordered_watch, &has_watch_files, options.chnlist_file);
-                try loadGfwFn(self, allocator, &re, &ordered_watch, &has_watch_files, options.gfwlist_file);
+                try loadChnFn(self, allocator, &re, &seen_routing_paths, &ordered_watch, &has_watch_files, options.chnlist_file, recordRoutingFile);
+                try loadGfwFn(self, allocator, &re, &seen_routing_paths, &ordered_watch, &has_watch_files, options.gfwlist_file, recordRoutingFile);
             } else {
-                try loadGfwFn(self, allocator, &re, &ordered_watch, &has_watch_files, options.gfwlist_file);
-                try loadChnFn(self, allocator, &re, &ordered_watch, &has_watch_files, options.chnlist_file);
+                try loadGfwFn(self, allocator, &re, &seen_routing_paths, &ordered_watch, &has_watch_files, options.gfwlist_file, recordRoutingFile);
+                try loadChnFn(self, allocator, &re, &seen_routing_paths, &ordered_watch, &has_watch_files, options.chnlist_file, recordRoutingFile);
             }
         }
 
-        // Load rules from structured config if present
+        // Load rules from structured config if present (preserving exact top-to-bottom declaration priority)
         if (options.parsed_config) |cfg| {
-            for (cfg.rules) |r| {
-                _ = tag.Tag.register(r.tag) catch {};
-                const rule_t = tag.Tag.fromName(r.tag) orelse Tag.Direct;
-                const is_adblock = rule_t.eql(Tag.Adblock);
-                const target_matcher = if (is_adblock) &re.adblock else &re.routing;
-                if (r.path) |p| {
-                    if (r.url == null) {
-                        if (is_adblock) {
-                            re.loadAdblockFile(p) catch {};
-                            try recordAdblockFile(allocator, &seen_adblock, &ordered_watch, &has_watch_files, p);
-                        } else {
-                            re.loadRoutingFile(p, rule_t) catch {};
-                            try ordered_watch.append(allocator, .{ .routing_file = .{ .path = p, .tag = rule_t } });
-                            has_watch_files = true;
-                        }
-                    }
-                }
-                if (r.domains.len > 0) {
-                    if (is_adblock) {
-                        try ordered_watch.append(allocator, .{ .adblock_domains = r.domains });
-                    } else {
-                        try ordered_watch.append(allocator, .{ .routing_inline = .{ .domains = r.domains, .tag = rule_t } });
-                    }
-                    for (r.domains) |d| {
-                        re.parseContent(target_matcher, d, rule_t, false, is_adblock) catch {};
-                    }
-                }
-            }
             if (cfg.adblock_domains.len > 0) {
                 try ordered_watch.append(allocator, .{ .adblock_domains = cfg.adblock_domains });
                 for (cfg.adblock_domains) |d| {
-                    re.parseContent(&re.adblock, d, Tag.Adblock, false, true) catch {};
+                    re.parseContent(&re.adblock, d, Tag.Adblock, false, true) catch |err| {
+                        if (self.shouldLog(.warn)) {
+                            std.debug.print("Warning: Failed to parse inline adblock domain '{s}': {}\n", .{ d, err });
+                        }
+                    };
                 }
             }
+
+            if (!has_upstream_rules) {
+                for (cfg.rules) |r| {
+                    if (r.rule_type == .Default) continue;
+                    _ = tag.Tag.register(r.tag) catch {};
+                    const rule_t = tag.Tag.fromName(r.tag) orelse Tag.Direct;
+                    const is_adblock = rule_t.eql(Tag.Adblock);
+                    const target_matcher = if (is_adblock) &re.adblock else &re.routing;
+                    if (r.path) |p| {
+                        if (is_adblock) {
+                            re.loadAdblockFile(p) catch |err| {
+                                if (self.shouldLog(.warn)) {
+                                    std.debug.print("Warning: Failed to load adblock rule file '{s}': {}\n", .{ p, err });
+                                }
+                            };
+                            try recordAdblockFile(allocator, &seen_adblock, &ordered_watch, &has_watch_files, p);
+                        } else {
+                            re.loadRoutingFile(p, rule_t) catch |err| {
+                                if (self.shouldLog(.warn)) {
+                                    std.debug.print("Warning: Failed to load routing rule file '{s}': {}\n", .{ p, err });
+                                }
+                            };
+                            try recordRoutingFile(allocator, &seen_routing_paths, &ordered_watch, &has_watch_files, p, rule_t);
+                        }
+                    }
+                    if (r.domains.len > 0) {
+                        if (is_adblock) {
+                            try ordered_watch.append(allocator, .{ .adblock_domains = r.domains });
+                        } else {
+                            try ordered_watch.append(allocator, .{ .routing_inline = .{ .domains = r.domains, .tag = rule_t } });
+                        }
+                        for (r.domains) |d| {
+                            re.parseContent(target_matcher, d, rule_t, false, is_adblock) catch |err| {
+                                if (self.shouldLog(.warn)) {
+                                    std.debug.print("Warning: Failed to parse inline rule domain '{s}': {}\n", .{ d, err });
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+
+            // Fallback for any standalone web_rules not already loaded via options.adblock_file or cfg.rules
             for (cfg.web_rules) |w| {
                 _ = tag.Tag.register(w.tag) catch {};
                 const rule_t = tag.Tag.fromName(w.tag) orelse Tag.Direct;
                 const is_adblock = rule_t.eql(Tag.Adblock);
-                const target_matcher = if (is_adblock) &re.adblock else &re.routing;
                 if (w.path.len > 0) {
                     if (is_adblock) {
-                        re.loadAdblockFile(w.path) catch {};
-                        try recordAdblockFile(allocator, &seen_adblock, &ordered_watch, &has_watch_files, w.path);
-                    } else {
-                        re.loadRoutingFile(w.path, rule_t) catch {};
-                        try ordered_watch.append(allocator, .{ .routing_file = .{ .path = w.path, .tag = rule_t } });
-                        has_watch_files = true;
-                    }
-                }
-                if (w.domains.len > 0) {
-                    if (is_adblock) {
-                        try ordered_watch.append(allocator, .{ .adblock_domains = w.domains });
-                    } else {
-                        try ordered_watch.append(allocator, .{ .routing_inline = .{ .domains = w.domains, .tag = rule_t } });
-                    }
-                    for (w.domains) |d| {
-                        re.parseContent(target_matcher, d, rule_t, false, is_adblock) catch {};
+                        var already_loaded = false;
+                        for (seen_adblock.items) |existing| {
+                            if (std.mem.eql(u8, existing, w.path)) {
+                                already_loaded = true;
+                                break;
+                            }
+                        }
+                        if (!already_loaded) {
+                            re.loadAdblockFile(w.path) catch |err| {
+                                if (self.shouldLog(.warn)) {
+                                    std.debug.print("Warning: Failed to load adblock web_rule file '{s}': {}\n", .{ w.path, err });
+                                }
+                            };
+                            try recordAdblockFile(allocator, &seen_adblock, &ordered_watch, &has_watch_files, w.path);
+                        }
+                    } else if (!has_upstream_rules) {
+                        var already_loaded = false;
+                        for (seen_routing_paths.items) |existing| {
+                            if (std.mem.eql(u8, existing, w.path)) {
+                                already_loaded = true;
+                                break;
+                            }
+                        }
+                        if (!already_loaded) {
+                            re.loadRoutingFile(w.path, rule_t) catch |err| {
+                                if (self.shouldLog(.warn)) {
+                                    std.debug.print("Warning: Failed to load routing web_rule file '{s}': {}\n", .{ w.path, err });
+                                }
+                            };
+                            try recordRoutingFile(allocator, &seen_routing_paths, &ordered_watch, &has_watch_files, w.path, rule_t);
+                        }
                     }
                 }
             }
         }
+        re.adblock.compact();
+        re.routing.compact();
         self.rule_engine = re;
 
         if (build_info.enable_hot_reload and has_watch_files) {
             if (dnl.hot_reload.HotReloadWatcher.initEmpty(allocator, &self.rule_engine.?)) |hr| {
                 self.hot_reload_watcher = hr;
+                hr.setOnReload(@ptrCast(self), onRulesHotReload);
                 for (ordered_watch.items) |item| {
                     switch (item) {
-                        .adblock_file => |p| hr.addAdblockFile(p) catch {},
-                        .adblock_domains => |ds| hr.addInlineAdblockDomains(ds) catch {},
-                        .routing_file => |rf| hr.addRoutingFile(rf.path, rf.tag) catch {},
-                        .routing_inline => |ir| hr.addInlineRoutingRule(ir) catch {},
+                        .adblock_file => |p| hr.addAdblockFile(p) catch |err| {
+                            if (self.shouldLog(.warn)) {
+                                std.debug.print("Warning: Failed to watch adblock file '{s}': {}\n", .{ p, err });
+                            }
+                        },
+                        .adblock_domains => |ds| hr.addInlineAdblockDomains(ds) catch |err| {
+                            if (self.shouldLog(.warn)) {
+                                std.debug.print("Warning: Failed to register inline adblock domains for hot reload: {}\n", .{err});
+                            }
+                        },
+                        .routing_file => |rf| hr.addRoutingFile(rf.path, rf.tag) catch |err| {
+                            if (self.shouldLog(.warn)) {
+                                std.debug.print("Warning: Failed to watch routing file '{s}': {}\n", .{ rf.path, err });
+                            }
+                        },
+                        .routing_inline => |ir| hr.addInlineRoutingRule(ir) catch |err| {
+                            if (self.shouldLog(.warn)) {
+                                std.debug.print("Warning: Failed to register inline routing rule for hot reload: {}\n", .{err});
+                            }
+                        },
                     }
                 }
                 hr.start() catch |err| {
@@ -1040,28 +1151,46 @@ pub const PolarApp = struct {
             }
 
             var dir_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+            errdefer {
+                for (dir_targets.items) |tgt| allocator.destroy(tgt.fail_state);
+                dir_targets.deinit(allocator);
+            }
             for (options.direct_sets) |set_str| {
                 if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
-                    try dir_targets.append(allocator, tgt);
+                    dir_targets.append(allocator, tgt) catch |err| {
+                        allocator.destroy(tgt.fail_state);
+                        return err;
+                    };
                 }
             }
             self.direct_sets = try dir_targets.toOwnedSlice(allocator);
 
             var prx_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+            errdefer {
+                for (prx_targets.items) |tgt| allocator.destroy(tgt.fail_state);
+                prx_targets.deinit(allocator);
+            }
             for (options.proxy_sets) |set_str| {
                 if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
-                    try prx_targets.append(allocator, tgt);
+                    prx_targets.append(allocator, tgt) catch |err| {
+                        allocator.destroy(tgt.fail_state);
+                        return err;
+                    };
                 }
             }
             self.proxy_sets = try prx_targets.toOwnedSlice(allocator);
         }
 
         // 6. Upstream Pool Manager initialization
+        const upstream_idle_timeout_ms: u64 = if (!options.tcp_idle_timeout_ms_explicit and options.rtt_probe_interval > 0)
+            @max(@as(u64, options.tcp_idle_timeout_ms), (options.rtt_probe_interval *| 1000) +| 5000)
+        else
+            options.tcp_idle_timeout_ms;
         const up_mgr = try upstream.UpstreamPoolManager.init(allocator, .{
             .timeout_ms = options.timeout_ms,
             .out_mark = options.out_mark,
             .max_conns_per_upstream = options.max_upstream_conns,
-            .idle_timeout_ms = options.tcp_idle_timeout_ms,
+            .idle_timeout_ms = upstream_idle_timeout_ms,
             .quic_idle_timeout_ms = options.quic_idle_timeout_ms,
             .socket_buffer_size = options.socket_buffer_size,
             .h3_profile = options.h3_profile,
@@ -1072,6 +1201,7 @@ pub const PolarApp = struct {
             .user_agent = options.user_agent,
             .rtt_samples = options.rtt_samples,
             .rtt_failure_penalty = options.rtt_failure_penalty,
+            .thread_stack_size = self.effectiveThreadStackSize(),
         });
         self.upstream_pool = up_mgr;
         up_mgr.setRepeatTimes(options.repeat_times);
@@ -1180,9 +1310,22 @@ pub const PolarApp = struct {
 
                 if (build_info.enable_ipset and g.sets.len > 0) {
                     var grp_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+                    errdefer {
+                        for (grp_targets.items) |tgt| allocator.destroy(tgt.fail_state);
+                        grp_targets.deinit(allocator);
+                    }
+                    const existing = self.custom_group_sets[group_tag.int()];
+                    if (existing.len > 0) {
+                        try grp_targets.appendSlice(allocator, existing);
+                        self.custom_group_sets[group_tag.int()] = &.{};
+                        allocator.free(existing);
+                    }
                     for (g.sets) |set_str| {
                         if (ipset.SetTarget.parse(allocator, set_str)) |tgt| {
-                            try grp_targets.append(allocator, tgt);
+                            grp_targets.append(allocator, tgt) catch |err| {
+                                allocator.destroy(tgt.fail_state);
+                                return err;
+                            };
                         }
                     }
                     if (grp_targets.items.len > 0) {
@@ -1235,12 +1378,25 @@ pub const PolarApp = struct {
                         continue;
                     };
                     var grp_targets = std.ArrayListUnmanaged(ipset.SetTarget).empty;
+                    errdefer {
+                        for (grp_targets.items) |tgt| allocator.destroy(tgt.fail_state);
+                        grp_targets.deinit(allocator);
+                    }
+                    const existing = self.custom_group_sets[group_tag.int()];
+                    if (existing.len > 0) {
+                        try grp_targets.appendSlice(allocator, existing);
+                        self.custom_group_sets[group_tag.int()] = &.{};
+                        allocator.free(existing);
+                    }
                     var it = std.mem.splitScalar(u8, kv.val, ',');
                     while (it.next()) |s| {
                         const trimmed = std.mem.trim(u8, s, " \t");
                         if (trimmed.len > 0) {
                             if (ipset.SetTarget.parse(allocator, trimmed)) |tgt| {
-                                try grp_targets.append(allocator, tgt);
+                                grp_targets.append(allocator, tgt) catch |err| {
+                                    allocator.destroy(tgt.fail_state);
+                                    return err;
+                                };
                             }
                         }
                     }
@@ -1251,6 +1407,38 @@ pub const PolarApp = struct {
             }
         }
         self.upstream_pool = up_mgr;
+
+        // Precompute tag-ID-indexed filter tables (O(1) hot-path lookup without Tag.name())
+        if (options.no_ipv6) |no_ip6| {
+            if (std.ascii.eqlIgnoreCase(no_ip6, "all") or std.ascii.eqlIgnoreCase(no_ip6, "true") or std.ascii.eqlIgnoreCase(no_ip6, "yes")) {
+                @memset(&self.no_ipv6_tags, true);
+            } else {
+                var it = std.mem.splitScalar(u8, no_ip6, ',');
+                while (it.next()) |item| {
+                    const raw_trimmed = std.mem.trim(u8, item, " \t");
+                    const trimmed = if (raw_trimmed.len >= 4 and std.ascii.eqlIgnoreCase(raw_trimmed[0..4], "tag:"))
+                        std.mem.trim(u8, raw_trimmed[4..], " \t")
+                    else
+                        raw_trimmed;
+                    if (trimmed.len == 0) continue;
+                    if (tag.Tag.fromNameIgnoreCase(trimmed)) |t| {
+                        self.no_ipv6_tags[t.int()] = true;
+                    }
+                }
+            }
+        }
+        if (options.parsed_config) |cfg| {
+            if (cfg.direct_no_ipv6) self.no_ipv6_tags[tag.TAG_DIRECT] = true;
+            if (cfg.proxy_no_ipv6) self.no_ipv6_tags[tag.TAG_PROXY] = true;
+            self.group_filter_qtype[tag.TAG_DIRECT] = cfg.direct_filter_qtype;
+            self.group_filter_qtype[tag.TAG_PROXY] = cfg.proxy_filter_qtype;
+            for (cfg.custom_groups) |g| {
+                if (tag.Tag.fromName(g.name)) |gt| {
+                    if (g.no_ipv6) self.no_ipv6_tags[gt.int()] = true;
+                    self.group_filter_qtype[gt.int()] = g.filter_qtype;
+                }
+            }
+        }
 
         // 7. Configure Socket Keys for Listener Manager
         var targets = std.ArrayListUnmanaged(SocketKey).empty;
@@ -1392,6 +1580,7 @@ pub const PolarApp = struct {
             queryHandlerCallback,
             @ptrCast(self),
         );
+        errdefer if (self.listener_mgr == null) lm.deinit();
         lm.setTlsConfig(.{
             .cert_file = options.cert_file,
             .key_file = options.key_file,
@@ -1491,27 +1680,14 @@ pub const PolarApp = struct {
         if (self.shutdown_state.cmpxchgStrong(.running, .stopping, .seq_cst, .seq_cst) != null) {
             return;
         }
-        // Drain any in-flight background prefetch threads
-        while (self.active_refreshes.load(.acquire) > 0) {
-            std.Thread.yield() catch {};
-            const req = std.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.posix.system.nanosleep(&req, null);
-        }
 
-        // Drain any active queries
-        while (self.active_queries.load(.acquire) > 0) {
-            std.Thread.yield() catch {};
-            const req = std.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
-            _ = std.posix.system.nanosleep(&req, null);
-        }
-
-        // Stop dynamic interface watcher
+        // Stop dynamic interface watcher first
         if (self.watcher) |w| {
             w.deinit();
             self.watcher = null;
         }
 
-        // Stop listener manager
+        // Stop listener manager so no new queries enter
         if (self.listener_mgr) |lm| {
             lm.deinit();
             self.listener_mgr = null;
@@ -1522,6 +1698,55 @@ pub const PolarApp = struct {
         if (self.workers) |w| {
             w.deinit();
             self.workers = null;
+        }
+
+        // Drain any active queries before draining background refreshes
+        while (self.active_queries.load(.acquire) > 0) {
+            std.Thread.yield() catch {};
+            const req = os_compat.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
+            _ = os_compat.posix.system.nanosleep(&req, null);
+        }
+
+        // Drain any in-flight background prefetch tasks, then join prefetch worker pool
+        while (self.active_refreshes.load(.acquire) > 0) {
+            std.Thread.yield() catch {};
+            const req = os_compat.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
+            _ = os_compat.posix.system.nanosleep(&req, null);
+        }
+        if (self.prefetch_pool) |pp| {
+            pp.deinit();
+            self.prefetch_pool = null;
+        }
+
+        // Wait for any active background cache cleanup, upstream probe, or connection prune before destroying pools
+        while (self.cleanup_running.load(.acquire) or self.probe_running.load(.acquire) or self.prune_running.load(.acquire)) {
+            std.Thread.yield() catch {};
+            const req = os_compat.posix.timespec{ .sec = 0, .nsec = 1_000_000 };
+            _ = os_compat.posix.system.nanosleep(&req, null);
+        }
+        {
+            self.maintenance_pool_lock.lock();
+            const mp_opt = self.maintenance_pool;
+            self.maintenance_pool = null;
+            self.maintenance_pool_lock.unlock();
+            if (mp_opt) |mp| mp.deinit();
+        }
+
+        // Stop IPSet background worker before destroying target fail_state pointers
+        if (build_info.enable_ipset) {
+            if (@hasDecl(ipset, "deinitWorker")) {
+                ipset.deinitWorker();
+            }
+        }
+
+        // Stop web rule worker and hot reload watcher before destroying cache/rule_engine
+        web_rule.setOnRefresh(null, null);
+        web_rule.deinitGlobal();
+
+        if (self.hot_reload_watcher) |hr| {
+            hr.setOnReload(null, null);
+            hr.deinit();
+            self.hot_reload_watcher = null;
         }
 
         // Save and destroy cache
@@ -1540,11 +1765,8 @@ pub const PolarApp = struct {
         }
 
         // Deinit rules & match logger
-        if (self.hot_reload_watcher) |hr| {
-            hr.deinit();
-            self.hot_reload_watcher = null;
-        }
         if (self.rule_engine) |*re| {
+            re.setLogger(null);
             re.deinit();
             self.rule_engine = null;
         }
@@ -1580,24 +1802,16 @@ pub const PolarApp = struct {
             }
         }
 
-        if (build_info.enable_ipset) {
-            if (@hasDecl(ipset, "deinitWorker")) {
-                ipset.deinitWorker();
-            }
-        }
-
         if (self.result_log_fd) |fd| {
-            _ = std.posix.system.close(fd);
+            _ = os_compat.posix.system.close(fd);
             self.result_log_fd = null;
         }
 
         if (self.saved_stderr_fd) |saved_fd| {
-            _ = std.posix.system.dup2(saved_fd, std.posix.STDERR_FILENO);
-            _ = std.posix.system.close(saved_fd);
+            _ = os_compat.posix.system.dup2(saved_fd, os_compat.posix.STDERR_FILENO);
+            _ = os_compat.posix.system.close(saved_fd);
             self.saved_stderr_fd = null;
         }
-
-        web_rule.deinitGlobal();
 
         // Drain refresh_inflight map
         self.refresh_inflight_lock.lock();
@@ -1613,6 +1827,7 @@ pub const PolarApp = struct {
             self.active_log_file_path = null;
         }
 
+        tag.resetCustomTags();
         self.shutdown_state.store(.stopped, .release);
 
         const alloc = self.allocator;
@@ -1635,36 +1850,11 @@ pub const PolarApp = struct {
         return false;
     }
 
-    fn shouldFilterQuery(self: *PolarApp, qtype: u16, target_tag: Tag) bool {
+    fn shouldFilterQuery(self: *const PolarApp, qtype: u16, target_tag: Tag) bool {
+        const tag_id = target_tag.int();
         // 1. IPv6 Filtering (qtype == 28: AAAA)
-        if (qtype == 28) {
-            if (self.options.no_ipv6) |no_ip6| {
-                if (std.mem.eql(u8, no_ip6, "all") or std.mem.eql(u8, no_ip6, "true") or std.mem.eql(u8, no_ip6, "yes")) {
-                    return true;
-                }
-                const tname = target_tag.name();
-                var it = std.mem.splitScalar(u8, no_ip6, ',');
-                while (it.next()) |item| {
-                    const trimmed = std.mem.trim(u8, item, " \t");
-                    if (std.mem.eql(u8, trimmed, tname)) return true;
-                    if (std.mem.eql(u8, trimmed, "chn") and target_tag.eql(Tag.Direct)) return true;
-                    if (std.mem.eql(u8, trimmed, "gfw") and target_tag.eql(Tag.Proxy)) return true;
-                }
-            }
-
-            if (self.options.parsed_config) |cfg| {
-                switch (target_tag) {
-                    .direct => if (cfg.direct_no_ipv6) return true,
-                    .proxy => if (cfg.proxy_no_ipv6) return true,
-                    .custom => {
-                        const tname = target_tag.name();
-                        for (cfg.custom_groups) |g| {
-                            if (std.mem.eql(u8, g.name, tname) and g.no_ipv6) return true;
-                        }
-                    },
-                    else => {},
-                }
-            }
+        if (qtype == 28 and self.no_ipv6_tags[tag_id]) {
+            return true;
         }
 
         // 2. Global Query Type Filtering
@@ -1673,30 +1863,8 @@ pub const PolarApp = struct {
         }
 
         // 3. Per-Group Query Type Filtering
-        if (self.options.parsed_config) |cfg| {
-            switch (target_tag) {
-                .direct => {
-                    for (cfg.direct_filter_qtype) |qt| {
-                        if (qt == qtype) return true;
-                    }
-                },
-                .proxy => {
-                    for (cfg.proxy_filter_qtype) |qt| {
-                        if (qt == qtype) return true;
-                    }
-                },
-                .custom => {
-                    const tname = target_tag.name();
-                    for (cfg.custom_groups) |g| {
-                        if (std.mem.eql(u8, g.name, tname)) {
-                            for (g.filter_qtype) |qt| {
-                                if (qt == qtype) return true;
-                            }
-                        }
-                    }
-                },
-                else => {},
-            }
+        for (self.group_filter_qtype[tag_id]) |qt| {
+            if (qt == qtype) return true;
         }
 
         return false;
@@ -1708,44 +1876,30 @@ pub const PolarApp = struct {
         return self.processQuery(query_bytes, is_udp, reply_buf);
     }
 
-    fn reopenLogFile(self: *PolarApp, log_path: []const u8) void {
+    fn reopenLogFileLocked(self: *PolarApp, log_path: []const u8) void {
         const path_z = self.allocator.dupeSentinel(u8, log_path, 0) catch return;
         defer self.allocator.free(path_z);
-        const flags: std.posix.O = .{
+        const flags: os_compat.posix.O = .{
             .ACCMODE = .WRONLY,
             .CREAT = true,
             .APPEND = true,
         };
-        if (std.posix.openat(std.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
-            defer _ = std.posix.system.close(fd);
-            _ = std.posix.system.dup2(fd, std.posix.STDERR_FILENO);
+        if (os_compat.posix.openat(os_compat.posix.AT.FDCWD, path_z, flags, 0o644)) |fd| {
+            defer if (fd != os_compat.posix.STDERR_FILENO) {
+                _ = os_compat.posix.system.close(fd);
+            };
+            _ = os_compat.posix.system.dup2(fd, os_compat.posix.STDERR_FILENO);
         } else |_| {}
     }
 
-    fn checkLogRotation(self: *PolarApp) void {
-        if (!build_info.enable_file_log) return;
-        const log_path = self.active_log_file_path orelse return;
-        const max_size = self.options.log_rotation_size;
+    fn reopenLogFile(self: *PolarApp, log_path: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.log_rotate_lock.lockUncancelable(io);
+        defer self.log_rotate_lock.unlock(io);
+        self.reopenLogFileLocked(log_path);
+    }
 
-        var size_due = false;
-        if (max_size > 0) {
-            const pos_rc = std.os.linux.lseek(std.posix.STDERR_FILENO, 0, 2); // SEEK_END
-            const pos_signed: isize = @bitCast(pos_rc);
-            if (pos_signed >= 0 and @as(u64, @intCast(pos_signed)) >= max_size) {
-                size_due = true;
-            }
-        }
-
-        var period_due = false;
-        if (getLogRotationBucket(self.options.log_rotation_period, nowUtcSecs())) |bucket| {
-            if (bucket != self.last_log_rotate_bucket) {
-                self.last_log_rotate_bucket = bucket;
-                period_due = true;
-            }
-        }
-
-        if (!size_due and !period_due) return;
-
+    fn rotateFilesAtPath(self: *PolarApp, log_path: []const u8) void {
         const max_files = self.options.log_max_files;
         if (max_files > 1) {
             var idx: usize = max_files - 1;
@@ -1759,31 +1913,99 @@ pub const PolarApp = struct {
                 const dst_z = std.fmt.allocPrintSentinel(self.allocator, "{s}.{d}", .{ log_path, idx }, 0) catch continue;
                 defer self.allocator.free(dst_z);
 
-                _ = std.os.linux.rename(src_z.ptr, dst_z.ptr);
+                _ = os_compat.linux.rename(src_z.ptr, dst_z.ptr);
                 if (idx == 1) break;
             }
+        } else {
+            if (self.allocator.dupeSentinel(u8, log_path, 0)) |path_z| {
+                defer self.allocator.free(path_z);
+                _ = os_compat.linux.unlink(path_z.ptr);
+            } else |_| {}
         }
-        self.reopenLogFile(log_path);
     }
 
-    fn reopenResultLogFile(self: *PolarApp) void {
-        if (!build_info.enable_file_log) return;
+    fn isFdSizeDue(fd: os_compat.posix.system.fd_t, max_size: u64) bool {
+        if (max_size == 0) return false;
+        if (comptime @import("builtin").os.tag == .linux and @sizeOf(usize) == 4) {
+            var end_off: os_compat.linux.off_t = 0;
+            const rc = os_compat.linux.llseek(fd, 0, &end_off, 2); // SEEK_END = 2
+            return rc == 0 and end_off >= 0 and @as(u64, @intCast(end_off)) >= max_size;
+        }
+        const pos_rc = os_compat.linux.lseek(fd, 0, 2); // SEEK_END
+        const pos_signed: isize = @bitCast(pos_rc);
+        return pos_signed >= 0 and @as(u64, @intCast(pos_signed)) >= max_size;
+    }
+
+    fn reopenResultLogFileLocked(self: *PolarApp) void {
         if (self.options.log_dns_result) |res_path| {
             if (isBoolLiteral(res_path)) return;
             const path_z = self.allocator.dupeSentinel(u8, res_path, 0) catch return;
             defer self.allocator.free(path_z);
-            const flags: std.posix.O = .{
+            const flags: os_compat.posix.O = .{
                 .ACCMODE = .WRONLY,
                 .CREAT = true,
                 .APPEND = true,
             };
-            if (std.posix.openat(std.posix.AT.FDCWD, path_z, flags, 0o644)) |new_fd| {
+            if (os_compat.posix.openat(os_compat.posix.AT.FDCWD, path_z, flags, 0o644)) |new_fd| {
                 if (self.result_log_fd) |old_fd| {
-                    _ = std.posix.system.close(old_fd);
+                    _ = os_compat.posix.system.dup2(new_fd, old_fd);
+                    if (new_fd != old_fd) _ = os_compat.posix.system.close(new_fd);
+                } else {
+                    self.result_log_fd = new_fd;
                 }
-                self.result_log_fd = new_fd;
             } else |_| {}
         }
+    }
+
+    fn checkLogRotation(self: *PolarApp) void {
+        if (!build_info.enable_file_log) return;
+        if (self.active_log_file_path == null and self.result_log_fd == null) return;
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.log_rotate_lock.lockUncancelable(io);
+        defer self.log_rotate_lock.unlock(io);
+
+        const max_size: u64 = if (self.options.log_rotation_size > 0)
+            self.options.log_rotation_size
+        else if (self.options.log_dir != null)
+            10 * 1024 * 1024
+        else
+            0;
+        const eff_period: ?[]const u8 = self.options.log_rotation_period orelse if (self.options.log_dir != null) "daily" else null;
+
+        var period_due = false;
+        if (getLogRotationBucket(eff_period, nowUtcSecs())) |bucket| {
+            if (bucket != self.last_log_rotate_bucket) {
+                self.last_log_rotate_bucket = bucket;
+                period_due = true;
+            }
+        }
+
+        if (self.active_log_file_path) |log_path| {
+            if (period_due or isFdSizeDue(os_compat.posix.STDERR_FILENO, max_size)) {
+                self.rotateFilesAtPath(log_path);
+                self.reopenLogFileLocked(log_path);
+            }
+        }
+
+        if (self.result_log_fd) |res_fd| {
+            if (self.options.log_dns_result) |res_path| {
+                if (!isBoolLiteral(res_path)) {
+                    if (period_due or isFdSizeDue(res_fd, max_size)) {
+                        self.rotateFilesAtPath(res_path);
+                        self.reopenResultLogFileLocked();
+                    }
+                }
+            }
+        }
+    }
+
+    fn reopenResultLogFile(self: *PolarApp) void {
+        if (!build_info.enable_file_log) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.log_rotate_lock.lockUncancelable(io);
+        defer self.log_rotate_lock.unlock(io);
+        self.reopenResultLogFileLocked();
     }
 
     fn logDnsResult(self: *PolarApp, domain: []const u8, qtype: u16, size: usize, latency_ms: i64) void {
@@ -1797,7 +2019,7 @@ pub const PolarApp = struct {
             }) catch return;
 
             if (self.result_log_fd) |fd| {
-                _ = std.posix.system.write(fd, line.ptr, line.len);
+                _ = os_compat.posix.system.write(fd, line.ptr, line.len);
             } else {
                 std.debug.print("{s}", .{line});
             }
@@ -1814,19 +2036,27 @@ pub const PolarApp = struct {
         };
         if (target_sets.len == 0) return;
 
+        const filter_v6 = self.shouldFilterQuery(28, target_tag);
         if (ipset.IpsetAddCtx.init(target_sets, req_id)) |*ctx| {
-            var add_ctx = ctx.*;
+            const IpWalkState = struct {
+                add_ctx: ipset.IpsetAddCtx,
+                skip_v6: bool,
+            };
+            var walk = IpWalkState{
+                .add_ctx = ctx.*,
+                .skip_v6 = filter_v6,
+            };
             const ip_adder = struct {
-                fn cb(context: *ipset.IpsetAddCtx, ip: dns.parser.IpAddr) bool {
+                fn cb(state: *IpWalkState, ip: dns.parser.IpAddr) bool {
                     switch (ip) {
-                        .v4 => |v4| context.add(IpAddr{ .v4 = v4 }),
-                        .v6 => |v6| context.add(IpAddr{ .v6 = v6 }),
+                        .v4 => |v4| state.add_ctx.add(IpAddr{ .v4 = v4 }),
+                        .v6 => |v6| if (!state.skip_v6) state.add_ctx.add(IpAddr{ .v6 = v6 }),
                     }
                     return false; // continue traversal
                 }
             };
-            _ = dns.parser.forEachIp(reply_bytes, &add_ctx, ip_adder.cb);
-            add_ctx.flush();
+            _ = dns.parser.forEachIp(reply_bytes, &walk, ip_adder.cb);
+            walk.add_ctx.flush();
         }
     }
 
@@ -1844,6 +2074,190 @@ pub const PolarApp = struct {
         return out_len;
     }
 
+    fn onRulesHotReload(ctx: ?*anyopaque, _: bool, _: bool) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
+        if (self.shutdown_state.load(.acquire) != .running) return;
+        if (self.dns_cache) |dc| {
+            dc.clear();
+        }
+    }
+
+    fn onWebRuleRefresh(ctx: ?*anyopaque, _: []const u8, _: []const u8) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
+        if (self.shutdown_state.load(.acquire) != .running) return;
+        if (self.dns_cache) |dc| {
+            dc.clear();
+        }
+    }
+
+    pub fn formatCacheKey(query_bytes: []const u8, qname: []const u8, qtype: u16, out_buf: []u8) ?[]const u8 {
+        return formatCacheKeyWithTag(query_bytes, qname, qtype, Tag.Direct, out_buf);
+    }
+
+    pub fn formatCacheKeyWithTag(query_bytes: []const u8, qname: []const u8, qtype: u16, target_tag: Tag, out_buf: []u8) ?[]const u8 {
+        var lower_buf: [256]u8 = undefined;
+        const n = @min(qname.len, lower_buf.len);
+        for (qname[0..n], 0..) |c, i| {
+            lower_buf[i] = std.ascii.toLower(c);
+        }
+        return formatCacheKeyLowered(query_bytes, lower_buf[0..n], qtype, target_tag, out_buf);
+    }
+
+    fn formatCacheKeyLowered(query_bytes: []const u8, lower_qname: []const u8, qtype: u16, target_tag: Tag, out_buf: []u8) ?[]const u8 {
+        const cd_bit = query_bytes.len >= 4 and (query_bytes[3] & 0x10) != 0;
+        const qclass: u16 = blk: {
+            if (query_bytes.len >= 12 and std.mem.readInt(u16, query_bytes[4..6], .big) >= 1) {
+                if (dns.parser.skipName(query_bytes, 12)) |name_end| {
+                    if (name_end + 4 <= query_bytes.len) {
+                        break :blk std.mem.readInt(u16, query_bytes[name_end + 2 ..][0..2], .big);
+                    }
+                }
+            }
+            break :blk 1;
+        };
+
+        var pos: usize = 0;
+        const base = std.fmt.bufPrint(out_buf[pos..], "{s}:{d}", .{ lower_qname, qtype }) catch return null;
+        pos += base.len;
+
+        if (qclass != 1) {
+            const c_part = std.fmt.bufPrint(out_buf[pos..], ":c{d}", .{qclass}) catch return null;
+            pos += c_part.len;
+        }
+        if (cd_bit) {
+            const cd_part = std.fmt.bufPrint(out_buf[pos..], ":cd1", .{}) catch return null;
+            pos += cd_part.len;
+        }
+        if (target_tag.int() != tag.TAG_DIRECT) {
+            const tag_part = std.fmt.bufPrint(out_buf[pos..], ":t{d}", .{target_tag.int()}) catch return null;
+            pos += tag_part.len;
+        }
+
+        if (dns.parser.parseOpt(query_bytes)) |opt_rec| {
+            if (opt_rec.ecs) |ecs| {
+                var masked_addr: [16]u8 = @splat(0);
+                const max_bytes: usize = @min(
+                    if (ecs.family == 1) @as(usize, 4) else if (ecs.family == 2) @as(usize, 16) else @as(usize, ecs.address_len),
+                    masked_addr.len,
+                );
+                const max_bits: u16 = @intCast(max_bytes * 8);
+                const prefix_bits: u16 = @min(@as(u16, ecs.source_prefix_len), max_bits);
+                const needed_bytes: usize = @intCast((prefix_bits + 7) / 8);
+                const copy_len = @min(@as(usize, ecs.address_len), needed_bytes);
+                if (copy_len > 0) {
+                    @memcpy(masked_addr[0..copy_len], ecs.address[0..copy_len]);
+                }
+                if (needed_bytes > 0) {
+                    const rem_bits: u3 = @intCast(prefix_bits % 8);
+                    if (rem_bits > 0) {
+                        masked_addr[needed_bytes - 1] &= ~(@as(u8, 0xFF) >> rem_bits);
+                    }
+                }
+                const ecs_part = std.fmt.bufPrint(
+                    out_buf[pos..],
+                    ":do{d}:ecs{d}/{d}/{x}",
+                    .{
+                        @intFromBool(opt_rec.do_bit),
+                        ecs.family,
+                        prefix_bits,
+                        masked_addr[0..needed_bytes],
+                    },
+                ) catch return null;
+                pos += ecs_part.len;
+                return out_buf[0..pos];
+            }
+            const do_part = std.fmt.bufPrint(out_buf[pos..], ":do{d}", .{@intFromBool(opt_rec.do_bit)}) catch return null;
+            pos += do_part.len;
+        }
+        return out_buf[0..pos];
+    }
+
+    const PREFETCH_FAILURE_BACKOFF_MS: i64 = 5000;
+
+    const PrefetchTask = struct {
+        app: *PolarApp,
+        query: []u8,
+        key_owned: []u8,
+        tag_res: Tag,
+        req_id: RequestId,
+
+        fn run(task: *PrefetchTask) void {
+            const app = task.app;
+            const query = task.query;
+            const key_owned = task.key_owned;
+            const tag_res = task.tag_res;
+            const rid = task.req_id;
+            app.allocator.destroy(task);
+
+            var succeeded = false;
+            var apply_backoff = false;
+            defer {
+                if (succeeded or !apply_backoff) {
+                    app.releaseInflightKey(key_owned);
+                } else {
+                    app.backoffInflightKey(key_owned, PREFETCH_FAILURE_BACKOFF_MS);
+                }
+                app.allocator.free(query);
+                _ = app.active_refreshes.fetchSub(1, .release);
+            }
+
+            var name_buf: [256]u8 = undefined;
+            const view = dns.DnsView.parse(query) orelse return;
+            const q = dns.parser.parseQuestion(query, &name_buf) orelse return;
+            const skip = isCacheIgnored(q.qname, app.cache_ignore);
+
+            var buf: [4096]u8 = undefined;
+            if (app.resolveQueryUpstreamWithKey(query, q.qname, q.qtype, view.getId(), tag_res, true, skip, rid, &buf, key_owned) != null) {
+                succeeded = true;
+            } else {
+                apply_backoff = true;
+            }
+        }
+
+        fn taskEntry(ctx: *anyopaque) void {
+            const task: *PrefetchTask = @ptrCast(@alignCast(ctx));
+            PrefetchTask.run(task);
+        }
+    };
+
+    fn releaseInflightKey(self: *PolarApp, key_owned: []u8) void {
+        self.refresh_inflight_lock.lock();
+        if (self.refresh_inflight.fetchRemove(key_owned)) |kv| {
+            self.allocator.free(kv.key);
+        } else {
+            self.allocator.free(key_owned);
+        }
+        self.refresh_inflight_lock.unlock();
+    }
+
+    fn backoffInflightKey(self: *PolarApp, key_owned: []u8, backoff_ms: i64) void {
+        const until_ms = timer.nowMs() + backoff_ms;
+        self.refresh_inflight_lock.lock();
+        defer self.refresh_inflight_lock.unlock();
+        if (self.refresh_inflight.getPtr(key_owned)) |val_ptr| {
+            val_ptr.* = until_ms;
+        } else {
+            self.allocator.free(key_owned);
+        }
+    }
+
+    fn sweepExpiredBackoffKeysLocked(self: *PolarApp, now_ms: i64) void {
+        if (self.refresh_inflight.count() <= 256) return;
+        var expired = std.ArrayListUnmanaged([]const u8).empty;
+        defer expired.deinit(self.allocator);
+        var it = self.refresh_inflight.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* > 0 and now_ms >= entry.value_ptr.*) {
+                expired.append(self.allocator, entry.key_ptr.*) catch break;
+            }
+        }
+        for (expired.items) |k| {
+            if (self.refresh_inflight.fetchRemove(k)) |kv| {
+                self.allocator.free(kv.key);
+            }
+        }
+    }
+
     fn triggerBackgroundPrefetch(
         self: *PolarApp,
         query_bytes: []const u8,
@@ -1852,39 +2266,47 @@ pub const PolarApp = struct {
         target_tag: Tag,
         req_id: RequestId,
     ) void {
-        if (self.options.max_background_refreshes == 0) return;
+        self.triggerBackgroundPrefetchWithKey(query_bytes, qname, qtype, target_tag, req_id, null);
+    }
 
-        var key_buf: [260]u8 = undefined;
-        const key_slice = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch return;
+    fn triggerBackgroundPrefetchWithKey(
+        self: *PolarApp,
+        query_bytes: []const u8,
+        qname: []const u8,
+        qtype: u16,
+        target_tag: Tag,
+        req_id: RequestId,
+        precomputed_key: ?[]const u8,
+    ) void {
+        if (self.options.max_background_refreshes == 0) return;
+        if (self.shutdown_state.load(.acquire) != .running) return;
+
+        var key_buf: [512]u8 = undefined;
+        const key_slice = precomputed_key orelse (formatCacheKeyWithTag(query_bytes, qname, qtype, target_tag, &key_buf) orelse return);
 
         var inflight_key: []u8 = undefined;
         {
+            const now_ms = timer.nowMs();
             self.refresh_inflight_lock.lock();
             defer self.refresh_inflight_lock.unlock();
-            if (self.refresh_inflight.contains(key_slice)) return;
+            if (self.refresh_inflight.getEntry(key_slice)) |entry| {
+                if (entry.value_ptr.* == 0 or now_ms < entry.value_ptr.*) return;
+                if (self.refresh_inflight.fetchRemove(key_slice)) |kv| {
+                    self.allocator.free(kv.key);
+                }
+            }
+            self.sweepExpiredBackoffKeysLocked(now_ms);
             inflight_key = self.allocator.dupe(u8, key_slice) catch return;
-            self.refresh_inflight.put(self.allocator, inflight_key, {}) catch {
+            self.refresh_inflight.put(self.allocator, inflight_key, 0) catch {
                 self.allocator.free(inflight_key);
                 return;
             };
         }
 
-        const releaseInflight = struct {
-            fn remove(app: *PolarApp, k: []u8) void {
-                app.refresh_inflight_lock.lock();
-                if (app.refresh_inflight.fetchRemove(k)) |kv| {
-                    app.allocator.free(kv.key);
-                } else {
-                    app.allocator.free(k);
-                }
-                app.refresh_inflight_lock.unlock();
-            }
-        }.remove;
-
         while (true) {
             const cur = self.active_refreshes.load(.monotonic);
             if (cur >= self.options.max_background_refreshes) {
-                releaseInflight(self, inflight_key);
+                self.releaseInflightKey(inflight_key);
                 return;
             }
             if (self.active_refreshes.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) {
@@ -1892,41 +2314,67 @@ pub const PolarApp = struct {
             }
         }
 
+        if (self.shutdown_state.load(.acquire) != .running) {
+            self.releaseInflightKey(inflight_key);
+            _ = self.active_refreshes.fetchSub(1, .release);
+            return;
+        }
+
         const q_dupe = self.allocator.dupe(u8, query_bytes) catch {
-            releaseInflight(self, inflight_key);
+            self.releaseInflightKey(inflight_key);
             _ = self.active_refreshes.fetchSub(1, .release);
             return;
         };
 
-        const Worker = struct {
-            fn run(app: *PolarApp, query: []u8, key_owned: []u8, tag_res: Tag, rid: RequestId) void {
-                defer {
-                    app.refresh_inflight_lock.lock();
-                    if (app.refresh_inflight.fetchRemove(key_owned)) |kv| {
-                        app.allocator.free(kv.key);
-                    } else {
-                        app.allocator.free(key_owned);
-                    }
-                    app.refresh_inflight_lock.unlock();
-
-                    app.allocator.free(query);
-                    _ = app.active_refreshes.fetchSub(1, .release);
-                }
-                var name_buf: [256]u8 = undefined;
-                const view = dns.DnsView.parse(query) orelse return;
-                const q = dns.parser.parseQuestion(query, &name_buf) orelse return;
-                const skip = isCacheIgnored(q.qname, app.cache_ignore);
-
-                const buf = app.allocator.alloc(u8, 65535) catch return;
-                defer app.allocator.free(buf);
-                _ = app.resolveQueryUpstream(query, q.qname, q.qtype, view.getId(), tag_res, true, skip, rid, buf);
-            }
+        const task = self.allocator.create(PrefetchTask) catch {
+            self.allocator.free(q_dupe);
+            self.releaseInflightKey(inflight_key);
+            _ = self.active_refreshes.fetchSub(1, .release);
+            return;
+        };
+        task.* = .{
+            .app = self,
+            .query = q_dupe,
+            .key_owned = inflight_key,
+            .tag_res = target_tag,
+            .req_id = req_id,
         };
 
-        const stack_sz = self.effectiveThreadStackSize();
-        const thread = std.Thread.spawn(.{ .stack_size = stack_sz }, Worker.run, .{ self, q_dupe, inflight_key, target_tag, req_id }) catch {
+        var pool_opt: ?*event_loop.TaskWorkerPool = null;
+        var shutting_down = false;
+        {
+            self.refresh_inflight_lock.lock();
+            defer self.refresh_inflight_lock.unlock();
+            if (self.shutdown_state.load(.acquire) != .running) {
+                shutting_down = true;
+            } else {
+                if (self.prefetch_pool == null) {
+                    const pool_threads = @max(1, @min(self.options.max_background_refreshes, 4));
+                    self.prefetch_pool = event_loop.TaskWorkerPool.init(self.allocator, pool_threads) catch null;
+                }
+                pool_opt = self.prefetch_pool;
+            }
+        }
+
+        if (shutting_down) {
+            self.allocator.destroy(task);
             self.allocator.free(q_dupe);
-            releaseInflight(self, inflight_key);
+            self.releaseInflightKey(inflight_key);
+            _ = self.active_refreshes.fetchSub(1, .release);
+            return;
+        }
+
+        if (pool_opt) |pp| {
+            if (pp.submit(PrefetchTask.taskEntry, @ptrCast(task))) |_| {
+                return;
+            } else |_| {}
+        }
+
+        const stack_sz = self.effectiveThreadStackSize();
+        const thread = std.Thread.spawn(.{ .stack_size = stack_sz }, PrefetchTask.run, .{task}) catch {
+            self.allocator.destroy(task);
+            self.allocator.free(q_dupe);
+            self.releaseInflightKey(inflight_key);
             _ = self.active_refreshes.fetchSub(1, .release);
             return;
         };
@@ -1945,6 +2393,22 @@ pub const PolarApp = struct {
         req_id: RequestId,
         reply_buf: []u8,
     ) ?usize {
+        return self.resolveQueryUpstreamWithKey(query_bytes, qname, qtype, qid, target_tag, is_udp, skip_cache, req_id, reply_buf, null);
+    }
+
+    fn resolveQueryUpstreamWithKey(
+        self: *PolarApp,
+        query_bytes: []const u8,
+        qname: []const u8,
+        qtype: u16,
+        qid: u16,
+        target_tag: Tag,
+        is_udp: bool,
+        skip_cache: bool,
+        req_id: RequestId,
+        reply_buf: []u8,
+        precomputed_key: ?[]const u8,
+    ) ?usize {
         if (target_tag.eql(Tag.Adblock)) {
             if (dns.builder.buildNxdomain(query_bytes, reply_buf)) |nx| {
                 return truncateIfNeeded(query_bytes, reply_buf, nx.len, is_udp);
@@ -1954,6 +2418,7 @@ pub const PolarApp = struct {
 
         // Upstream Resolution
         if (self.upstream_pool) |ups| {
+            const cache_gen: u64 = if (self.dns_cache) |dc| dc.getGeneration() else 0;
             if (ups.resolve(query_bytes, target_tag, is_udp) catch null) |upstream_resp| {
                 defer self.allocator.free(upstream_resp);
 
@@ -1973,28 +2438,37 @@ pub const PolarApp = struct {
                 }
 
                 if (is_cacheable) {
-                    var ttl = dns.parser.getMinTtl(upstream_resp);
-                    // Apply cache_nodata_ttl before min_ttl/max_ttl clamping
-                    if (ttl == 0) {
-                        ttl = self.options.cache_nodata_ttl;
+                    const raw_ttl = dns.parser.getMinTtl(upstream_resp);
+                    const is_negative = (resp_view.getAnCount() == 0);
+                    var effective_ttl = raw_ttl;
+                    // Apply cache_nodata_ttl for NODATA/NXDOMAIN responses without Answer RRs (including SOA TTL=0)
+                    if (effective_ttl == 0 and is_negative) {
+                        effective_ttl = self.options.cache_nodata_ttl;
                     }
-                    if (self.options.cache_min_ttl) |min_t| {
-                        if (ttl < min_t) ttl = min_t;
-                    }
-                    if (self.options.cache_max_ttl) |max_t| {
-                        if (ttl > max_t) ttl = max_t;
-                    }
+                    if (raw_ttl > 0 or is_negative) {
+                        if (self.options.cache_min_ttl) |min_t| {
+                            if (effective_ttl < min_t) effective_ttl = min_t;
+                        }
+                        if (self.options.cache_max_ttl) |max_t| {
+                            if (effective_ttl > max_t) effective_ttl = max_t;
+                        }
 
-                    const min_ttl_override = self.options.cache_min_ttl orelse 0;
-                    const max_ttl_override = self.options.cache_max_ttl orelse std.math.maxInt(u32);
-                    dns.builder.normalizeTtlInPlace(upstream_resp, min_ttl_override, max_ttl_override);
+                        const min_ttl_override = if (raw_ttl == 0 and is_negative)
+                            @max(self.options.cache_min_ttl orelse 0, effective_ttl)
+                        else
+                            (self.options.cache_min_ttl orelse 0);
+                        const max_ttl_override = self.options.cache_max_ttl orelse std.math.maxInt(u32);
+                        dns.builder.normalizeTtlInPlace(upstream_resp, min_ttl_override, max_ttl_override);
+                    }
 
                     // Insert full response into cache before any UDP TC=1 truncation
-                    if (!skip_cache and self.dns_cache != null) {
+                    if (!skip_cache and self.dns_cache != null and (raw_ttl > 0 or (is_negative and effective_ttl > 0))) {
                         const c = self.dns_cache.?;
-                        var key_buf: [260]u8 = undefined;
-                        const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
-                        c.insert(key, upstream_resp, ttl) catch {};
+                        var key_buf: [512]u8 = undefined;
+                        const key_opt = precomputed_key orelse formatCacheKeyWithTag(query_bytes, qname, qtype, target_tag, &key_buf);
+                        if (key_opt) |key| {
+                            _ = c.insertWithNegIfGen(key, upstream_resp, raw_ttl, is_negative, cache_gen) catch {};
+                        }
                     }
 
                     // Populate IPSet / NFTSet synchronously only on fresh, cacheable, good responses
@@ -2008,15 +2482,17 @@ pub const PolarApp = struct {
                     return truncateIfNeeded(query_bytes, reply_buf, upstream_resp.len, is_udp);
                 }
 
-                // Caller's reply_buf is smaller than upstream_resp: synthesize TC=1 response rather than silent truncation
-                if (dns.builder.buildTc(query_bytes, reply_buf)) |tc| {
-                    return tc.len;
-                }
-                const out_len = reply_buf.len;
-                if (out_len >= 12) {
-                    @memcpy(reply_buf[0..out_len], upstream_resp[0..out_len]);
-                    reply_buf[2] |= 0x02;
-                    return out_len;
+                // Caller's reply_buf is smaller than upstream_resp: synthesize TC=1 on UDP; fail on stream transports
+                if (is_udp) {
+                    if (dns.builder.buildTc(query_bytes, reply_buf)) |tc| {
+                        return tc.len;
+                    }
+                    const out_len = reply_buf.len;
+                    if (out_len >= 12) {
+                        @memcpy(reply_buf[0..out_len], upstream_resp[0..out_len]);
+                        reply_buf[2] |= 0x02;
+                        return out_len;
+                    }
                 }
                 return null;
             }
@@ -2027,34 +2503,31 @@ pub const PolarApp = struct {
 
     pub fn processQuery(self: *PolarApp, query_bytes: []const u8, is_udp: bool, reply_buf: []u8) ?usize {
         if (query_bytes.len < 12) return null;
+        if (self.shutdown_state.load(.acquire) != .running) return null;
 
         const start_time = timer.nowMs();
 
-        // Enforce max_concurrent_queries with queue_timeout_ms wait loop
+        // Fail fast on max_concurrent_queries saturation without blocking I/O threads
         if (self.options.max_concurrent_queries > 0) {
-            const deadline_ms = start_time + @as(i64, @intCast(self.options.queue_timeout_ms));
             while (true) {
+                if (self.shutdown_state.load(.acquire) != .running) return null;
                 const cur = self.active_queries.load(.monotonic);
-                if (cur < self.options.max_concurrent_queries) {
-                    if (self.active_queries.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) {
-                        break;
-                    }
-                    continue;
-                }
-                if (self.shutdown_state.load(.acquire) != .running or timer.nowMs() >= deadline_ms) {
+                if (cur >= self.options.max_concurrent_queries) {
                     if (self.shouldLog(.warn)) {
-                        std.debug.print("Warning: max_concurrent_queries ({d}) exceeded after queue timeout, dropping query\n", .{self.options.max_concurrent_queries});
+                        std.debug.print("Warning: max_concurrent_queries ({d}) exceeded, dropping query\n", .{self.options.max_concurrent_queries});
                     }
                     return null;
                 }
-                event_loop.sleepMs(1);
+                if (self.active_queries.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) {
+                    break;
+                }
             }
+        } else {
+            _ = self.active_queries.fetchAdd(1, .acquire);
         }
-        defer {
-            if (self.options.max_concurrent_queries > 0) {
-                _ = self.active_queries.fetchSub(1, .release);
-            }
-        }
+        defer _ = self.active_queries.fetchSub(1, .release);
+
+        if (self.shutdown_state.load(.acquire) != .running) return null;
 
         const view = dns.DnsView.parse(query_bytes) orelse return null;
         if (view.isQr()) return null; // Drop incoming responses on listening port
@@ -2065,6 +2538,13 @@ pub const PolarApp = struct {
         const qtype = q.qtype;
         const qid = view.getId();
         const req_id = RequestId.new();
+
+        var lower_buf: [256]u8 = undefined;
+        const norm_qname = dnl.matcher.normalizeDomain(qname, &lower_buf) orelse blk: {
+            const n = @min(qname.len, lower_buf.len);
+            for (qname[0..n], 0..) |ch, idx| lower_buf[idx] = std.ascii.toLower(ch);
+            break :blk lower_buf[0..n];
+        };
 
         if (self.shouldLog(.debug)) {
             std.debug.print("[REQ #{s}] Query {s} (type {d}, ID {d}, udp={})\n", .{
@@ -2091,32 +2571,50 @@ pub const PolarApp = struct {
             }
         }
 
-        // 2. Hosts resolution (precedes per-tag no_ipv6 filtering)
+        // 2. Hosts resolution (precedes per-tag no_ipv6 filtering; zero-heap via FixedBufferAllocator)
         if (self.hosts_inst) |*h| {
-            if (h.buildResponse(query_bytes, qname, qtype, self.allocator) catch null) |ans| {
-                defer self.allocator.free(ans);
-                if (self.shouldLog(.debug)) {
-                    std.debug.print("[REQ #{s}] Hosts match for {s}\n", .{ req_id.asSlice(), qname });
-                }
-                if (ans.len <= reply_buf.len) {
-                    @memcpy(reply_buf[0..ans.len], ans);
+            var fba = std.heap.FixedBufferAllocator.init(reply_buf);
+            if (h.buildResponse(query_bytes, qname, qtype, fba.allocator())) |ans_opt| {
+                if (ans_opt) |ans| {
+                    if (self.shouldLog(.debug)) {
+                        std.debug.print("[REQ #{s}] Hosts match for {s}\n", .{ req_id.asSlice(), qname });
+                    }
+                    if (ans.ptr != reply_buf.ptr) {
+                        std.mem.copyForwards(u8, reply_buf[0..ans.len], ans);
+                    }
                     dns.builder.setIdInPlace(reply_buf[0..ans.len], qid);
                     const out_len = truncateIfNeeded(query_bytes, reply_buf, ans.len, is_udp);
                     self.logDnsResult(qname, qtype, out_len, timer.nowMs() - start_time);
                     return out_len;
                 }
-                if (dns.builder.buildTc(query_bytes, reply_buf)) |tc| {
-                    self.logDnsResult(qname, qtype, tc.len, timer.nowMs() - start_time);
-                    return tc.len;
+            } else |_| {
+                if (h.buildResponse(query_bytes, qname, qtype, self.allocator) catch null) |ans_heap| {
+                    defer self.allocator.free(ans_heap);
+                    if (ans_heap.len <= reply_buf.len) {
+                        @memcpy(reply_buf[0..ans_heap.len], ans_heap);
+                        dns.builder.setIdInPlace(reply_buf[0..ans_heap.len], qid);
+                        const out_len = truncateIfNeeded(query_bytes, reply_buf, ans_heap.len, is_udp);
+                        self.logDnsResult(qname, qtype, out_len, timer.nowMs() - start_time);
+                        return out_len;
+                    }
+                    if (is_udp) {
+                        if (dns.builder.buildTc(query_bytes, reply_buf)) |tc| {
+                            self.logDnsResult(qname, qtype, tc.len, timer.nowMs() - start_time);
+                            return tc.len;
+                        }
+                    } else if (dns.builder.buildServfail(query_bytes, reply_buf)) |sf| {
+                        self.logDnsResult(qname, qtype, sf.len, timer.nowMs() - start_time);
+                        return sf.len;
+                    }
+                    return null;
                 }
-                return null;
             }
         }
 
-        // 3. Adblock & DNL routing tag evaluation BEFORE cache lookup
+        // 3. Adblock & DNL routing tag evaluation BEFORE cache lookup (using single domain normalization)
         var target_tag = self.default_tag;
         if (self.rule_engine) |*re| {
-            if (re.checkAdblock(qname)) |_| {
+            if (re.checkAdblock(norm_qname)) |_| {
                 if (self.shouldLog(.debug)) {
                     std.debug.print("[REQ #{s}] Tag for {s}: adblock\n", .{ req_id.asSlice(), qname });
                 }
@@ -2127,7 +2625,7 @@ pub const PolarApp = struct {
                 }
                 return null;
             }
-            target_tag = re.getTag(qname, self.default_tag);
+            target_tag = re.getTag(norm_qname, self.default_tag);
         }
 
         if (self.shouldLog(.debug)) {
@@ -2157,24 +2655,34 @@ pub const PolarApp = struct {
             return null;
         }
 
-        // 6. Cache lookup (only reached for non-blocked, non-filtered queries)
-        const skip_cache = isCacheIgnored(qname, self.cache_ignore);
-        if (!skip_cache and self.dns_cache != null) {
+        // 6. Cache lookup (only reached for non-blocked, non-filtered queries; format key once)
+        const skip_cache = isCacheIgnored(norm_qname, self.cache_ignore);
+        var key_buf: [512]u8 = undefined;
+        const cache_key_opt: ?[]const u8 = if (!skip_cache and self.dns_cache != null)
+            formatCacheKeyLowered(query_bytes, norm_qname, qtype, target_tag, &key_buf)
+        else
+            null;
+
+        if (cache_key_opt) |key| {
             const c = self.dns_cache.?;
-            var key_buf: [260]u8 = undefined;
-            const key = std.fmt.bufPrint(&key_buf, "{s}:{d}", .{ qname, qtype }) catch qname;
-            if (c.getCopy(key, reply_buf)) |cache_res| {
-                switch (cache_res) {
+            switch (c.getCopyStatus(key, reply_buf)) {
+                .hit => |cache_res| switch (cache_res) {
                     .hit => |hit| {
                         dns.builder.setIdInPlace(reply_buf[0..hit.len], qid);
+                        dns.builder.restoreQuestionCaseInPlace(reply_buf[0..hit.len], query_bytes);
                         if (hit.elapsed > 0) {
                             dns.builder.decrementTtlInPlace(reply_buf[0..hit.len], hit.elapsed);
                         }
+                        if (dns.DnsView.parse(reply_buf[0..hit.len])) |rv| {
+                            if (rv.isGood()) {
+                                self.populateIpsetForReply(reply_buf[0..hit.len], target_tag, req_id);
+                            }
+                        }
                         if (self.shouldLog(.debug)) {
-                            std.debug.print("[REQ #{s}] Cache hit: {s} (TTL: {d})\n", .{
+                            std.debug.print("[REQ #{s}] Cache hit: {s} (age={d}s)\n", .{
                                 req_id.asSlice(),
                                 qname,
-                                dns.parser.getMinTtl(reply_buf[0..hit.len]),
+                                hit.elapsed,
                             });
                         }
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, hit.len, is_udp);
@@ -2183,34 +2691,58 @@ pub const PolarApp = struct {
                     },
                     .refresh => |ref| {
                         dns.builder.setIdInPlace(reply_buf[0..ref.len], qid);
+                        dns.builder.restoreQuestionCaseInPlace(reply_buf[0..ref.len], query_bytes);
                         if (ref.elapsed > 0) {
                             dns.builder.decrementTtlInPlace(reply_buf[0..ref.len], ref.elapsed);
+                        }
+                        if (dns.DnsView.parse(reply_buf[0..ref.len])) |rv| {
+                            if (rv.isGood()) {
+                                self.populateIpsetForReply(reply_buf[0..ref.len], target_tag, req_id);
+                            }
                         }
                         if (self.shouldLog(.debug)) {
                             std.debug.print("[REQ #{s}] Cache hit (refreshing): {s}\n", .{ req_id.asSlice(), qname });
                         }
-                        self.triggerBackgroundPrefetch(query_bytes, qname, qtype, target_tag, req_id);
+                        self.triggerBackgroundPrefetchWithKey(query_bytes, norm_qname, qtype, target_tag, req_id, key);
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, ref.len, is_udp);
                         self.logDnsResult(qname, qtype, out_len, timer.nowMs() - start_time);
                         return out_len;
                     },
                     .stale => |stale| {
                         dns.builder.setIdInPlace(reply_buf[0..stale.len], qid);
+                        dns.builder.restoreQuestionCaseInPlace(reply_buf[0..stale.len], query_bytes);
                         dns.builder.setTtlToOne(reply_buf[0..stale.len]);
+                        if (dns.DnsView.parse(reply_buf[0..stale.len])) |rv| {
+                            if (rv.isGood()) {
+                                self.populateIpsetForReply(reply_buf[0..stale.len], target_tag, req_id);
+                            }
+                        }
                         if (self.shouldLog(.debug)) {
                             std.debug.print("[REQ #{s}] Cache hit (stale): {s}\n", .{ req_id.asSlice(), qname });
                         }
-                        self.triggerBackgroundPrefetch(query_bytes, qname, qtype, target_tag, req_id);
+                        self.triggerBackgroundPrefetchWithKey(query_bytes, norm_qname, qtype, target_tag, req_id, key);
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, stale.len, is_udp);
                         self.logDnsResult(qname, qtype, out_len, timer.nowMs() - start_time);
                         return out_len;
                     },
-                }
+                },
+                .too_small => |ts| {
+                    if (ts == .refresh or ts == .stale) {
+                        self.triggerBackgroundPrefetchWithKey(query_bytes, norm_qname, qtype, target_tag, req_id, key);
+                    }
+                    if (is_udp) {
+                        if (dns.builder.buildTc(query_bytes, reply_buf)) |tc| {
+                            self.logDnsResult(qname, qtype, tc.len, timer.nowMs() - start_time);
+                            return tc.len;
+                        }
+                    }
+                },
+                .miss => {},
             }
         }
 
-        // 7. Upstream Resolution
-        if (self.resolveQueryUpstream(query_bytes, qname, qtype, qid, target_tag, is_udp, skip_cache, req_id, reply_buf)) |n| {
+        // 7. Upstream Resolution (reuse precomputed cache key when available)
+        if (self.resolveQueryUpstreamWithKey(query_bytes, norm_qname, qtype, qid, target_tag, is_udp, skip_cache or cache_key_opt == null, req_id, reply_buf, cache_key_opt)) |n| {
             self.logDnsResult(qname, qtype, n, timer.nowMs() - start_time);
             return n;
         }
@@ -2239,7 +2771,9 @@ pub const PolarApp = struct {
 
         for (pool.direct_group.upstreams.items) |u| targets.append(self.allocator, u) catch {};
         for (pool.proxy_group.upstreams.items) |u| targets.append(self.allocator, u) catch {};
-        for (pool.fallback_upstreams.items) |u| targets.append(self.allocator, u) catch {};
+        if (pool.fallback_upstreams.items.len > 1) {
+            for (pool.fallback_upstreams.items) |u| targets.append(self.allocator, u) catch {};
+        }
         var git = pool.custom_groups.valueIterator();
         while (git.next()) |cg| {
             for (cg.upstreams.items) |u| targets.append(self.allocator, u) catch {};
@@ -2283,20 +2817,20 @@ pub const PolarApp = struct {
 
         if (unique_ups.items.len == 0) return;
 
-        var query_buf: [64]u8 = undefined;
-        const probe_q = dns.builder.buildProbeQuery(0x5432, &query_buf) orelse return;
-
         const ProbeSlot = struct {
             pool: *upstream.UpstreamPoolManager,
             up: upstream.UpstreamProtocol,
             key: []const u8,
-            query: []const u8,
+            query_buf: [64]u8 = undefined,
+            query_len: usize = 0,
             timeout_ms: u64,
             latency_ms: ?u32 = null,
 
             fn run(slot: *@This()) void {
+                if (slot.query_len == 0) return;
+                const query = slot.query_buf[0..slot.query_len];
                 const start = timer.nowMs();
-                const res = slot.pool.resolveSingleUpstream(slot.query, slot.up, true, slot.timeout_ms) catch null;
+                const res = slot.pool.resolveSingleUpstream(query, slot.up, true, slot.timeout_ms) catch null;
                 if (res) |resp| {
                     defer slot.pool.allocator.free(resp);
                     if (upstream.UpstreamProtocol.isGoodResponse(resp)) {
@@ -2313,14 +2847,18 @@ pub const PolarApp = struct {
         defer self.allocator.free(threads);
 
         const stack_sz = self.effectiveThreadStackSize();
+        const probe_ts: u64 = @bitCast(timer.nowMs());
         for (unique_ups.items, 0..) |up, idx| {
             slots[idx] = .{
                 .pool = pool,
                 .up = up,
                 .key = keys.items[idx],
-                .query = probe_q,
                 .timeout_ms = self.options.rtt_probe_timeout_ms,
             };
+            const txid: u16 = @truncate(@as(u64, 0x5432) +% idx +% probe_ts);
+            if (dns.builder.buildProbeQuery(txid, &slots[idx].query_buf)) |q_slice| {
+                slots[idx].query_len = q_slice.len;
+            }
             threads[idx] = std.Thread.spawn(.{ .stack_size = stack_sz }, ProbeSlot.run, .{&slots[idx]}) catch null;
             if (threads[idx] == null) {
                 ProbeSlot.run(&slots[idx]);
@@ -2350,29 +2888,95 @@ pub const PolarApp = struct {
         self.checkLogRotation();
     }
 
-    fn timerCacheCleanup(ctx: ?*anyopaque) void {
-        const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
+    fn ensureMaintenancePool(self: *PolarApp) ?*event_loop.TaskWorkerPool {
+        self.maintenance_pool_lock.lock();
+        defer self.maintenance_pool_lock.unlock();
+        if (self.shutdown_state.load(.acquire) != .running) return null;
+        if (self.maintenance_pool == null) {
+            self.maintenance_pool = event_loop.TaskWorkerPool.init(self.allocator, 2) catch null;
+        }
+        return self.maintenance_pool;
+    }
+
+    fn runCacheCleanupTask(ctx: *anyopaque) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx));
+        defer self.cleanup_running.store(false, .release);
         if (self.shutdown_state.load(.acquire) != .running) return;
         if (self.dns_cache) |dc| {
-            _ = dc.cleanup();
+            if (self.options.cleanup_interval > 0) {
+                _ = dc.cleanup();
+            }
             if (self.options.cache_db) |db_path| {
                 dc.saveToDb(db_path) catch {};
             }
         }
     }
 
-    fn timerPruneUpstreams(ctx: ?*anyopaque) void {
+    fn timerCacheCleanup(ctx: ?*anyopaque) void {
         const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
+        if (self.shutdown_state.load(.acquire) != .running) return;
+        if (self.cleanup_running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
+        if (self.shutdown_state.load(.seq_cst) != .running) {
+            self.cleanup_running.store(false, .release);
+            return;
+        }
+        if (self.ensureMaintenancePool()) |mp| {
+            mp.submit(runCacheCleanupTask, @ptrCast(self)) catch {
+                self.cleanup_running.store(false, .release);
+            };
+        } else {
+            self.cleanup_running.store(false, .release);
+        }
+    }
+
+    fn runPruneUpstreamsTask(ctx: *anyopaque) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx));
+        defer self.prune_running.store(false, .release);
         if (self.shutdown_state.load(.acquire) != .running) return;
         if (self.upstream_pool) |up| {
             _ = up.pruneIdle();
         }
     }
 
+    fn timerPruneUpstreams(ctx: ?*anyopaque) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
+        if (self.shutdown_state.load(.acquire) != .running) return;
+        if (self.prune_running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
+        if (self.shutdown_state.load(.seq_cst) != .running) {
+            self.prune_running.store(false, .release);
+            return;
+        }
+        if (self.ensureMaintenancePool()) |mp| {
+            mp.submit(runPruneUpstreamsTask, @ptrCast(self)) catch {
+                self.prune_running.store(false, .release);
+            };
+        } else {
+            self.prune_running.store(false, .release);
+        }
+    }
+
+    fn runProbeHealthTask(ctx: *anyopaque) void {
+        const self: *PolarApp = @ptrCast(@alignCast(ctx));
+        defer self.probe_running.store(false, .release);
+        if (self.shutdown_state.load(.acquire) != .running) return;
+        self.probeUpstreamHealth();
+    }
+
     fn timerProbeHealth(ctx: ?*anyopaque) void {
         const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
         if (self.shutdown_state.load(.acquire) != .running) return;
-        self.probeUpstreamHealth();
+        if (self.probe_running.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
+        if (self.shutdown_state.load(.seq_cst) != .running) {
+            self.probe_running.store(false, .release);
+            return;
+        }
+        if (self.ensureMaintenancePool()) |mp| {
+            mp.submit(runProbeHealthTask, @ptrCast(self)) catch {
+                self.probe_running.store(false, .release);
+            };
+        } else {
+            self.probe_running.store(false, .release);
+        }
     }
 
     /// Register periodic background maintenance timers on WorkerPool.loop when --worker-threads > 0.
@@ -2380,13 +2984,18 @@ pub const PolarApp = struct {
         const w = self.workers orelse return;
         if (self.maintenance_timer_count > 0) return;
 
-        if (self.active_log_file_path != null) {
+        if (self.active_log_file_path != null or self.result_log_fd != null) {
             if (w.loop.addPeriodic(1000, timerCheckLogRotation, self)) |id| {
                 self.recordMaintenanceTimer(id);
             } else |_| {}
         }
 
-        const cleanup_interval_ms: u64 = @as(u64, self.options.cleanup_interval) * 1000;
+        const cleanup_interval_ms: u64 = if (self.options.cleanup_interval > 0)
+            @as(u64, self.options.cleanup_interval) * 1000
+        else if (self.options.cache_db != null)
+            60_000
+        else
+            0;
         if (cleanup_interval_ms > 0 and self.dns_cache != null) {
             if (w.loop.addPeriodic(cleanup_interval_ms, timerCacheCleanup, self)) |id| {
                 self.recordMaintenanceTimer(id);
@@ -2438,7 +3047,12 @@ pub const PolarApp = struct {
         }
         defer if (worker_timers_active) self.stopMaintenanceTimers();
 
-        const cleanup_interval_ms: i64 = @as(i64, @intCast(self.options.cleanup_interval)) * 1000;
+        const cleanup_interval_ms: i64 = if (self.options.cleanup_interval > 0)
+            @as(i64, @intCast(self.options.cleanup_interval)) * 1000
+        else if (self.options.cache_db != null)
+            60_000
+        else
+            0;
         var last_cleanup_ms: i64 = timer.nowMs();
         var last_tcp_prune_ms: i64 = timer.nowMs();
         const tcp_prune_interval_ms: i64 = 2000;
@@ -2468,27 +3082,24 @@ pub const PolarApp = struct {
                 const now_ms = timer.nowMs();
 
                 // Periodic log file size rotation
-                if (self.active_log_file_path != null and now_ms >= last_log_check_ms + 1000) {
+                if ((self.active_log_file_path != null or self.result_log_fd != null) and now_ms >= last_log_check_ms + 1000) {
                     last_log_check_ms = now_ms;
                     self.checkLogRotation();
                 }
 
-                // Periodic cache cleanup + DB persistence
+                // Periodic cache cleanup + DB persistence (dispatched off main loop)
                 if (cleanup_interval_ms > 0 and self.dns_cache != null) {
                     if (now_ms >= last_cleanup_ms + cleanup_interval_ms) {
                         last_cleanup_ms = now_ms;
-                        _ = self.dns_cache.?.cleanup();
-                        if (self.options.cache_db) |db_path| {
-                            self.dns_cache.?.saveToDb(db_path) catch {};
-                        }
+                        timerCacheCleanup(self);
                     }
                 }
 
-                // Periodically prune idle TCP/TLS/QUIC connections in upstream pool
-                if (self.upstream_pool) |up| {
+                // Periodically prune idle TCP/TLS/QUIC connections in upstream pool (dispatched off main loop)
+                if (self.upstream_pool != null) {
                     if (now_ms >= last_tcp_prune_ms + tcp_prune_interval_ms) {
                         last_tcp_prune_ms = now_ms;
-                        _ = up.pruneIdle();
+                        timerPruneUpstreams(self);
                     }
                 }
 
@@ -2496,7 +3107,7 @@ pub const PolarApp = struct {
                 if (probe_interval_ms > 0 and self.hasMultipleUpstreams()) {
                     if (now_ms >= last_probe_ms + probe_interval_ms) {
                         last_probe_ms = now_ms;
-                        self.probeUpstreamHealth();
+                        timerProbeHealth(self);
                     }
                 }
             }
@@ -2513,17 +3124,24 @@ pub const PolarApp = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    // Disable Transparent Huge Pages (PR_SET_THP_DISABLE = 41) on Linux to prevent RSS bloat
+    _ = os_compat.linux.prctl(41, 1, 0, 0, 0);
+
     const allocator = init.gpa;
 
-    // Collect command line arguments
+    // Collect command line arguments (cross-platform via iterateAllocator)
     var args_list = std.ArrayListUnmanaged([]const u8).empty;
-    defer args_list.deinit(allocator);
+    defer {
+        for (args_list.items) |a| allocator.free(a);
+        args_list.deinit(allocator);
+    }
 
-    var it = init.minimal.args.iterate();
+    var it = try init.minimal.args.iterateAllocator(allocator);
+    defer it.deinit();
     // Skip binary path
     _ = it.next();
     while (it.next()) |arg| {
-        try args_list.append(allocator, arg);
+        try args_list.append(allocator, try allocator.dupe(u8, arg));
     }
 
     // Parse options
@@ -2539,31 +3157,39 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (options.version_requested) {
-        _ = std.posix.system.write(std.posix.STDOUT_FILENO, "PolarDNS ", 9);
-        _ = std.posix.system.write(std.posix.STDOUT_FILENO, build_info.VERSION.ptr, build_info.VERSION.len);
-        _ = std.posix.system.write(std.posix.STDOUT_FILENO, "\n", 1);
+        _ = os_compat.posix.system.write(os_compat.posix.STDOUT_FILENO, "PolarDNS ", 9);
+        _ = os_compat.posix.system.write(os_compat.posix.STDOUT_FILENO, build_info.VERSION.ptr, build_info.VERSION.len);
+        _ = os_compat.posix.system.write(os_compat.posix.STDOUT_FILENO, "\n", 1);
         return;
     }
 
     std.debug.print("PolarDNS {s}\nStarting DNS proxy...\n", .{build_info.VERSION});
 
-    // Configure POSIX signal handlers
-    var sa: std.posix.Sigaction = .{
-        .handler = .{ .handler = signalHandler },
-        .mask = std.mem.zeroes(std.posix.sigset_t),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.INT, &sa, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
-    std.posix.sigaction(std.posix.SIG.HUP, &sa, null);
+    // Configure OS signal handlers
+    if (os_compat.is_windows) {
+        const WinSig = struct {
+            extern "c" fn signal(sig: c_int, func: *const fn (c_int) callconv(.c) void) ?*anyopaque;
+        };
+        _ = WinSig.signal(2, winSignalHandler); // SIGINT
+        _ = WinSig.signal(15, winSignalHandler); // SIGTERM
+    } else {
+        var sa: std.posix.Sigaction = .{
+            .handler = .{ .handler = posixSignalHandler },
+            .mask = std.mem.zeroes(std.posix.sigset_t),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+        std.posix.sigaction(std.posix.SIG.HUP, &sa, null);
 
-    // Ignore SIGPIPE
-    var sa_ign: std.posix.Sigaction = .{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.mem.zeroes(std.posix.sigset_t),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.PIPE, &sa_ign, null);
+        // Ignore SIGPIPE
+        var sa_ign: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.mem.zeroes(std.posix.sigset_t),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &sa_ign, null);
+    }
 
     // Fail fast BEFORE PolarApp.init so disabled TLS/QUIC features exit cleanly with zero leaks
     PolarApp.validateCompileTimeOptions(options) catch {
@@ -3234,8 +3860,8 @@ test "PolarApp: chnlist_first (-M) reverses chnlist vs gfwlist priority" {
 
 test "PolarApp: resolveQueryUpstream skips caching SERVFAIL and normalizes TTL with nodata_ttl" {
     const allocator = std.testing.allocator;
-    const posix = std.posix;
-    const linux = std.os.linux;
+    const posix = os_compat.posix;
+    const linux = os_compat.linux;
 
     const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
     const sock_signed: isize = @bitCast(sock_rc);
@@ -3324,4 +3950,501 @@ test "PolarApp: resolveQueryUpstream skips caching SERVFAIL and normalizes TTL w
     try std.testing.expectEqual(@as(u8, 0), r2[3] & 0x0f);
     try std.testing.expectEqual(@as(u32, 60), dns.parser.getMinTtl(r2[0..l2.?]));
     try std.testing.expect(app.dns_cache.?.getCopy("ttlcheck.example:1", &probe_buf) != null);
+}
+
+test "PolarApp: cache key normalization, 0x20 case restoration, DO/ECS isolation, and positive TTL=0" {
+    const allocator = std.testing.allocator;
+    const posix = os_compat.posix;
+    const linux = os_compat.linux;
+
+    // 1. Test formatCacheKey for 0x20 lowercasing, DO bit, and ECS isolation
+    var q_lower_buf: [64]u8 = undefined;
+    const q_lower = dns.builder.buildQuery("example.com", dns.TYPE_A, 0x1001, &q_lower_buf).?;
+    var q_mixed_buf: [64]u8 = undefined;
+    const q_mixed = dns.builder.buildQuery("ExAmPlE.cOm", dns.TYPE_A, 0x1002, &q_mixed_buf).?;
+
+    var k1_buf: [512]u8 = undefined;
+    var k2_buf: [512]u8 = undefined;
+    const k_lower = PolarApp.formatCacheKey(q_lower, "example.com", dns.TYPE_A, &k1_buf).?;
+    const k_mixed = PolarApp.formatCacheKey(q_mixed, "ExAmPlE.cOm", dns.TYPE_A, &k2_buf).?;
+    try std.testing.expectEqualStrings("example.com:1", k_lower);
+    try std.testing.expectEqualStrings(k_lower, k_mixed);
+
+    // Fail closed on NoSpaceLeft instead of truncating to bare qname
+    var tiny_key_buf: [8]u8 = undefined;
+    try std.testing.expect(PolarApp.formatCacheKey(q_lower, "example.com", dns.TYPE_A, &tiny_key_buf) == null);
+
+    // Target tag isolation
+    var k_proxy_buf: [512]u8 = undefined;
+    const k_proxy = PolarApp.formatCacheKeyWithTag(q_lower, "example.com", dns.TYPE_A, Tag.Proxy, &k_proxy_buf).?;
+    try std.testing.expectEqualStrings("example.com:1:t1", k_proxy);
+    try std.testing.expect(!std.mem.eql(u8, k_lower, k_proxy));
+
+    // Query with OPT DO=0 (ARCOUNT=1, OPT TTL=0) must differ from non-EDNS0
+    var q_do0: [128]u8 = undefined;
+    @memcpy(q_do0[0..q_lower.len], q_lower);
+    q_do0[11] = 1; // ARCOUNT=1
+    const opt_start = q_lower.len;
+    q_do0[opt_start] = 0x00; // root
+    std.mem.writeInt(u16, q_do0[opt_start + 1 ..][0..2], dns.TYPE_OPT, .big);
+    std.mem.writeInt(u16, q_do0[opt_start + 3 ..][0..2], 1232, .big);
+    std.mem.writeInt(u32, q_do0[opt_start + 5 ..][0..4], 0x0000_0000, .big); // DO=0
+    std.mem.writeInt(u16, q_do0[opt_start + 9 ..][0..2], 0, .big); // RDLEN=0
+    const q_do0_slice = q_do0[0 .. opt_start + 11];
+    var k_do0_buf: [512]u8 = undefined;
+    const k_do0 = PolarApp.formatCacheKey(q_do0_slice, "example.com", dns.TYPE_A, &k_do0_buf).?;
+    try std.testing.expectEqualStrings("example.com:1:do0", k_do0);
+    try std.testing.expect(!std.mem.eql(u8, k_do0, k_lower));
+
+    // Query with OPT DO=1 (ARCOUNT=1, OPT TTL=0x00008000)
+    var q_do1: [128]u8 = undefined;
+    @memcpy(q_do1[0..q_lower.len], q_lower);
+    q_do1[11] = 1; // ARCOUNT=1
+    q_do1[opt_start] = 0x00; // root
+    std.mem.writeInt(u16, q_do1[opt_start + 1 ..][0..2], dns.TYPE_OPT, .big);
+    std.mem.writeInt(u16, q_do1[opt_start + 3 ..][0..2], 1232, .big);
+    std.mem.writeInt(u32, q_do1[opt_start + 5 ..][0..4], 0x0000_8000, .big); // DO=1
+    std.mem.writeInt(u16, q_do1[opt_start + 9 ..][0..2], 0, .big); // RDLEN=0
+    const q_do1_slice = q_do1[0 .. opt_start + 11];
+
+    var k_do1_buf: [512]u8 = undefined;
+    const k_do1 = PolarApp.formatCacheKey(q_do1_slice, "ExAmPlE.cOm", dns.TYPE_A, &k_do1_buf).?;
+    try std.testing.expectEqualStrings("example.com:1:do1", k_do1);
+
+    // Queries with distinct ECS subnets produce distinct cache keys
+    var q_ecs1: [128]u8 = undefined;
+    @memcpy(q_ecs1[0..q_lower.len], q_lower);
+    q_ecs1[11] = 1;
+    q_ecs1[opt_start] = 0x00;
+    std.mem.writeInt(u16, q_ecs1[opt_start + 1 ..][0..2], dns.TYPE_OPT, .big);
+    std.mem.writeInt(u16, q_ecs1[opt_start + 3 ..][0..2], 1232, .big);
+    std.mem.writeInt(u32, q_ecs1[opt_start + 5 ..][0..4], 0x0000_0000, .big); // DO=0
+    std.mem.writeInt(u16, q_ecs1[opt_start + 9 ..][0..2], 11, .big); // RDLEN=11
+    std.mem.writeInt(u16, q_ecs1[opt_start + 11 ..][0..2], 8, .big); // Option ECS
+    std.mem.writeInt(u16, q_ecs1[opt_start + 13 ..][0..2], 7, .big); // OptLen=7
+    std.mem.writeInt(u16, q_ecs1[opt_start + 15 ..][0..2], 1, .big); // Family IPv4
+    q_ecs1[opt_start + 17] = 24; // source prefix
+    q_ecs1[opt_start + 18] = 0; // scope prefix
+    q_ecs1[opt_start + 19] = 192;
+    q_ecs1[opt_start + 20] = 0;
+    q_ecs1[opt_start + 21] = 2;
+    const q_ecs1_slice = q_ecs1[0 .. opt_start + 22];
+
+    var q_ecs2: [128]u8 = undefined;
+    @memcpy(q_ecs2[0..q_ecs1_slice.len], q_ecs1_slice);
+    q_ecs2[opt_start + 19] = 198;
+    q_ecs2[opt_start + 20] = 51;
+    q_ecs2[opt_start + 21] = 100;
+    const q_ecs2_slice = q_ecs2[0..q_ecs1_slice.len];
+
+    var k_ecs1_buf: [512]u8 = undefined;
+    var k_ecs2_buf: [512]u8 = undefined;
+    const k_ecs1 = PolarApp.formatCacheKey(q_ecs1_slice, "example.com", dns.TYPE_A, &k_ecs1_buf).?;
+    const k_ecs2 = PolarApp.formatCacheKey(q_ecs2_slice, "example.com", dns.TYPE_A, &k_ecs2_buf).?;
+    try std.testing.expect(!std.mem.eql(u8, k_ecs1, k_ecs2));
+    try std.testing.expect(!std.mem.eql(u8, k_ecs1, k_lower));
+
+    // ECS canonical zero-padding: 192.0.0.0/24 with 1-byte address equals 3-byte 192.0.0/24
+    var q_ecs_short: [128]u8 = undefined;
+    @memcpy(q_ecs_short[0..q_lower.len], q_lower);
+    q_ecs_short[11] = 1;
+    q_ecs_short[opt_start] = 0x00;
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 1 ..][0..2], dns.TYPE_OPT, .big);
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 3 ..][0..2], 1232, .big);
+    std.mem.writeInt(u32, q_ecs_short[opt_start + 5 ..][0..4], 0x0000_0000, .big);
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 9 ..][0..2], 9, .big); // RDLEN=9
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 11 ..][0..2], 8, .big);
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 13 ..][0..2], 5, .big); // OptLen=5 (4 + 1 addr byte)
+    std.mem.writeInt(u16, q_ecs_short[opt_start + 15 ..][0..2], 1, .big);
+    q_ecs_short[opt_start + 17] = 24;
+    q_ecs_short[opt_start + 18] = 0;
+    q_ecs_short[opt_start + 19] = 192;
+    var q_ecs_zero: [128]u8 = undefined;
+    @memcpy(q_ecs_zero[0..q_ecs1_slice.len], q_ecs1_slice);
+    q_ecs_zero[opt_start + 21] = 0; // 192.0.0/24
+    var k_short_buf: [512]u8 = undefined;
+    var k_zero_buf: [512]u8 = undefined;
+    const k_short = PolarApp.formatCacheKey(q_ecs_short[0 .. opt_start + 20], "example.com", dns.TYPE_A, &k_short_buf).?;
+    const k_zero = PolarApp.formatCacheKey(q_ecs_zero[0..q_ecs1_slice.len], "example.com", dns.TYPE_A, &k_zero_buf).?;
+    try std.testing.expectEqualStrings(k_zero, k_short);
+
+    // 2. Test 0x20 cache hit + case restoration, and positive TTL=0 vs bare NODATA caching
+    const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    const sock_signed: isize = @bitCast(sock_rc);
+    try std.testing.expect(sock_signed >= 0);
+    const fd: posix.fd_t = @intCast(sock_signed);
+    defer _ = linux.close(fd);
+
+    var bind_sa = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(usize, 0), linux.bind(fd, @ptrCast(&bind_sa), @sizeOf(posix.sockaddr.in)));
+    var sa_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(usize, 0), linux.getsockname(fd, @ptrCast(&bind_sa), &sa_len));
+    const port = std.mem.bigToNative(u16, bind_sa.port);
+
+    const ServerCtx = struct {
+        fd: posix.fd_t,
+        fn serve(ctx: *@This()) void {
+            var qbuf: [512]u8 = undefined;
+            var client_sa: posix.sockaddr.in = undefined;
+            var client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+
+            // Request 1: positive answer with TTL=0 -> must NOT be cached
+            const n1 = linux.recvfrom(ctx.fd, &qbuf, qbuf.len, 0, @ptrCast(&client_sa), &client_len);
+            const s1: isize = @bitCast(n1);
+            if (s1 >= 12) {
+                const len1: usize = @intCast(s1);
+                var rbuf: [512]u8 = undefined;
+                const ips = [_]dns.parser.IpAddr{.{ .v4 = [4]u8{ 1, 2, 3, 4 } }};
+                if (dns.builder.buildHostsReply(qbuf[0..len1], &ips, 0, &rbuf)) |ok| {
+                    _ = linux.sendto(ctx.fd, ok.ptr, ok.len, 0, @ptrCast(&client_sa), client_len);
+                }
+            }
+
+            // Request 2: bare NODATA (ANCOUNT=0, NSCOUNT=0) -> MUST be cached with nodata_ttl
+            client_len = @sizeOf(posix.sockaddr.in);
+            const n2 = linux.recvfrom(ctx.fd, &qbuf, qbuf.len, 0, @ptrCast(&client_sa), &client_len);
+            const s2: isize = @bitCast(n2);
+            if (s2 >= 12) {
+                const len2: usize = @intCast(s2);
+                var rbuf: [512]u8 = undefined;
+                if (dns.builder.buildEmptyReply(qbuf[0..len2], &rbuf)) |empty| {
+                    _ = linux.sendto(ctx.fd, empty.ptr, empty.len, 0, @ptrCast(&client_sa), client_len);
+                }
+            }
+        }
+    };
+
+    var srv_ctx = ServerCtx{ .fd = fd };
+    const srv_thread = try std.Thread.spawn(.{}, ServerCtx.serve, .{&srv_ctx});
+    defer srv_thread.join();
+
+    var upstream_arg_buf: [64]u8 = undefined;
+    const upstream_arg = try std.fmt.bufPrint(&upstream_arg_buf, "127.0.0.1:{d}", .{port});
+    const args = [_][]const u8{
+        "-c",
+        upstream_arg,
+        "--cache",
+        "100",
+        "--cache-nodata-ttl",
+        "45",
+    };
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    // Positive answer with TTL=0 is NOT cached
+    var pos_q_buf: [64]u8 = undefined;
+    const pos_q = dns.builder.buildQuery("ZeroTtl.Test", dns.TYPE_A, 0x3311, &pos_q_buf).?;
+    var r_pos: [4096]u8 = undefined;
+    const l_pos = app.processQuery(pos_q, true, &r_pos);
+    try std.testing.expect(l_pos != null);
+    var probe_buf: [4096]u8 = undefined;
+    try std.testing.expect(app.dns_cache.?.getCopy("zerottl.test:1", &probe_buf) == null);
+
+    // Bare NODATA is cached under lowercase key
+    var nd_q_buf: [64]u8 = undefined;
+    const nd_q = dns.builder.buildQuery("nodata.test", dns.TYPE_AAAA, 0x3322, &nd_q_buf).?;
+    var r_nd: [4096]u8 = undefined;
+    const l_nd = app.processQuery(nd_q, true, &r_nd);
+    try std.testing.expect(l_nd != null);
+    try std.testing.expect(app.dns_cache.?.getCopy("nodata.test:28", &probe_buf) != null);
+
+    // Mixed-case cache hit restores 0x20 Question QNAME casing
+    var cache_resp_buf: [128]u8 = undefined;
+    const ips = [_]dns.parser.IpAddr{.{ .v4 = [4]u8{ 9, 9, 9, 9 } }};
+    const cache_resp = dns.builder.buildHostsReply(q_lower, &ips, 300, &cache_resp_buf).?;
+    try app.dns_cache.?.insert("example.com:1", cache_resp, 300);
+
+    var r_mixed: [4096]u8 = undefined;
+    const l_mixed = app.processQuery(q_mixed, true, &r_mixed);
+    try std.testing.expect(l_mixed != null);
+    var q_out_buf: [256]u8 = undefined;
+    const q_out = dns.parser.parseQuestion(r_mixed[0..l_mixed.?], &q_out_buf).?;
+    try std.testing.expectEqualStrings("ExAmPlE.cOm", q_out.qname);
+}
+
+test "PolarApp: hasMultipleUpstreams and probeUpstreamHealth include multiple fallback upstreams with distinct TXIDs" {
+    const allocator = std.testing.allocator;
+    const posix = os_compat.posix;
+    const linux = os_compat.linux;
+
+    const bindSock = struct {
+        fn open() !struct { fd: posix.fd_t, port: u16 } {
+            const rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+            const signed: isize = @bitCast(rc);
+            try std.testing.expect(signed >= 0);
+            const fd: posix.fd_t = @intCast(signed);
+            errdefer _ = linux.close(fd);
+
+            var sa = posix.sockaddr.in{
+                .family = posix.AF.INET,
+                .port = 0,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            try std.testing.expectEqual(@as(usize, 0), linux.bind(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)));
+            var sa_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+            try std.testing.expectEqual(@as(usize, 0), linux.getsockname(fd, @ptrCast(&sa), &sa_len));
+            return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
+        }
+    }.open;
+
+    const s1 = try bindSock();
+    defer _ = linux.close(s1.fd);
+    const s2 = try bindSock();
+    defer _ = linux.close(s2.fd);
+
+    const ProbeResponder = struct {
+        fd: posix.fd_t,
+        txid: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+
+        fn serve(ctx: *@This()) void {
+            var pfd = [_]linux.pollfd{.{ .fd = ctx.fd, .events = linux.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, 1000);
+            const psigned: isize = @bitCast(prc);
+            if (psigned <= 0) return;
+
+            var qbuf: [256]u8 = undefined;
+            var client_sa: posix.sockaddr.in = undefined;
+            var client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+            const n = linux.recvfrom(ctx.fd, &qbuf, qbuf.len, 0, @ptrCast(&client_sa), &client_len);
+            const s: isize = @bitCast(n);
+            if (s >= 12) {
+                const len: usize = @intCast(s);
+                ctx.txid.store(std.mem.readInt(u16, qbuf[0..2], .big), .release);
+                var rbuf: [256]u8 = undefined;
+                if (dns.builder.buildEmptyReply(qbuf[0..len], &rbuf)) |ok| {
+                    _ = linux.sendto(ctx.fd, ok.ptr, ok.len, 0, @ptrCast(&client_sa), client_len);
+                }
+            }
+        }
+    };
+
+    var r1 = ProbeResponder{ .fd = s1.fd };
+    var r2 = ProbeResponder{ .fd = s2.fd };
+    const t1 = try std.Thread.spawn(.{}, ProbeResponder.serve, .{&r1});
+    const t2 = try std.Thread.spawn(.{}, ProbeResponder.serve, .{&r2});
+
+    var up1_buf: [32]u8 = undefined;
+    var up2_buf: [32]u8 = undefined;
+    var fb_buf: [64]u8 = undefined;
+    const up1 = try std.fmt.bufPrint(&up1_buf, "127.0.0.1:{d}", .{s1.port});
+    const up2 = try std.fmt.bufPrint(&up2_buf, "127.0.0.1:{d}", .{s2.port});
+    const fb = try std.fmt.bufPrint(&fb_buf, "{s},{s}", .{ up1, up2 });
+
+    const args = [_][]const u8{
+        "-c",
+        up1,
+        "-t",
+        up1,
+        "--fallback-dns",
+        fb,
+        "--rtt-probe-timeout-ms",
+        "500",
+    };
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    var key_buf: [64]u8 = undefined;
+    const u2_key = try app.upstream_pool.?.fallback_upstreams.items[1].format(&key_buf);
+    try app.upstream_pool.?.rtt_tracker.recordFailure(u2_key);
+    try std.testing.expect(app.upstream_pool.?.rtt_tracker.getRtt(u2_key) >= 1000);
+
+    try std.testing.expect(app.hasMultipleUpstreams());
+    app.probeUpstreamHealth();
+
+    t1.join();
+    t2.join();
+
+    const id1 = r1.txid.load(.acquire);
+    const id2 = r2.txid.load(.acquire);
+    try std.testing.expect(id1 != std.math.maxInt(u32));
+    try std.testing.expect(id2 != std.math.maxInt(u32));
+    try std.testing.expect(id1 != id2);
+    try std.testing.expect(app.upstream_pool.?.rtt_tracker.getRtt(u2_key) < 1000);
+}
+
+test "PolarApp: triggerBackgroundPrefetch uses lazy TaskWorkerPool and drains cleanly on deinit" {
+    const allocator = std.testing.allocator;
+    const posix = os_compat.posix;
+    const linux = os_compat.linux;
+
+    const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    const sock_signed: isize = @bitCast(sock_rc);
+    try std.testing.expect(sock_signed >= 0);
+    const fd: posix.fd_t = @intCast(sock_signed);
+    defer _ = linux.close(fd);
+
+    var bind_sa = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(usize, 0), linux.bind(fd, @ptrCast(&bind_sa), @sizeOf(posix.sockaddr.in)));
+    var sa_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(usize, 0), linux.getsockname(fd, @ptrCast(&bind_sa), &sa_len));
+    const port = std.mem.bigToNative(u16, bind_sa.port);
+
+    const ServerCtx = struct {
+        fd: posix.fd_t,
+        fn serve(ctx: *@This()) void {
+            var pfd = [_]linux.pollfd{.{ .fd = ctx.fd, .events = linux.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, 2000);
+            const psigned: isize = @bitCast(prc);
+            if (psigned <= 0) return;
+
+            var qbuf: [512]u8 = undefined;
+            var client_sa: posix.sockaddr.in = undefined;
+            var client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+            const n = linux.recvfrom(ctx.fd, &qbuf, qbuf.len, 0, @ptrCast(&client_sa), &client_len);
+            const s: isize = @bitCast(n);
+            if (s >= 12) {
+                const len: usize = @intCast(s);
+                var rbuf: [512]u8 = undefined;
+                const ips = [_]dns.parser.IpAddr{.{ .v4 = [4]u8{ 203, 0, 113, 10 } }};
+                if (dns.builder.buildHostsReply(qbuf[0..len], &ips, 120, &rbuf)) |ok| {
+                    _ = linux.sendto(ctx.fd, ok.ptr, ok.len, 0, @ptrCast(&client_sa), client_len);
+                }
+            }
+        }
+    };
+
+    var srv_ctx = ServerCtx{ .fd = fd };
+    const srv_thread = try std.Thread.spawn(.{}, ServerCtx.serve, .{&srv_ctx});
+    defer srv_thread.join();
+
+    var upstream_arg_buf: [64]u8 = undefined;
+    const upstream_arg = try std.fmt.bufPrint(&upstream_arg_buf, "127.0.0.1:{d}", .{port});
+    const args = [_][]const u8{
+        "-c",
+        upstream_arg,
+        "--cache",
+        "100",
+        "--max-background-refreshes",
+        "2",
+    };
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    try std.testing.expect(app.prefetch_pool == null);
+
+    var q_buf: [64]u8 = undefined;
+    const q = dns.builder.buildQuery("prefetch.test", dns.TYPE_A, 0x2244, &q_buf).?;
+    app.triggerBackgroundPrefetch(q, "prefetch.test", dns.TYPE_A, Tag.Direct, RequestId.new());
+
+    try std.testing.expect(app.prefetch_pool != null);
+
+    var tries: usize = 0;
+    while (app.active_refreshes.load(.acquire) > 0 and tries < 200) : (tries += 1) {
+        event_loop.sleepMs(10);
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.active_refreshes.load(.acquire));
+
+    var probe_buf: [4096]u8 = undefined;
+    try std.testing.expect(app.dns_cache.?.getCopy("prefetch.test:1", &probe_buf) != null);
+}
+
+test "PolarApp: SOA TTL=0 negative caching updates wire TTL, and hot-reload invalidates cache" {
+    const allocator = std.testing.allocator;
+    const posix = os_compat.posix;
+    const linux = os_compat.linux;
+
+    const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    const sock_signed: isize = @bitCast(sock_rc);
+    try std.testing.expect(sock_signed >= 0);
+    const fd: posix.fd_t = @intCast(sock_signed);
+    defer _ = linux.close(fd);
+
+    var bind_sa = posix.sockaddr.in{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(usize, 0), linux.bind(fd, @ptrCast(&bind_sa), @sizeOf(posix.sockaddr.in)));
+    var sa_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(usize, 0), linux.getsockname(fd, @ptrCast(&bind_sa), &sa_len));
+    const port = std.mem.bigToNative(u16, bind_sa.port);
+
+    const ServerCtx = struct {
+        fd: posix.fd_t,
+        fn serve(ctx: *@This()) void {
+            var qbuf: [512]u8 = undefined;
+            var client_sa: posix.sockaddr.in = undefined;
+            var client_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+
+            const n1 = linux.recvfrom(ctx.fd, &qbuf, qbuf.len, 0, @ptrCast(&client_sa), &client_len);
+            const s1: isize = @bitCast(n1);
+            if (s1 >= 12) {
+                const len1: usize = @intCast(s1);
+                var resp: [256]u8 = undefined;
+                @memcpy(resp[0..len1], qbuf[0..len1]);
+                resp[2] |= 0x80;
+                resp[3] = (resp[3] & 0x50) | 0x83; // NXDOMAIN
+                std.mem.writeInt(u16, resp[6..8], 0, .big); // ANCOUNT=0
+                std.mem.writeInt(u16, resp[8..10], 1, .big); // NSCOUNT=1
+                std.mem.writeInt(u16, resp[10..12], 0, .big);
+                // Minimal SOA RR with header TTL=0 and RDATA MINIMUM=60
+                var pos = len1;
+                resp[pos] = 0; // root owner
+                pos += 1;
+                std.mem.writeInt(u16, resp[pos..][0..2], dns.TYPE_SOA, .big);
+                std.mem.writeInt(u16, resp[pos + 2 ..][0..2], dns.CLASS_IN, .big);
+                std.mem.writeInt(u32, resp[pos + 4 ..][0..4], 0, .big); // SOA RR TTL=0
+                std.mem.writeInt(u16, resp[pos + 8 ..][0..2], 22, .big); // RDLEN=22 (1+1+20)
+                pos += 10;
+                resp[pos] = 0; // MNAME = .
+                resp[pos + 1] = 0; // RNAME = .
+                @memset(resp[pos + 2 .. pos + 18], 0); // serial/refresh/retry/expire
+                std.mem.writeInt(u32, resp[pos + 18 ..][0..4], 60, .big); // SOA MINIMUM=60
+                pos += 22;
+                _ = linux.sendto(ctx.fd, resp[0..pos].ptr, pos, 0, @ptrCast(&client_sa), client_len);
+            }
+        }
+    };
+
+    var srv_ctx = ServerCtx{ .fd = fd };
+    const srv_thread = try std.Thread.spawn(.{}, ServerCtx.serve, .{&srv_ctx});
+    defer srv_thread.join();
+
+    var upstream_arg_buf: [64]u8 = undefined;
+    const upstream_arg = try std.fmt.bufPrint(&upstream_arg_buf, "127.0.0.1:{d}", .{port});
+    const args = [_][]const u8{
+        "-c",
+        upstream_arg,
+        "--cache",
+        "100",
+        "--cache-nodata-ttl",
+        "45",
+    };
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    var q_buf: [64]u8 = undefined;
+    const q = dns.builder.buildQuery("soa0.example", dns.TYPE_A, 0x4411, &q_buf).?;
+    var reply: [512]u8 = undefined;
+    const rlen = app.processQuery(q, true, &reply);
+    try std.testing.expect(rlen != null);
+    // Wire SOA RR header TTL and effective min TTL must be normalized to nodata_ttl=45 (not left at 0)
+    try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, reply[q.len + 5 ..][0..4], .big));
+    try std.testing.expectEqual(@as(u32, 45), dns.parser.getMinTtl(reply[0..rlen.?]));
+
+    var probe_buf: [512]u8 = undefined;
+    try std.testing.expect(app.dns_cache.?.getCopy("soa0.example:1", &probe_buf) != null);
+    // Simulate hot reload callback -> cache cleared
+    PolarApp.onRulesHotReload(@ptrCast(app), false, true);
+    try std.testing.expect(app.dns_cache.?.getCopy("soa0.example:1", &probe_buf) == null);
 }

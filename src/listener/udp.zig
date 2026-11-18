@@ -7,15 +7,63 @@
 //! - Configurable receive and send buffer sizes
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const os_compat = @import("../os_compat.zig");
+const linux = os_compat.linux;
+const posix = os_compat.posix;
 const iface_watcher = @import("../iface_watcher.zig");
 const IpAddr = iface_watcher.IpAddr;
 const SocketAddr = iface_watcher.SocketAddr;
 const utils = @import("../utils.zig");
+const event_loop = @import("../event_loop.zig");
+const timer = @import("../timer.zig");
 
 pub const DNS_MAX_PACKET_SIZE: usize = 4096;
 pub const BATCH_SIZE: usize = 16;
+
+/// Reusable per-server pool of response scratch buffers for worker threads,
+/// keeping 64KB DNS response buffers off small (e.g. 64KB) worker thread stacks.
+pub const RespBufPool = struct {
+    lock: timer.SpinLock = .{},
+    bufs: [16]?[]u8 = @splat(null),
+    count: usize = 0,
+
+    pub fn acquire(self: *RespBufPool, allocator: std.mem.Allocator, size: usize) ?[]u8 {
+        self.lock.lock();
+        if (self.count > 0) {
+            self.count -= 1;
+            const buf = self.bufs[self.count].?;
+            self.bufs[self.count] = null;
+            self.lock.unlock();
+            return buf;
+        }
+        self.lock.unlock();
+        return allocator.alloc(u8, size) catch null;
+    }
+
+    pub fn release(self: *RespBufPool, allocator: std.mem.Allocator, buf: []u8) void {
+        self.lock.lock();
+        if (self.count < self.bufs.len) {
+            self.bufs[self.count] = buf;
+            self.count += 1;
+            self.lock.unlock();
+            return;
+        }
+        self.lock.unlock();
+        allocator.free(buf);
+    }
+
+    pub fn deinit(self: *RespBufPool, allocator: std.mem.Allocator) void {
+        self.lock.lock();
+        for (0..self.count) |i| {
+            if (self.bufs[i]) |buf| {
+                allocator.free(buf);
+                self.bufs[i] = null;
+            }
+        }
+        self.count = 0;
+        self.lock.unlock();
+    }
+};
 
 pub fn toIoIpAddress(addr: SocketAddr) std.Io.net.IpAddress {
     return switch (addr.ip) {
@@ -124,7 +172,7 @@ pub const UdpServer = struct {
             .allocator = allocator,
         };
 
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, workerLoop, .{self});
         return self;
     }
 
@@ -152,7 +200,7 @@ pub const UdpServer = struct {
         ctrl_len: usize,
     ) void {
         if (self.is_wildcard and ctrl_ptr != null and ctrl_len > 0) {
-            var iov = std.posix.iovec_const{
+            var iov = os_compat.posix.iovec_const{
                 .base = payload.ptr,
                 .len = payload.len,
             };
@@ -179,30 +227,34 @@ pub const UdpServer = struct {
     }
 
     fn workerLoop(self: *UdpServer) void {
-        var rx_buffers: [BATCH_SIZE][DNS_MAX_PACKET_SIZE]u8 = undefined;
-        var tx_buffers: [BATCH_SIZE][DNS_MAX_PACKET_SIZE]u8 = undefined;
+        const rx_buffers_opt: ?[][DNS_MAX_PACKET_SIZE]u8 = self.allocator.alloc([DNS_MAX_PACKET_SIZE]u8, BATCH_SIZE) catch null;
+        defer if (rx_buffers_opt) |bufs| self.allocator.free(bufs);
+        var tx_buffer: [DNS_MAX_PACKET_SIZE]u8 = undefined;
         var sockaddrs: [BATCH_SIZE]linux.sockaddr.storage = undefined;
         var ctrl_buffers: [BATCH_SIZE][128]u8 align(@alignOf(usize)) = undefined;
         var iovs: [BATCH_SIZE]posix.iovec = undefined;
         var msgvec: [BATCH_SIZE]linux.mmsghdr = undefined;
 
-        for (0..BATCH_SIZE) |i| {
-            iovs[i] = .{
-                .base = &rx_buffers[i],
-                .len = DNS_MAX_PACKET_SIZE,
-            };
-            msgvec[i].hdr = .{
-                .name = @ptrCast(&sockaddrs[i]),
-                .namelen = @sizeOf(linux.sockaddr.storage),
-                .iov = @ptrCast(&iovs[i]),
-                .iovlen = 1,
-                .control = if (self.is_wildcard) &ctrl_buffers[i] else null,
-                .controllen = if (self.is_wildcard) ctrl_buffers[i].len else 0,
-                .flags = 0,
-            };
-            msgvec[i].len = 0;
+        if (rx_buffers_opt) |rx_buffers| {
+            for (0..BATCH_SIZE) |i| {
+                iovs[i] = .{
+                    .base = &rx_buffers[i],
+                    .len = DNS_MAX_PACKET_SIZE,
+                };
+                msgvec[i].hdr = .{
+                    .name = @ptrCast(&sockaddrs[i]),
+                    .namelen = @sizeOf(linux.sockaddr.storage),
+                    .iov = @ptrCast(&iovs[i]),
+                    .iovlen = 1,
+                    .control = if (self.is_wildcard) &ctrl_buffers[i] else null,
+                    .controllen = if (self.is_wildcard) ctrl_buffers[i].len else 0,
+                    .flags = 0,
+                };
+                msgvec[i].len = 0;
+            }
         }
 
+        var no_recvmmsg = (rx_buffers_opt == null);
         while (self.running.load(.acquire)) {
             var pfds = [2]linux.pollfd{
                 .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
@@ -210,14 +262,21 @@ pub const UdpServer = struct {
             };
 
             const poll_rc = linux.poll(&pfds, 2, 500);
-            if (poll_rc <= 0) continue;
+            if (linux.errno(poll_rc) != .SUCCESS or poll_rc == 0) continue;
             if ((pfds[1].revents & linux.POLL.IN) != 0) break;
             if ((pfds[0].revents & linux.POLL.IN) == 0) continue;
+
+            if (no_recvmmsg) {
+                self.fallbackSingleRecv();
+                continue;
+            }
+            const rx_buffers = rx_buffers_opt.?;
 
             const count_raw = linux.recvmmsg(self.fd, &msgvec, BATCH_SIZE, linux.MSG.DONTWAIT, null);
             const recvmmsg_err = linux.errno(count_raw);
             if (recvmmsg_err == .AGAIN or recvmmsg_err == .INTR) continue;
             if (recvmmsg_err == .NOSYS) {
+                no_recvmmsg = true;
                 self.fallbackSingleRecv();
                 continue;
             }
@@ -235,10 +294,10 @@ pub const UdpServer = struct {
                     const client_addr = parseSockAddrStorage(&sockaddrs[i]);
                     const query_slice = rx_buffers[i][0..pkt_len];
 
-                    if (self.handler(self.handler_ctx, query_slice, client_addr, true, &tx_buffers[i])) |resp_len| {
+                    if (self.handler(self.handler_ctx, query_slice, client_addr, true, &tx_buffer)) |resp_len| {
                         if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
                             self.sendReply(
-                                tx_buffers[i][0..resp_len],
+                                tx_buffer[0..resp_len],
                                 &sockaddrs[i],
                                 msgvec[i].hdr.namelen,
                                 if (self.is_wildcard and recv_ctrl_len > 0) &ctrl_buffers[i] else null,

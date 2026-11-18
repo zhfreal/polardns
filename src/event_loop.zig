@@ -1,8 +1,25 @@
 //! Non-blocking Linux epoll reactor and worker thread loop for PolarDNS.
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const timer = @import("timer.zig");
-const linux = std.os.linux;
+const linux = os_compat.linux;
+
+pub const MIN_STACK_SIZE: usize = 256 * 1024;
+
+var configured_worker_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+var configured_stack_size: std.atomic.Value(usize) = std.atomic.Value(usize).init(512 * 1024);
+
+pub fn setRuntimeConfig(worker_threads: ?usize, stack_size: usize) void {
+    configured_worker_threads.store(worker_threads orelse 0, .release);
+    const effective = if (stack_size > 0) @max(stack_size, MIN_STACK_SIZE) else 512 * 1024;
+    configured_stack_size.store(effective, .release);
+}
+
+pub fn getDefaultStackSize() usize {
+    const sz = configured_stack_size.load(.acquire);
+    return if (sz > 0) @max(sz, MIN_STACK_SIZE) else 512 * 1024;
+}
 
 pub const EPOLLIN: u32 = linux.EPOLL.IN;
 pub const EPOLLOUT: u32 = linux.EPOLL.OUT;
@@ -23,9 +40,10 @@ pub const HandlerRegistration = struct {
 
 /// High-performance non-blocking Linux epoll reactor.
 pub const EventLoop = struct {
-    epoll_fd: std.posix.system.fd_t,
-    wakeup_fd: std.posix.system.fd_t,
-    handlers: std.AutoHashMap(std.posix.system.fd_t, HandlerRegistration),
+    epoll_fd: os_compat.posix.system.fd_t,
+    wakeup_fd: os_compat.posix.system.fd_t,
+    stop_fd: os_compat.posix.system.fd_t,
+    handlers: std.AutoHashMap(os_compat.posix.system.fd_t, HandlerRegistration),
     timers: timer.TimerHeap,
     lock: timer.SpinLock,
     allocator: std.mem.Allocator,
@@ -33,13 +51,18 @@ pub const EventLoop = struct {
     pub fn init(allocator: std.mem.Allocator) !*EventLoop {
         const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         if (linux.errno(ep_rc) != .SUCCESS) return error.EpollCreateFailed;
-        const epoll_fd: std.posix.system.fd_t = @intCast(ep_rc);
-        errdefer _ = std.posix.system.close(epoll_fd);
+        const epoll_fd: os_compat.posix.system.fd_t = @intCast(ep_rc);
+        errdefer _ = os_compat.posix.system.close(epoll_fd);
 
         const w_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (linux.errno(w_rc) != .SUCCESS) return error.EventFdCreateFailed;
-        const wakeup_fd: std.posix.system.fd_t = @intCast(w_rc);
-        errdefer _ = std.posix.system.close(wakeup_fd);
+        const wakeup_fd: os_compat.posix.system.fd_t = @intCast(w_rc);
+        errdefer _ = os_compat.posix.system.close(wakeup_fd);
+
+        const s_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(s_rc) != .SUCCESS) return error.EventFdCreateFailed;
+        const stop_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+        errdefer _ = os_compat.posix.system.close(stop_fd);
 
         const self = try allocator.create(EventLoop);
         errdefer allocator.destroy(self);
@@ -47,20 +70,34 @@ pub const EventLoop = struct {
         self.* = .{
             .epoll_fd = epoll_fd,
             .wakeup_fd = wakeup_fd,
-            .handlers = std.AutoHashMap(std.posix.system.fd_t, HandlerRegistration).init(allocator),
+            .stop_fd = stop_fd,
+            .handlers = std.AutoHashMap(os_compat.posix.system.fd_t, HandlerRegistration).init(allocator),
             .timers = timer.TimerHeap.init(allocator),
             .lock = .{},
             .allocator = allocator,
         };
+        errdefer {
+            self.handlers.deinit();
+            self.timers.deinit();
+        }
 
-        // Register internal wakeup_fd for EPOLLIN
+        // Register internal wakeup_fd for EPOLLIN (edge-triggered, drained)
         var ev = linux.epoll_event{
             .events = linux.EPOLL.IN | linux.EPOLL.ET,
             .data = .{ .fd = wakeup_fd },
         };
         const ctl_rc = linux.epoll_ctl(epoll_fd, linux.EPOLL.CTL_ADD, wakeup_fd, &ev);
         if (linux.errno(ctl_rc) != .SUCCESS) {
-            self.deinit();
+            return error.EpollCtlFailed;
+        }
+
+        // Register dedicated non-drained stop_fd (level-triggered) so ALL WorkerPool threads wake on stop
+        var stop_ev = linux.epoll_event{
+            .events = linux.EPOLL.IN,
+            .data = .{ .fd = stop_fd },
+        };
+        const stop_ctl_rc = linux.epoll_ctl(epoll_fd, linux.EPOLL.CTL_ADD, stop_fd, &stop_ev);
+        if (linux.errno(stop_ctl_rc) != .SUCCESS) {
             return error.EpollCtlFailed;
         }
 
@@ -68,8 +105,9 @@ pub const EventLoop = struct {
     }
 
     pub fn deinit(self: *EventLoop) void {
-        _ = std.posix.system.close(self.wakeup_fd);
-        _ = std.posix.system.close(self.epoll_fd);
+        _ = os_compat.posix.system.close(self.stop_fd);
+        _ = os_compat.posix.system.close(self.wakeup_fd);
+        _ = os_compat.posix.system.close(self.epoll_fd);
 
         self.handlers.deinit();
         self.timers.deinit();
@@ -81,7 +119,7 @@ pub const EventLoop = struct {
     /// Register a file descriptor with the reactor.
     pub fn register(
         self: *EventLoop,
-        fd: std.posix.system.fd_t,
+        fd: os_compat.posix.system.fd_t,
         events: u32,
         handler: EventHandler,
         ctx: ?*anyopaque,
@@ -96,6 +134,7 @@ pub const EventLoop = struct {
 
         const rc = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, fd, &ev);
         if (linux.errno(rc) != .SUCCESS) return error.EpollCtlFailed;
+        errdefer _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
 
         try self.handlers.put(fd, .{
             .handler = handler,
@@ -105,7 +144,7 @@ pub const EventLoop = struct {
     }
 
     /// Modify registered events for a file descriptor.
-    pub fn modify(self: *EventLoop, fd: std.posix.system.fd_t, events: u32) !void {
+    pub fn modify(self: *EventLoop, fd: os_compat.posix.system.fd_t, events: u32) !void {
         self.lock.lock();
         defer self.lock.unlock();
 
@@ -123,7 +162,7 @@ pub const EventLoop = struct {
     }
 
     /// Unregister a file descriptor from the reactor.
-    pub fn unregister(self: *EventLoop, fd: std.posix.system.fd_t) !void {
+    pub fn unregister(self: *EventLoop, fd: os_compat.posix.system.fd_t) !void {
         self.lock.lock();
         defer self.lock.unlock();
 
@@ -134,23 +173,33 @@ pub const EventLoop = struct {
     /// Signal the reactor to wake up from epoll_wait immediately.
     pub fn wakeup(self: *EventLoop) void {
         const val: u64 = 1;
-        _ = std.posix.system.write(self.wakeup_fd, std.mem.asBytes(&val).ptr, 8);
+        _ = os_compat.posix.system.write(self.wakeup_fd, std.mem.asBytes(&val).ptr, 8);
+    }
+
+    /// Signal permanent stop to all threads blocked in epoll_wait (level-triggered, not drained).
+    pub fn stop(self: *EventLoop) void {
+        const val: u64 = 1;
+        _ = os_compat.posix.system.write(self.stop_fd, std.mem.asBytes(&val).ptr, 8);
     }
 
     /// Schedule a one-shot timer on this reactor loop.
     pub fn addTimer(self: *EventLoop, duration_ms: u64, callback: timer.TimerCallback, ctx: ?*anyopaque) !timer.TimerId {
-        self.lock.lock();
-        defer self.lock.unlock();
-        const id = try self.timers.addTimer(duration_ms, callback, ctx);
+        const id = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk try self.timers.addTimer(duration_ms, callback, ctx);
+        };
         self.wakeup();
         return id;
     }
 
     /// Schedule a recurring timer on this reactor loop.
     pub fn addPeriodic(self: *EventLoop, interval_ms: u64, callback: timer.TimerCallback, ctx: ?*anyopaque) !timer.TimerId {
-        self.lock.lock();
-        defer self.lock.unlock();
-        const id = try self.timers.addPeriodic(interval_ms, callback, ctx);
+        const id = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk try self.timers.addPeriodic(interval_ms, callback, ctx);
+        };
         self.wakeup();
         return id;
     }
@@ -198,11 +247,15 @@ pub const EventLoop = struct {
 
         // Process triggered I/O events
         for (events_buf[0..num_events]) |ev| {
-            const fd: std.posix.system.fd_t = ev.data.fd;
+            const fd: os_compat.posix.system.fd_t = ev.data.fd;
+            if (fd == self.stop_fd) {
+                // Intentionally non-drained level-triggered stop signal so all WorkerPool threads wake up.
+                continue;
+            }
             if (fd == self.wakeup_fd) {
                 // Drain wakeup eventfd
                 var drain_buf: [8]u8 = undefined;
-                _ = std.posix.system.read(self.wakeup_fd, &drain_buf, 8);
+                _ = os_compat.posix.system.read(self.wakeup_fd, &drain_buf, 8);
                 continue;
             }
 
@@ -257,10 +310,18 @@ pub const WorkerPool = struct {
             .running = .init(true),
         };
 
+        errdefer {
+            self.running.store(false, .release);
+            self.loop.stop();
+            for (self.threads.items) |t| t.join();
+            self.threads.deinit(allocator);
+        }
+
+        try self.threads.ensureTotalCapacity(allocator, thread_count);
         var i: usize = 0;
         while (i < thread_count) : (i += 1) {
-            const thread = try std.Thread.spawn(.{}, reactorThreadMain, .{self});
-            try self.threads.append(allocator, thread);
+            const thread = try std.Thread.spawn(.{ .stack_size = getDefaultStackSize() }, reactorThreadMain, .{self});
+            self.threads.appendAssumeCapacity(thread);
         }
 
         return self;
@@ -268,8 +329,8 @@ pub const WorkerPool = struct {
 
     pub fn deinit(self: *WorkerPool) void {
         self.running.store(false, .release);
-        // Wakeup to ensure threads exit
-        self.loop.wakeup();
+        // Signal non-drained level-triggered stop_fd so all worker threads exit epoll_wait
+        self.loop.stop();
         for (self.threads.items) |t| {
             t.join();
         }
@@ -292,6 +353,64 @@ pub const TaskJob = struct {
     ctx: *anyopaque,
 };
 
+/// Clear an ArrayListUnmanaged and shrink oversized idle capacity back down to `max_keep`.
+pub fn resetAndShrinkList(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    list: *std.ArrayListUnmanaged(T),
+    max_keep: usize,
+) void {
+    list.clearRetainingCapacity();
+    if (list.capacity > max_keep) {
+        // ArrayListUnmanaged.shrinkAndFree asserts new_len <= items.len, which panics on empty lists.
+        const old_mem = list.allocatedSlice();
+        if (allocator.remap(old_mem, max_keep)) |new_mem| {
+            list.items.ptr = new_mem.ptr;
+            list.capacity = new_mem.len;
+        } else {
+            list.clearAndFree(allocator);
+        }
+    }
+}
+
+/// Shrink an oversized slice buffer back to `target_len`, preserving the existing slice on OOM.
+pub fn shrinkSliceToInitial(allocator: std.mem.Allocator, buf: *[]u8, target_len: usize) void {
+    if (buf.len <= target_len) return;
+    if (allocator.realloc(buf.*, target_len)) |shrunk| {
+        buf.* = shrunk;
+    } else |_| {}
+}
+
+/// Swap completed jobs out of `completed_jobs` in O(1) under `lock` while preserving
+/// enough capacity in `completed_jobs` for remaining in-flight workers (`appendAssumeCapacity`).
+/// Returns `false` only on OOM when growing `out_batch` outside the lock.
+pub fn swapCompletedBatch(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    lock: *timer.SpinLock,
+    completed_jobs: *std.ArrayListUnmanaged(T),
+    submitted_jobs: *usize,
+    out_batch: *std.ArrayListUnmanaged(T),
+) bool {
+    while (true) {
+        var need_cap: usize = 0;
+        {
+            lock.lock();
+            defer lock.unlock();
+            const done_count = completed_jobs.items.len;
+            if (done_count == 0) return true;
+            const remaining = if (submitted_jobs.* >= done_count) submitted_jobs.* - done_count else 0;
+            if (out_batch.capacity >= remaining) {
+                std.mem.swap(std.ArrayListUnmanaged(T), completed_jobs, out_batch);
+                submitted_jobs.* = remaining;
+                return true;
+            }
+            need_cap = remaining;
+        }
+        out_batch.ensureTotalCapacity(allocator, need_cap) catch return false;
+    }
+}
+
 /// Bounded worker thread pool backed by SpinLock queue and eventfd wakeup.
 pub const TaskWorkerPool = struct {
     allocator: std.mem.Allocator,
@@ -300,9 +419,12 @@ pub const TaskWorkerPool = struct {
     stop_fd: i32,
     lock: timer.SpinLock = .{},
     queue: std.ArrayListUnmanaged(TaskJob) = .empty,
+    head: usize = 0,
     running: std.atomic.Value(bool),
 
     pub fn defaultWorkerCount() usize {
+        const cfg = configured_worker_threads.load(.acquire);
+        if (cfg > 0) return cfg;
         const cpus = std.Thread.getCpuCount() catch 4;
         return @min(@max(cpus * 2, 4), 16);
     }
@@ -337,11 +459,11 @@ pub const TaskWorkerPool = struct {
         errdefer {
             self.running.store(false, .release);
             const one: u64 = 1;
-            _ = std.posix.system.write(stop_fd, std.mem.asBytes(&one).ptr, 8);
+            _ = os_compat.posix.system.write(stop_fd, std.mem.asBytes(&one).ptr, 8);
             for (threads[0..spawned]) |t| t.join();
         }
         for (0..count) |i| {
-            threads[i] = try std.Thread.spawn(.{}, workerMain, .{self});
+            threads[i] = try std.Thread.spawn(.{ .stack_size = getDefaultStackSize() }, workerMain, .{self});
             spawned += 1;
         }
         return self;
@@ -350,12 +472,13 @@ pub const TaskWorkerPool = struct {
     pub fn deinit(self: *TaskWorkerPool) void {
         self.running.store(false, .release);
         const one: u64 = 1;
-        _ = std.posix.system.write(self.stop_fd, std.mem.asBytes(&one).ptr, 8);
+        _ = os_compat.posix.system.write(self.stop_fd, std.mem.asBytes(&one).ptr, 8);
         for (self.threads) |t| {
             t.join();
         }
         self.lock.lock();
         self.queue.deinit(self.allocator);
+        self.head = 0;
         self.lock.unlock();
         _ = linux.close(self.notify_fd);
         _ = linux.close(self.stop_fd);
@@ -364,28 +487,46 @@ pub const TaskWorkerPool = struct {
     }
 
     pub fn submit(self: *TaskWorkerPool, func: TaskFn, ctx: *anyopaque) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (!self.running.load(.acquire)) return error.PoolStopped;
-        try self.queue.append(self.allocator, .{ .func = func, .ctx = ctx });
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (!self.running.load(.acquire)) return error.PoolStopped;
+            try self.queue.append(self.allocator, .{ .func = func, .ctx = ctx });
+        }
         const one: u64 = 1;
-        _ = std.posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
+        _ = os_compat.posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
     }
 
     fn workerMain(self: *TaskWorkerPool) void {
         while (self.running.load(.acquire)) {
             var job_opt: ?TaskJob = null;
-            self.lock.lock();
-            if (self.queue.items.len > 0) {
-                job_opt = self.queue.orderedRemove(0);
-                if (self.queue.items.len == 0) {
-                    var drain: u64 = 0;
-                    _ = std.posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+            var has_more = false;
+            {
+                self.lock.lock();
+                defer self.lock.unlock();
+                if (self.head < self.queue.items.len) {
+                    job_opt = self.queue.items[self.head];
+                    self.head += 1;
+                    if (self.head == self.queue.items.len) {
+                        self.head = 0;
+                        resetAndShrinkList(TaskJob, self.allocator, &self.queue, 64);
+                    } else {
+                        has_more = true;
+                        if (self.head >= 64 and self.head * 2 >= self.queue.items.len) {
+                            const rem = self.queue.items.len - self.head;
+                            std.mem.copyForwards(TaskJob, self.queue.items[0..rem], self.queue.items[self.head..]);
+                            self.queue.items.len = rem;
+                            self.head = 0;
+                        }
+                    }
                 }
             }
-            self.lock.unlock();
 
             if (job_opt) |job| {
+                if (has_more) {
+                    const one: u64 = 1;
+                    _ = os_compat.posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
+                }
                 job.func(job.ctx);
                 continue;
             }
@@ -395,20 +536,26 @@ pub const TaskWorkerPool = struct {
                 .{ .fd = self.stop_fd, .events = linux.POLL.IN, .revents = 0 },
             };
             const rc = linux.poll(&pfds, 2, 500);
-            if (rc > 0 and (pfds[1].revents & linux.POLL.IN) != 0) break;
+            if (linux.errno(rc) == .SUCCESS and rc > 0) {
+                if ((pfds[1].revents & linux.POLL.IN) != 0) break;
+                if ((pfds[0].revents & linux.POLL.IN) != 0) {
+                    var drain: u64 = 0;
+                    _ = os_compat.posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+                }
+            }
         }
     }
 };
 
 pub fn sleepMs(ms: u64) void {
-    var req = std.posix.timespec{
+    var req = os_compat.posix.timespec{
         .sec = @intCast(ms / 1000),
         .nsec = @intCast((ms % 1000) * 1_000_000),
     };
-    var rem: std.posix.timespec = undefined;
+    var rem: os_compat.posix.timespec = undefined;
     while (true) {
-        const rc = std.posix.system.nanosleep(&req, &rem);
-        if (std.posix.errno(rc) == .INTR) {
+        const rc = os_compat.posix.system.nanosleep(&req, &rem);
+        if (os_compat.posix.errno(rc) == .INTR) {
             req = rem;
             continue;
         }
@@ -439,8 +586,8 @@ test "event_loop: basic registration and event handling" {
     // Create a non-blocking eventfd as test descriptor
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     try std.testing.expect(linux.errno(rc) == .SUCCESS);
-    const test_fd: std.posix.system.fd_t = @intCast(rc);
-    defer _ = std.posix.system.close(test_fd);
+    const test_fd: os_compat.posix.system.fd_t = @intCast(rc);
+    defer _ = os_compat.posix.system.close(test_fd);
 
     var ctx = TestHandlerContext{};
     try loop.register(test_fd, EPOLLIN, TestHandlerContext.onEvent, &ctx);
@@ -452,7 +599,7 @@ test "event_loop: basic registration and event handling" {
 
     // Trigger test_fd
     const val: u64 = 1;
-    _ = std.posix.system.write(test_fd, std.mem.asBytes(&val).ptr, 8);
+    _ = os_compat.posix.system.write(test_fd, std.mem.asBytes(&val).ptr, 8);
 
     // Step loop: should trigger onEvent
     const triggered_events = try loop.stepTimeout(16, 100);
@@ -495,6 +642,15 @@ test "event_loop: worker thread stop and join" {
     sleepMs(10);
 }
 
+test "event_loop: multi-worker pool stop and join without deadlock" {
+    const allocator = std.testing.allocator;
+    const worker = try WorkerPool.init(allocator, 4);
+    defer worker.deinit();
+
+    // Let all 4 workers enter epoll_wait(..., -1) before deinit
+    sleepMs(20);
+}
+
 test "event_loop: timer callback reentrancy does not deadlock" {
     const allocator = std.testing.allocator;
     const loop = try EventLoop.init(allocator);
@@ -521,4 +677,37 @@ test "event_loop: timer callback reentrancy does not deadlock" {
     _ = try loop.step(16);
 
     try std.testing.expect(ctx.reentrant_fired);
+}
+
+test "event_loop: TaskWorkerPool processes >64 tasks with compaction and shrink" {
+    const allocator = std.testing.allocator;
+    const pool = try TaskWorkerPool.init(allocator, 4);
+    defer pool.deinit();
+
+    const TaskCounter = struct {
+        done: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn run(ctx_ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            _ = self.done.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var counter = TaskCounter{};
+    const total_tasks: usize = 200;
+    for (0..total_tasks) |_| {
+        try pool.submit(TaskCounter.run, &counter);
+    }
+
+    var waited_ms: usize = 0;
+    while (counter.done.load(.acquire) < total_tasks and waited_ms < 2000) : (waited_ms += 5) {
+        sleepMs(5);
+    }
+    try std.testing.expectEqual(total_tasks, counter.done.load(.acquire));
+
+    // Verify idle queue capacity shrunk back <= 64
+    pool.lock.lock();
+    const cap = pool.queue.capacity;
+    pool.lock.unlock();
+    try std.testing.expect(cap <= 64);
 }

@@ -7,9 +7,11 @@
 //! - Multi-cert SNI dispatch + strict_sni, cert_pairs[0] fallback, 0-RTT early data, H3ResourceLimits, peer client_addr
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const os_compat = @import("../os_compat.zig");
+const linux = os_compat.linux;
+const posix = os_compat.posix;
 const build_options = @import("build_options");
+const enable_server_quic: bool = if (@hasDecl(build_options, "enable_server_h3")) build_options.enable_server_h3 else build_options.enable_quic;
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
 const IpAddr = iface_watcher.IpAddr;
@@ -21,6 +23,7 @@ const timer = @import("../timer.zig");
 
 pub const DNS_MAX_PACKET_SIZE: usize = 65535;
 pub const STREAM_CLEANUP_INTERVAL_MS: i64 = 1000;
+pub const MAX_STREAMS_PER_CONN: usize = 128;
 
 pub const QuicAlpnMode = enum {
     DoQ,
@@ -175,8 +178,8 @@ pub fn readQpackString(allocator: std.mem.Allocator, slice: []const u8) !struct 
     if (slice.len == 0) return error.UnexpectedEof;
     const is_huff = (slice[0] & 0x80) != 0;
     const int_res = try decodeQpackInt(slice, 7);
+    if (int_res.val > slice.len - int_res.len) return error.UnexpectedEof;
     const str_len: usize = @intCast(int_res.val);
-    if (slice.len < int_res.len + str_len) return error.UnexpectedEof;
 
     const raw_bytes = slice[int_res.len .. int_res.len + str_len];
     const total_consumed = int_res.len + str_len;
@@ -196,8 +199,8 @@ fn readQpackNameLiteral(allocator: std.mem.Allocator, slice: []const u8) !struct
     if (slice.len == 0) return error.UnexpectedEof;
     const is_huff = (slice[0] & 0x08) != 0;
     const int_res = try decodeQpackInt(slice, 3);
+    if (int_res.val > slice.len - int_res.len) return error.UnexpectedEof;
     const str_len: usize = @intCast(int_res.val);
-    if (slice.len < int_res.len + str_len) return error.UnexpectedEof;
 
     const raw_bytes = slice[int_res.len .. int_res.len + str_len];
     const total_consumed = int_res.len + str_len;
@@ -397,11 +400,13 @@ pub fn decodeH3RequestWithLimits(
         } else {
             return error.UnsupportedMediaType;
         }
-        if (!stream_eof and data_body.items.len == 0) {
+        if (data_body.items.len > DNS_MAX_PACKET_SIZE) {
+            return error.PayloadTooLarge;
+        }
+        if (!stream_eof) {
             return null;
         }
-        if (data_body.items.len < 12 or data_body.items.len > DNS_MAX_PACKET_SIZE) {
-            if (!stream_eof) return null;
+        if (data_body.items.len < 12) {
             return error.BadRequest;
         }
         return try data_body.toOwnedSlice(allocator);
@@ -482,9 +487,9 @@ pub fn encodeH3Response(buf: []u8, dns_resp: []const u8, status_code: u16) ![]co
             qpack_buf[qp_len + 1] = 0x08;
             qp_len += 2;
         } else if (status_code == 503) {
-            qpack_buf[qp_len] = 0xFF;
-            qpack_buf[qp_len + 1] = 0x09;
-            qp_len += 2;
+            // :status 503 (QPACK static index 28 -> 0xC0 | 28 = 0xDC)
+            qpack_buf[qp_len] = 0xDC;
+            qp_len += 1;
         } else {
             var code_buf: [8]u8 = undefined;
             const code_str = try std.fmt.bufPrint(&code_buf, "{d}", .{status_code});
@@ -543,6 +548,8 @@ pub const c = if (build_options.enable_quic) struct {
     pub const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
     pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
     pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG: c_int = 54;
+    pub const SSL_CTRL_CHAIN: c_int = 88;
+    pub const SSL_CTRL_GET_CHAIN_CERTS: c_int = 115;
     pub const TLSEXT_NAMETYPE_host_name: c_int = 0;
 
     pub const SSL_TLSEXT_ERR_OK: c_int = 0;
@@ -633,6 +640,11 @@ pub const c = if (build_options.enable_quic) struct {
     pub extern "c" fn SSL_get_error(ssl: *const SSL, ret: c_int) c_int;
     pub extern "c" fn SSL_get_servername(ssl: *const SSL, @"type": c_int) ?[*:0]const u8;
     pub extern "c" fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
+    pub extern "c" fn SSL_CTX_get0_certificate(ctx: *const SSL_CTX) ?*anyopaque;
+    pub extern "c" fn SSL_CTX_get0_privatekey(ctx: *const SSL_CTX) ?*anyopaque;
+    pub extern "c" fn SSL_use_certificate(ssl: *SSL, x: *anyopaque) c_int;
+    pub extern "c" fn SSL_use_PrivateKey(ssl: *SSL, pkey: *anyopaque) c_int;
+    pub extern "c" fn SSL_ctrl(ssl: *SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
     pub extern "c" fn SSL_get_conn_close_info(ssl: *SSL, info: *SSL_CONN_CLOSE_INFO, info_len: usize) c_int;
     pub extern "c" fn SSL_set_value_uint(ssl: *SSL, class_: u32, id: u32, v: u64) c_int;
     pub extern "c" fn SSL_get_rbio(ssl: *const SSL) ?*BIO;
@@ -654,7 +666,7 @@ pub const c = if (build_options.enable_quic) struct {
 // QuicServer Implementation
 // --------------------------------------------------------------------------------
 
-pub const QuicServer = if (build_options.enable_quic) struct {
+pub const QuicServer = if (enable_server_quic) struct {
     const QuicSniEntry = struct {
         ctx: *c.SSL_CTX,
         domains: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -708,11 +720,11 @@ pub const QuicServer = if (build_options.enable_quic) struct {
         ctrl_buf: [64]u8 = undefined,
         ctrl_len: usize = 0,
         ctrl_off: usize = 0,
-        streams: std.ArrayListUnmanaged(*QuicStreamState) = .empty,
+        streams: std.AutoArrayHashMapUnmanaged(u64, *QuicStreamState) = .empty,
         last_activity_ms: i64,
 
         fn deinit(self: *QuicConnState, allocator: std.mem.Allocator) void {
-            for (self.streams.items) |st| st.deinit(allocator);
+            for (self.streams.values()) |st| st.deinit(allocator);
             self.streams.deinit(allocator);
             if (self.ctrl_stream) |cs| c.SSL_free(cs);
             _ = c.SSL_shutdown_ex(self.conn, c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_RAPID, null, 0);
@@ -727,8 +739,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
         stream_id: u64,
         peer_addr: SocketAddr,
         query: []u8,
-        resp_backing: []u8,
-        resp_len: ?usize = null,
+        resp_data: ?[]u8 = null,
     };
 
     fd: i32,
@@ -749,10 +760,12 @@ pub const QuicServer = if (build_options.enable_quic) struct {
     default_ctx: *c.SSL_CTX,
     sni_entries: std.ArrayListUnmanaged(QuicSniEntry) = .empty,
     listener: *c.SSL,
-    connections: std.ArrayListUnmanaged(*QuicConnState) = .empty,
+    connections: std.AutoArrayHashMapUnmanaged(u64, *QuicConnState) = .empty,
     next_id: u64 = 1,
     completed_lock: timer.SpinLock = .{},
     completed_jobs: std.ArrayListUnmanaged(*QuicQueryJob) = .empty,
+    submitted_jobs: usize = 0,
+    resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     fn loadQuicCert(allocator: std.mem.Allocator, ctx: *c.SSL_CTX, cert_path: []const u8, key_path: []const u8) !void {
@@ -878,6 +891,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             configureQuicCtx(pair_ctx, mode);
             if (loadQuicCert(allocator, pair_ctx, cp.cert, key_path)) {
                 var entry = QuicSniEntry{ .ctx = pair_ctx };
+                errdefer entry.deinit(allocator);
                 tls_server.extractCertDomains(allocator, cp.cert, &entry.domains) catch {};
                 try sni_entries.append(allocator, entry);
             } else |_| {
@@ -891,13 +905,6 @@ pub const QuicServer = if (build_options.enable_quic) struct {
 
         const limits = H3ResourceLimits.fromProfile(tls_config.h3_profile, tls_config.h3_low_memory);
 
-        const listener = c.SSL_new_listener(default_ctx, 0) orelse return error.OpenSslNewListenerFailed;
-        errdefer c.SSL_free(listener);
-
-        _ = c.SSL_set_value_uint(listener, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_QUIC_MAX_PENDING_CONNS, limits.client_max_pending);
-        if (c.SSL_set_fd(listener, fd) != 1) return error.OpenSslSetFdFailed;
-        if (c.SSL_listen(listener) != 1) return error.OpenSslListenFailed;
-
         const worker_pool = try event_loop.TaskWorkerPool.init(allocator, 0);
         errdefer worker_pool.deinit();
 
@@ -905,6 +912,19 @@ pub const QuicServer = if (build_options.enable_quic) struct {
         errdefer allocator.destroy(self);
         const iface_copy: ?[]const u8 = if (iface) |i| try allocator.dupe(u8, i) else null;
         errdefer if (iface_copy) |ic| allocator.free(ic);
+
+        // Register SNI callback on default_ctx before SSL_new_listener so the listener
+        // and accepted QUIC child SSL connections inherit the servername callback.
+        const cb_fn = @as(?*const fn () callconv(.c) void, @ptrCast(&quicSniCallback));
+        _ = c.SSL_CTX_callback_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, cb_fn);
+        _ = c.SSL_CTX_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, @ptrCast(self));
+
+        const listener = c.SSL_new_listener(default_ctx, 0) orelse return error.OpenSslNewListenerFailed;
+        errdefer c.SSL_free(listener);
+
+        _ = c.SSL_set_value_uint(listener, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_QUIC_MAX_PENDING_CONNS, limits.client_max_pending);
+        if (c.SSL_set_fd(listener, fd) != 1) return error.OpenSslSetFdFailed;
+        if (c.SSL_listen(listener) != 1) return error.OpenSslListenFailed;
 
         self.* = .{
             .fd = fd,
@@ -929,11 +949,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             .allocator = allocator,
         };
 
-        const cb_fn = @as(?*const fn () callconv(.c) void, @ptrCast(&quicSniCallback));
-        _ = c.SSL_CTX_callback_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, cb_fn);
-        _ = c.SSL_CTX_ctrl(default_ctx, c.SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, @ptrCast(self));
-
-        self.server_thread = try std.Thread.spawn(.{}, serverLoop, .{self});
+        self.server_thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, serverLoop, .{self});
         return self;
     }
 
@@ -944,17 +960,16 @@ pub const QuicServer = if (build_options.enable_quic) struct {
         if (self.server_thread) |t| t.join();
 
         self.worker_pool.deinit();
+        self.resp_pool.deinit(self.allocator);
 
         self.completed_lock.lock();
         for (self.completed_jobs.items) |job| {
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
+            self.freeQueryJob(job);
         }
         self.completed_jobs.deinit(self.allocator);
         self.completed_lock.unlock();
 
-        for (self.connections.items) |cs| cs.deinit(self.allocator);
+        for (self.connections.values()) |cs| cs.deinit(self.allocator);
         self.connections.deinit(self.allocator);
 
         _ = c.SSL_shutdown_ex(self.listener, c.SSL_SHUTDOWN_FLAG_NO_BLOCK, null, 0);
@@ -1009,11 +1024,14 @@ pub const QuicServer = if (build_options.enable_quic) struct {
                 .{ .fd = self.notify_fd, .events = linux.POLL.IN, .revents = 0 },
             };
 
-            _ = linux.poll(&pfds, 3, 20);
-            if ((pfds[1].revents & linux.POLL.IN) != 0) break;
+            const poll_ms: i32 = if (self.connections.count() > 0) 20 else 200;
+            const poll_rc = linux.poll(&pfds, 3, poll_ms);
+            if (linux.errno(poll_rc) == .SUCCESS and poll_rc > 0) {
+                if ((pfds[1].revents & linux.POLL.IN) != 0) break;
 
-            if ((pfds[2].revents & linux.POLL.IN) != 0) {
-                self.handleCompletedJobs();
+                if ((pfds[2].revents & linux.POLL.IN) != 0) {
+                    self.handleCompletedJobs();
+                }
             }
 
             // Drive QUIC listener I/O and timers
@@ -1021,7 +1039,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
 
             // Accept incoming QUIC connections
             while (c.SSL_accept_connection(self.listener, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |conn| {
-                if (self.max_client_connections > 0 and self.connections.items.len >= self.max_client_connections) {
+                if (self.max_client_connections > 0 and self.connections.count() >= self.max_client_connections) {
                     _ = c.SSL_shutdown_ex(conn, c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_RAPID, null, 0);
                     c.SSL_free(conn);
                     continue;
@@ -1054,7 +1072,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
                     }
                 }
 
-                self.connections.append(self.allocator, cs) catch {
+                self.connections.put(self.allocator, cid, cs) catch {
                     cs.deinit(self.allocator);
                 };
             }
@@ -1065,8 +1083,8 @@ pub const QuicServer = if (build_options.enable_quic) struct {
 
             // Drive each active connection and its non-blocking streams
             var ci: usize = 0;
-            while (ci < self.connections.items.len) {
-                const cs = self.connections.items[ci];
+            while (ci < self.connections.count()) {
+                const cs = self.connections.values()[ci];
                 _ = c.SSL_handle_events(cs.conn);
 
                 // Flush server HTTP/3 control + SETTINGS stream if pending
@@ -1082,6 +1100,11 @@ pub const QuicServer = if (build_options.enable_quic) struct {
 
                 // Accept newly opened client streams (bidi & uni)
                 while (c.SSL_accept_stream(cs.conn, c.SSL_ACCEPT_STREAM_NO_BLOCK)) |stream| {
+                    if (cs.streams.count() >= MAX_STREAMS_PER_CONN) {
+                        _ = c.SSL_shutdown_ex(stream, c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_RAPID, null, 0);
+                        c.SSL_free(stream);
+                        continue;
+                    }
                     const st_type = c.SSL_get_stream_type(stream);
                     const is_uni = (st_type == c.SSL_STREAM_TYPE_READ);
                     if (!is_uni and self.mode == .DoQ and st_type != c.SSL_STREAM_TYPE_BIDI) {
@@ -1101,20 +1124,21 @@ pub const QuicServer = if (build_options.enable_quic) struct {
                         .is_uni = is_uni,
                         .created_ms = now,
                     };
-                    cs.streams.append(self.allocator, st) catch {
+                    cs.streams.put(self.allocator, sid, st) catch {
                         st.deinit(self.allocator);
+                        continue;
                     };
                     cs.last_activity_ms = now;
                 }
 
                 // Process streams on this connection
                 var si: usize = 0;
-                while (si < cs.streams.items.len) {
-                    const st = cs.streams.items[si];
+                while (si < cs.streams.count()) {
+                    const st = cs.streams.values()[si];
                     if (self.driveStream(cs, st, now, do_sweep)) {
                         si += 1;
                     } else {
-                        _ = cs.streams.swapRemove(si);
+                        cs.streams.swapRemoveAt(si);
                         st.deinit(self.allocator);
                     }
                 }
@@ -1124,7 +1148,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
                 const is_closed = c.SSL_get_conn_close_info(cs.conn, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1;
                 const idle_expired = (now - cs.last_activity_ms >= @as(i64, @intCast(self.idle_timeout_ms)));
                 if (is_closed or idle_expired) {
-                    _ = self.connections.swapRemove(ci);
+                    self.connections.swapRemoveAt(ci);
                     cs.deinit(self.allocator);
                     continue;
                 }
@@ -1136,7 +1160,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
     fn driveStream(self: *QuicServer, cs: *QuicConnState, st: *QuicStreamState, now: i64, do_sweep: bool) bool {
         // 1. Read incoming bytes non-blockingly
         if (!st.read_eof and !st.in_flight and !st.write_ready) {
-            const max_read = self.limits.max_stream_data + 16384;
+            const max_read = @max(self.limits.max_stream_data, DNS_MAX_PACKET_SIZE) + 16384;
             var tmp: [4096]u8 = undefined;
             while (st.read_buf.items.len < max_read) {
                 const n = c.SSL_read(st.stream, &tmp, @intCast(@min(tmp.len, max_read - st.read_buf.items.len)));
@@ -1201,6 +1225,7 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             var err_buf: [256]u8 = undefined;
             const enc = encodeH3Response(&err_buf, "", status_code) catch return false;
             st.write_buf.appendSlice(self.allocator, enc) catch return false;
+            st.read_buf.clearAndFree(self.allocator);
             st.write_ready = true;
             return true;
         }
@@ -1238,13 +1263,8 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             },
         }
 
-        const resp_backing = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE) catch {
-            self.allocator.free(query_alloc);
-            return false;
-        };
         const job = self.allocator.create(QuicQueryJob) catch {
             self.allocator.free(query_alloc);
-            self.allocator.free(resp_backing);
             return false;
         };
         job.* = .{
@@ -1253,17 +1273,30 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             .stream_id = st.id,
             .peer_addr = cs.peer_addr,
             .query = query_alloc,
-            .resp_backing = resp_backing,
+            .resp_data = null,
         };
+
+        self.completed_lock.lock();
+        self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
+            self.completed_lock.unlock();
+            self.allocator.free(query_alloc);
+            self.allocator.destroy(job);
+            return false;
+        };
+        self.submitted_jobs += 1;
+        self.completed_lock.unlock();
 
         st.in_flight = true;
         self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            self.completed_lock.lock();
+            if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+            self.completed_lock.unlock();
             self.allocator.free(query_alloc);
-            self.allocator.free(resp_backing);
             self.allocator.destroy(job);
             st.in_flight = false;
             return false;
         };
+        st.read_buf.clearAndFree(self.allocator);
         return true;
     }
 
@@ -1271,89 +1304,117 @@ pub const QuicServer = if (build_options.enable_quic) struct {
         const job: *QuicQueryJob = @ptrCast(@alignCast(ctx));
         const self = job.server;
         // DNS resolution executes on worker thread outside serverLoop with NO lock held
-        job.resp_len = self.handler(self.handler_ctx, job.query, job.peer_addr, false, job.resp_backing);
+        if (self.resp_pool.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
+            defer self.resp_pool.release(self.allocator, resp_buf);
+            if (self.handler(self.handler_ctx, job.query, job.peer_addr, false, resp_buf)) |r_len| {
+                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
+                    job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+                }
+            }
+        }
 
         self.completed_lock.lock();
-        self.completed_jobs.append(self.allocator, job) catch {
-            self.completed_lock.unlock();
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
-            return;
-        };
+        self.completed_jobs.appendAssumeCapacity(job);
         self.completed_lock.unlock();
 
         const one: u64 = 1;
         _ = posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
     }
 
+    fn freeQueryJob(self: *QuicServer, job: *QuicQueryJob) void {
+        self.allocator.free(job.query);
+        if (job.resp_data) |rd| self.allocator.free(rd);
+        self.allocator.destroy(job);
+    }
+
+    fn closeAndRemoveStream(self: *QuicServer, cs: *QuicConnState, st: *QuicStreamState) void {
+        _ = c.SSL_stream_conclude(st.stream, 0);
+        _ = cs.streams.swapRemove(st.id);
+        st.deinit(self.allocator);
+    }
+
+    fn finishCompletedJob(self: *QuicServer, job: *QuicQueryJob) void {
+        defer self.freeQueryJob(job);
+
+        const cs = self.connections.get(job.conn_id) orelse return;
+        const st = cs.streams.get(job.stream_id) orelse return;
+        st.in_flight = false;
+        cs.last_activity_ms = timer.nowMs();
+
+        switch (self.mode) {
+            .DoQ => {
+                if (job.resp_data) |resp_slice| {
+                    if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                        const r_len_u16: u16 = @intCast(resp_slice.len);
+                        const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
+                        st.write_buf.appendSlice(self.allocator, &prefix) catch {
+                            self.closeAndRemoveStream(cs, st);
+                            return;
+                        };
+                        st.write_buf.appendSlice(self.allocator, resp_slice) catch {
+                            self.closeAndRemoveStream(cs, st);
+                            return;
+                        };
+                        st.write_ready = true;
+                        return;
+                    }
+                }
+                self.closeAndRemoveStream(cs, st);
+            },
+            .DoH3 => {
+                const enc_cap = (if (job.resp_data) |rd| rd.len else 64) + 128;
+                const enc_buf = self.allocator.alloc(u8, enc_cap) catch {
+                    self.closeAndRemoveStream(cs, st);
+                    return;
+                };
+                defer self.allocator.free(enc_buf);
+                if (job.resp_data) |resp_slice| {
+                    if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                        if (encodeH3Response(enc_buf, resp_slice, 200)) |enc| {
+                            st.write_buf.appendSlice(self.allocator, enc) catch {
+                                self.closeAndRemoveStream(cs, st);
+                                return;
+                            };
+                            st.write_ready = true;
+                            return;
+                        } else |_| {}
+                    }
+                }
+                if (!self.queueStreamError(st, 503)) {
+                    self.closeAndRemoveStream(cs, st);
+                }
+            },
+        }
+    }
+
     fn handleCompletedJobs(self: *QuicServer) void {
         var drain: u64 = 0;
         _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
 
-        while (true) {
-            self.completed_lock.lock();
-            const job_opt: ?*QuicQueryJob = if (self.completed_jobs.items.len > 0)
-                self.completed_jobs.orderedRemove(0)
-            else
-                null;
-            self.completed_lock.unlock();
-
-            const job = job_opt orelse break;
+        var batch: std.ArrayListUnmanaged(*QuicQueryJob) = .empty;
+        if (event_loop.swapCompletedBatch(*QuicQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &batch)) {
+            var processed: usize = 0;
             defer {
-                self.allocator.free(job.query);
-                self.allocator.free(job.resp_backing);
-                self.allocator.destroy(job);
+                for (batch.items[processed..]) |rem| self.freeQueryJob(rem);
+                batch.deinit(self.allocator);
             }
+            for (batch.items) |job| {
+                processed += 1;
+                self.finishCompletedJob(job);
+            }
+            return;
+        }
 
-            var target_cs: ?*QuicConnState = null;
-            var target_st: ?*QuicStreamState = null;
-            for (self.connections.items) |cs| {
-                if (cs.id == job.conn_id) {
-                    target_cs = cs;
-                    for (cs.streams.items) |st| {
-                        if (st.id == job.stream_id) {
-                            target_st = st;
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
-            const cs = target_cs orelse continue;
-            const st = target_st orelse continue;
-            st.in_flight = false;
-            cs.last_activity_ms = timer.nowMs();
-
-            switch (self.mode) {
-                .DoQ => {
-                    if (job.resp_len) |r_len| {
-                        if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                            const r_len_u16: u16 = @intCast(r_len);
-                            const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
-                            st.write_buf.appendSlice(self.allocator, &prefix) catch continue;
-                            st.write_buf.appendSlice(self.allocator, job.resp_backing[0..r_len]) catch continue;
-                            st.write_ready = true;
-                        }
-                    }
-                },
-                .DoH3 => {
-                    const enc_buf = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE + 512) catch continue;
-                    defer self.allocator.free(enc_buf);
-                    if (job.resp_len) |r_len| {
-                        if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                            if (encodeH3Response(enc_buf, job.resp_backing[0..r_len], 200)) |enc| {
-                                st.write_buf.appendSlice(self.allocator, enc) catch continue;
-                                st.write_ready = true;
-                            } else |_| {}
-                        } else {
-                            _ = self.queueStreamError(st, 503);
-                        }
-                    } else {
-                        _ = self.queueStreamError(st, 503);
-                    }
-                },
-            }
+        while (true) {
+            const job_opt: ?*QuicQueryJob = blk: {
+                self.completed_lock.lock();
+                defer self.completed_lock.unlock();
+                if (self.completed_jobs.items.len == 0) break :blk null;
+                if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+                break :blk self.completed_jobs.orderedRemove(0);
+            };
+            const job = job_opt orelse break;
+            self.finishCompletedJob(job);
         }
     }
 
@@ -1367,6 +1428,18 @@ pub const QuicServer = if (build_options.enable_quic) struct {
             for (server.sni_entries.items) |entry| {
                 if (entry.matches(sni)) {
                     _ = c.SSL_set_SSL_CTX(ssl.?, entry.ctx);
+                    if (c.SSL_CTX_get0_certificate(entry.ctx)) |cert| {
+                        _ = c.SSL_use_certificate(ssl.?, cert);
+                    }
+                    if (c.SSL_CTX_get0_privatekey(entry.ctx)) |pkey| {
+                        _ = c.SSL_use_PrivateKey(ssl.?, pkey);
+                    }
+                    var chain_ptr: ?*anyopaque = null;
+                    if (c.SSL_CTX_ctrl(entry.ctx, c.SSL_CTRL_GET_CHAIN_CERTS, 0, @ptrCast(&chain_ptr)) == 1 and chain_ptr != null) {
+                        _ = c.SSL_ctrl(ssl.?, c.SSL_CTRL_CHAIN, 1, chain_ptr);
+                    } else {
+                        _ = c.SSL_ctrl(ssl.?, c.SSL_CTRL_CHAIN, 0, null);
+                    }
                     return c.SSL_TLSEXT_ERR_OK;
                 }
             }
@@ -1522,6 +1595,7 @@ test "HTTP/3 DoH3 request/response helpers, QPACK fixes, and DATA append" {
     try std.testing.expectEqual(@as(u8, 0x01), enc400[0]);
     const enc503 = try encodeH3Response(&err_buf, "", 503);
     try std.testing.expectEqual(@as(u8, 0x01), enc503[0]);
+    try std.testing.expectEqual(@as(u8, 0xDC), enc503[4]); // :status 503 (QPACK static index 28)
 
     // 3. Test decodeH3Request GET ?dns=... with URL-encoded '=' (%3D) and literal name RFC 9204 §4.5.6 (0x20)
     const raw_query = [_]u8{ 0xde, 0xad, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -1575,10 +1649,17 @@ test "HTTP/3 DoH3 request/response helpers, QPACK fixes, and DATA append" {
     try std.testing.expectEqualSlices(u8, &raw_query, decoded_post);
 }
 
-test "decodeQpackInt rejects shift overflow" {
+test "decodeQpackInt rejects shift overflow and readQpackString bounds-checks huge lengths" {
+    const allocator = std.testing.allocator;
     // Unterminated huge varint exceeding 63 bits of shift
     const bad = [_]u8{ 0x7F, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 };
     try std.testing.expectError(error.IntegerOverflow, decodeQpackInt(&bad, 7));
+
+    // String length > 2^32 (no 32-bit intCast panic)
+    const huge_str = [_]u8{ 0x7F, 0x80, 0x80, 0x80, 0x80, 0x10 };
+    try std.testing.expectError(error.UnexpectedEof, readQpackString(allocator, &huge_str));
+    const huge_name = [_]u8{ 0x27, 0x80, 0x80, 0x80, 0x80, 0x10 };
+    try std.testing.expectError(error.UnexpectedEof, readQpackNameLiteral(allocator, &huge_name));
 }
 
 test "QuicServer control stream encoding and disabled/no-cert checks" {
@@ -1602,7 +1683,7 @@ test "QuicServer control stream encoding and disabled/no-cert checks" {
         mockHandler,
         &dummy,
     );
-    if (!build_options.enable_quic) {
+    if (!enable_server_quic) {
         try std.testing.expectError(error.QuicDisabled, res);
     } else {
         try std.testing.expectError(error.NoCertificateConfigured, res);

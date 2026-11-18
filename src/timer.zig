@@ -1,6 +1,7 @@
 //! High-resolution timer wheel / min-heap for query timeouts and periodic tasks.
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 
 /// Identifier for a registered timer.
 pub const TimerId = u64;
@@ -10,22 +11,24 @@ pub const TimerCallback = *const fn (ctx: ?*anyopaque) void;
 
 /// Monotonic clock helper returning current time in milliseconds.
 pub fn nowMs() i64 {
-    var ts: std.posix.timespec = undefined;
-    _ = std.posix.system.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts);
+    var ts: os_compat.posix.timespec = undefined;
+    _ = os_compat.posix.system.clock_gettime(os_compat.posix.CLOCK.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
 pub const SpinLock = struct {
     state: std.atomic.Value(bool) = .init(false),
 
+    const SPIN_LIMIT: usize = 64;
+
     pub fn lock(self: *SpinLock) void {
         var spin: usize = 0;
         while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
             spin +%= 1;
-            if (spin < 32) {
+            if (spin < SPIN_LIMIT) {
                 std.atomic.spinLoopHint();
             } else {
-                _ = std.posix.system.sched_yield();
+                std.Thread.yield() catch {};
                 spin = 0;
             }
         }
@@ -485,4 +488,26 @@ test "timer: ThreadSafeTimer callback reentrancy does not deadlock" {
     try std.testing.expectEqual(@as(usize, 1), fired);
     try std.testing.expect(ctx.reentrant_scheduled);
     try std.testing.expectEqual(@as(usize, 1), safe_timer.count());
+}
+
+test "timer: SpinLock contention mutual exclusion" {
+    const Shared = struct {
+        lock: SpinLock = .{},
+        counter: usize = 0,
+
+        fn worker(self: *@This()) void {
+            for (0..1000) |_| {
+                self.lock.lock();
+                self.counter += 1;
+                self.lock.unlock();
+            }
+        }
+    };
+
+    var shared = Shared{};
+    const t1 = try std.Thread.spawn(.{}, Shared.worker, .{&shared});
+    const t2 = try std.Thread.spawn(.{}, Shared.worker, .{&shared});
+    t1.join();
+    t2.join();
+    try std.testing.expectEqual(@as(usize, 2000), shared.counter);
 }

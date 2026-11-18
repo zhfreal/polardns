@@ -12,11 +12,21 @@ pub const MAX_RTT_PENALTY_MS: u32 = 5000;
 pub const DEFAULT_RTT_PROBE_TIMEOUT_MS: u64 = 2000;
 pub const DEFAULT_RTT_PROBE_INTERVAL_SECS: u64 = 60;
 
+const WRITE_LOCKED_BIT: u32 = 0x8000_0000;
+const WRITER_PENDING_BIT: u32 = 0x4000_0000;
+const READER_MASK: u32 = 0x3fff_ffff;
+const SPIN_LIMIT: usize = 64;
+
+const RttEntry = struct {
+    rtt_ms: u32,
+    penalized: bool = false,
+};
+
 /// Atomic EWMA RTT Tracker for upstream endpoints.
 pub const RttTracker = struct {
     allocator: std.mem.Allocator,
-    rtts: std.StringHashMapUnmanaged(u32),
-    rwlock: std.atomic.Value(u32), // 0: unlocked, bit 31: writer, lower 31 bits: readers count
+    rtts: std.StringHashMapUnmanaged(RttEntry),
+    rwlock: std.atomic.Value(u32), // bit 31: write locked, bit 30: writer pending, bits 0..29: reader count
     alpha: f64 = DEFAULT_ALPHA,
     failure_penalty_ms: u32 = FAILURE_PENALTY_MS,
 
@@ -31,6 +41,8 @@ pub const RttTracker = struct {
     }
 
     pub fn setTuning(self: *RttTracker, rtt_samples: u32, failure_penalty_ms: u32) void {
+        self.lockWrite();
+        defer self.unlockWrite();
         self.alpha = 2.0 / (@as(f64, @floatFromInt(@max(1, rtt_samples))) + 1.0);
         self.failure_penalty_ms = failure_penalty_ms;
     }
@@ -44,14 +56,20 @@ pub const RttTracker = struct {
     }
 
     fn lockRead(self: *RttTracker) void {
+        var spins: usize = 0;
         while (true) {
             const val = self.rwlock.load(.monotonic);
-            if (val & (1 << 31) != 0) {
-                std.atomic.spinLoopHint();
-                continue;
+            if ((val & (WRITE_LOCKED_BIT | WRITER_PENDING_BIT)) == 0 and (val & READER_MASK) < READER_MASK) {
+                if (self.rwlock.cmpxchgWeak(val, val + 1, .acquire, .monotonic) == null) {
+                    return;
+                }
             }
-            if (self.rwlock.cmpxchgWeak(val, val + 1, .acquire, .monotonic) == null) {
-                return;
+            spins += 1;
+            if (spins >= SPIN_LIMIT) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
             }
         }
     }
@@ -61,16 +79,29 @@ pub const RttTracker = struct {
     }
 
     fn lockWrite(self: *RttTracker) void {
+        var spins: usize = 0;
         while (true) {
-            if (self.rwlock.cmpxchgWeak(0, 1 << 31, .acquire, .monotonic) == null) {
-                return;
+            const val = self.rwlock.load(.monotonic);
+            if ((val & (WRITE_LOCKED_BIT | READER_MASK)) == 0) {
+                if (self.rwlock.cmpxchgWeak(val, WRITE_LOCKED_BIT, .acquire, .monotonic) == null) {
+                    return;
+                }
+            } else if ((val & WRITER_PENDING_BIT) == 0) {
+                // Block new readers while waiting for active readers/writer to drain.
+                _ = self.rwlock.cmpxchgWeak(val, val | WRITER_PENDING_BIT, .monotonic, .monotonic);
             }
-            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins >= SPIN_LIMIT) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+            }
         }
     }
 
     fn unlockWrite(self: *RttTracker) void {
-        self.rwlock.store(0, .release);
+        _ = self.rwlock.fetchAnd(~WRITE_LOCKED_BIT, .release);
     }
 
     /// Retrieve the estimated RTT for an upstream in milliseconds.
@@ -78,7 +109,7 @@ pub const RttTracker = struct {
         self.lockRead();
         defer self.unlockRead();
 
-        return self.rtts.get(upstream) orelse DEFAULT_UNMEASURED_RTT_MS;
+        return if (self.rtts.get(upstream)) |e| e.rtt_ms else DEFAULT_UNMEASURED_RTT_MS;
     }
 
     /// Retrieve RTTs for multiple upstreams into an output slice.
@@ -88,7 +119,7 @@ pub const RttTracker = struct {
 
         const count = @min(upstreams.len, out_rtts.len);
         for (0..count) |i| {
-            out_rtts[i] = self.rtts.get(upstreams[i]) orelse DEFAULT_UNMEASURED_RTT_MS;
+            out_rtts[i] = if (self.rtts.get(upstreams[i])) |e| e.rtt_ms else DEFAULT_UNMEASURED_RTT_MS;
         }
     }
 
@@ -98,20 +129,30 @@ pub const RttTracker = struct {
         self.lockWrite();
         defer self.unlockWrite();
 
-        if (self.rtts.getPtr(upstream)) |val_ptr| {
-            const old = @as(f64, @floatFromInt(val_ptr.*));
+        if (self.rtts.getPtr(upstream)) |entry_ptr| {
+            var base_rtt = entry_ptr.rtt_ms;
+            if (measured_rtt_ms < self.failure_penalty_ms and
+                (base_rtt > self.failure_penalty_ms or (entry_ptr.penalized and base_rtt > measured_rtt_ms)))
+            {
+                base_rtt /= 2;
+            }
+            const old = @as(f64, @floatFromInt(base_rtt));
             const curr = @as(f64, @floatFromInt(measured_rtt_ms));
-            const new_rtt: u32 = @intFromFloat(old * (1.0 - self.alpha) + curr * self.alpha);
-            val_ptr.* = new_rtt;
+            const new_rtt: u32 = @intFromFloat(@round(old * (1.0 - self.alpha) + curr * self.alpha));
+            entry_ptr.rtt_ms = new_rtt;
+            const clear_thresh = @max(measured_rtt_ms +| (measured_rtt_ms / 2), DEFAULT_UNMEASURED_RTT_MS *| 2);
+            if (entry_ptr.penalized and new_rtt <= clear_thresh) {
+                entry_ptr.penalized = false;
+            }
         } else {
             const key_copy = try self.allocator.dupe(u8, upstream);
             errdefer self.allocator.free(key_copy);
 
-            const initial: u32 = @intFromFloat(
+            const initial: u32 = @intFromFloat(@round(
                 @as(f64, @floatFromInt(DEFAULT_UNMEASURED_RTT_MS)) * (1.0 - self.alpha) +
                     @as(f64, @floatFromInt(measured_rtt_ms)) * self.alpha,
-            );
-            try self.rtts.put(self.allocator, key_copy, initial);
+            ));
+            try self.rtts.put(self.allocator, key_copy, .{ .rtt_ms = initial, .penalized = false });
         }
     }
 
@@ -120,16 +161,112 @@ pub const RttTracker = struct {
         self.lockWrite();
         defer self.unlockWrite();
 
-        if (self.rtts.getPtr(upstream)) |val_ptr| {
-            const sum = val_ptr.* +| self.failure_penalty_ms;
-            val_ptr.* = @min(sum, MAX_RTT_PENALTY_MS);
+        if (self.rtts.getPtr(upstream)) |entry_ptr| {
+            const sum = entry_ptr.rtt_ms +| self.failure_penalty_ms;
+            entry_ptr.rtt_ms = @min(sum, MAX_RTT_PENALTY_MS);
+            entry_ptr.penalized = true;
         } else {
             const key_copy = try self.allocator.dupe(u8, upstream);
             errdefer self.allocator.free(key_copy);
 
             const initial = DEFAULT_UNMEASURED_RTT_MS +| self.failure_penalty_ms;
-            try self.rtts.put(self.allocator, key_copy, @min(initial, MAX_RTT_PENALTY_MS));
+            try self.rtts.put(self.allocator, key_copy, .{
+                .rtt_ms = @min(initial, MAX_RTT_PENALTY_MS),
+                .penalized = true,
+            });
         }
+    }
+
+    fn sortByRttImpl(
+        self: *RttTracker,
+        comptime T: type,
+        items: []T,
+        comptime Context: type,
+        ctx: Context,
+        comptime getKey: *const fn (c: Context, item: T, buf: []u8) []const u8,
+        rnd: ?std.Random,
+    ) void {
+        if (items.len <= 1) return;
+
+        // Shuffle first if random generator provided to break equal-RTT ties fairly
+        if (rnd) |r| {
+            r.shuffle(T, items);
+        }
+
+        const Snapshot = struct {
+            rtt: u32,
+            idx: usize,
+        };
+
+        var stack_snaps: [64]Snapshot = undefined;
+        var heap_snaps: ?[]Snapshot = null;
+        defer if (heap_snaps) |hs| self.allocator.free(hs);
+
+        const snaps_opt: ?[]Snapshot = if (items.len <= stack_snaps.len)
+            stack_snaps[0..items.len]
+        else blk: {
+            heap_snaps = self.allocator.alloc(Snapshot, items.len) catch null;
+            break :blk heap_snaps;
+        };
+
+        if (snaps_opt) |snaps| {
+            {
+                self.lockRead();
+                defer self.unlockRead();
+
+                var key_buf: [512]u8 = undefined;
+                for (items, 0..) |item, i| {
+                    const key = getKey(ctx, item, &key_buf);
+                    snaps[i] = .{
+                        .rtt = if (self.rtts.get(key)) |e| e.rtt_ms else DEFAULT_UNMEASURED_RTT_MS,
+                        .idx = i,
+                    };
+                }
+            }
+
+            std.mem.sort(Snapshot, snaps, {}, struct {
+                pub fn lessThan(_: void, a: Snapshot, b: Snapshot) bool {
+                    if (a.rtt != b.rtt) return a.rtt < b.rtt;
+                    return a.idx < b.idx;
+                }
+            }.lessThan);
+
+            for (0..items.len) |i| {
+                if (snaps[i].idx == i) continue;
+                const tmp = items[i];
+                var curr = i;
+                while (true) {
+                    const next = snaps[curr].idx;
+                    snaps[curr].idx = curr;
+                    if (next == i) {
+                        items[curr] = tmp;
+                        break;
+                    }
+                    items[curr] = items[next];
+                    curr = next;
+                }
+            }
+            return;
+        }
+
+        // OOM fallback for >64 items: hold a single read lock across the sort
+        self.lockRead();
+        defer self.unlockRead();
+
+        const Sorter = struct {
+            tracker: *RttTracker,
+            kctx: Context,
+
+            pub fn lessThan(s: @This(), a: T, b: T) bool {
+                var buf_a: [512]u8 = undefined;
+                var buf_b: [512]u8 = undefined;
+                const rtt_a = if (s.tracker.rtts.get(getKey(s.kctx, a, &buf_a))) |e| e.rtt_ms else DEFAULT_UNMEASURED_RTT_MS;
+                const rtt_b = if (s.tracker.rtts.get(getKey(s.kctx, b, &buf_b))) |e| e.rtt_ms else DEFAULT_UNMEASURED_RTT_MS;
+                return rtt_a < rtt_b;
+            }
+        };
+
+        std.mem.sort(T, items, Sorter{ .tracker = self, .kctx = ctx }, Sorter.lessThan);
     }
 
     /// Sort items in-place ascending by RTT.
@@ -141,29 +278,16 @@ pub const RttTracker = struct {
         key_fn: *const fn (item: T) []const u8,
         rnd: ?std.Random,
     ) void {
-        if (items.len <= 1) return;
-
-        // Shuffle first if random generator provided to break equal-RTT ties fairly
-        if (rnd) |r| {
-            r.shuffle(T, items);
-        }
-
-        const Sorter = struct {
-            tracker: *RttTracker,
-            kfn: *const fn (item: T) []const u8,
-
-            pub fn lessThan(ctx: @This(), a: T, b: T) bool {
-                const rtt_a = ctx.tracker.getRtt(ctx.kfn(a));
-                const rtt_b = ctx.tracker.getRtt(ctx.kfn(b));
-                return rtt_a < rtt_b;
+        const Adapter = struct {
+            fn call(kfn: *const fn (item: T) []const u8, item: T, _: []u8) []const u8 {
+                return kfn(item);
             }
         };
-
-        std.mem.sort(T, items, Sorter{ .tracker = self, .kfn = key_fn }, Sorter.lessThan);
+        self.sortByRttImpl(T, items, *const fn (item: T) []const u8, key_fn, Adapter.call, rnd);
     }
 
     /// Sort an array of items by their tracked RTT ascending using a stack buffer
-    /// inside the comparator so dynamic key formatters never return dangling stack slices.
+    /// inside a single read-lock snapshot pass so dynamic key formatters never return dangling slices.
     pub fn sortByRttWithBuf(
         self: *RttTracker,
         comptime T: type,
@@ -171,26 +295,12 @@ pub const RttTracker = struct {
         key_fn: *const fn (item: T, buf: []u8) []const u8,
         rnd: ?std.Random,
     ) void {
-        if (items.len <= 1) return;
-
-        if (rnd) |r| {
-            r.shuffle(T, items);
-        }
-
-        const Sorter = struct {
-            tracker: *RttTracker,
-            kfn: *const fn (item: T, buf: []u8) []const u8,
-
-            pub fn lessThan(ctx: @This(), a: T, b: T) bool {
-                var buf_a: [512]u8 = undefined;
-                var buf_b: [512]u8 = undefined;
-                const rtt_a = ctx.tracker.getRtt(ctx.kfn(a, &buf_a));
-                const rtt_b = ctx.tracker.getRtt(ctx.kfn(b, &buf_b));
-                return rtt_a < rtt_b;
+        const Adapter = struct {
+            fn call(kfn: *const fn (item: T, buf: []u8) []const u8, item: T, buf: []u8) []const u8 {
+                return kfn(item, buf);
             }
         };
-
-        std.mem.sort(T, items, Sorter{ .tracker = self, .kfn = key_fn }, Sorter.lessThan);
+        self.sortByRttImpl(T, items, *const fn (item: T, buf: []u8) []const u8, key_fn, Adapter.call, rnd);
     }
 };
 
@@ -361,4 +471,117 @@ test "rtt: sortByRttWithBuf formats keys safely without dangling slices" {
     try std.testing.expectEqualStrings("alpha.example", list[0].host);
     try std.testing.expectEqualStrings("beta.example", list[1].host);
     try std.testing.expectEqualStrings("gamma.example", list[2].host);
+}
+
+test "rtt: custom failure_penalty_ms triggers fast recovery" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    // Custom penalty 200ms (< DEFAULT_RTT_FAILURE_PENALTY_MS 1000ms), rtt_samples=3 -> alpha=0.5
+    tracker.setTuning(3, 200);
+
+    // Two failures: 10 + 200 = 210, then 210 + 200 = 410 (> 200, < 1000)
+    try tracker.recordFailure("8.8.8.8:53");
+    try tracker.recordFailure("8.8.8.8:53");
+    try std.testing.expectEqual(@as(u32, 410), tracker.getRtt("8.8.8.8:53"));
+
+    // Fast recovery should halve 410 -> 205 before EWMA: (205 * 0.5) + (10 * 0.5) = 107.5 -> 108
+    try tracker.recordSuccess("8.8.8.8:53", 10);
+    try std.testing.expectEqual(@as(u32, 108), tracker.getRtt("8.8.8.8:53"));
+}
+
+test "rtt: sortByRttWithBuf snapshots RTTs once per item and supports >64 items" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    const Item = struct {
+        id: u16,
+        calls: *usize,
+    };
+    const Helper = struct {
+        fn formatKey(item: Item, buf: []u8) []const u8 {
+            item.calls.* += 1;
+            return std.fmt.bufPrint(buf, "up-{d}", .{item.id}) catch "";
+        }
+    };
+
+    var list: [70]Item = undefined;
+    var format_calls: usize = 0;
+    for (0..list.len) |i| {
+        const rev_id: u16 = @intCast(list.len - 1 - i);
+        list[i] = .{ .id = rev_id, .calls = &format_calls };
+        var kbuf: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "up-{d}", .{i});
+        try tracker.recordSuccess(k, @intCast(10 + i * 5));
+    }
+
+    tracker.sortByRttWithBuf(Item, &list, Helper.formatKey, null);
+
+    // Single snapshot pass formats each item once instead of O(N log N) comparator calls
+    try std.testing.expectEqual(@as(usize, list.len), format_calls);
+    for (0..list.len) |i| {
+        try std.testing.expectEqual(@as(u16, @intCast(i)), list[i].id);
+    }
+}
+
+test "rtt: RW spinlock handles concurrent readers and writers safely" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    try tracker.recordSuccess("1.1.1.1:53", 10);
+    try tracker.recordSuccess("8.8.8.8:53", 50);
+
+    const Worker = struct {
+        fn reader(t: *RttTracker) void {
+            const KeyFn = struct {
+                fn get(s: []const u8, _: []u8) []const u8 {
+                    return s;
+                }
+            };
+            for (0..200) |_| {
+                var items = [_][]const u8{ "8.8.8.8:53", "1.1.1.1:53" };
+                t.sortByRttWithBuf([]const u8, &items, KeyFn.get, null);
+                _ = t.getRtt("1.1.1.1:53");
+            }
+        }
+
+        fn writer(t: *RttTracker) void {
+            for (0..100) |i| {
+                t.recordSuccess("1.1.1.1:53", @intCast(5 + (i % 20))) catch {};
+                t.recordFailure("8.8.8.8:53") catch {};
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    threads[0] = try std.Thread.spawn(.{}, Worker.reader, .{&tracker});
+    threads[1] = try std.Thread.spawn(.{}, Worker.reader, .{&tracker});
+    threads[2] = try std.Thread.spawn(.{}, Worker.writer, .{&tracker});
+    threads[3] = try std.Thread.spawn(.{}, Worker.reader, .{&tracker});
+    for (threads) |t| t.join();
+}
+
+test "rtt: consecutive successes decay penalty rapidly even below failure_penalty_ms" {
+    const allocator = std.testing.allocator;
+    var tracker = RttTracker.init(allocator);
+    defer tracker.deinit();
+
+    // Penalty -> 1010ms
+    try tracker.recordFailure("8.8.8.8:53");
+    try std.testing.expectEqual(@as(u32, 1010), tracker.getRtt("8.8.8.8:53"));
+
+    // 1st success (10ms): 1010 -> 505 -> 406 (now <= failure_penalty_ms 1000)
+    try tracker.recordSuccess("8.8.8.8:53", 10);
+    try std.testing.expectEqual(@as(u32, 406), tracker.getRtt("8.8.8.8:53"));
+
+    // 2nd, 3rd, 4th consecutive successes continue fast recovery instead of slow EWMA
+    try tracker.recordSuccess("8.8.8.8:53", 10);
+    try std.testing.expect(tracker.getRtt("8.8.8.8:53") < 200);
+    try tracker.recordSuccess("8.8.8.8:53", 10);
+    try std.testing.expect(tracker.getRtt("8.8.8.8:53") < 80);
+    try tracker.recordSuccess("8.8.8.8:53", 10);
+    try std.testing.expect(tracker.getRtt("8.8.8.8:53") <= 35);
 }

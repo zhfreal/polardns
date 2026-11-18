@@ -20,7 +20,7 @@ const CustomTagEntry = struct {
 };
 
 var custom_tags: [MAX_CUSTOM_TAGS]CustomTagEntry = undefined;
-var custom_tags_count: usize = 0;
+var custom_tags_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 var tag_mutex: std.atomic.Mutex = .unlocked;
 
 const USER_FALLBACK_NAMES: [256][]const u8 = blk: {
@@ -33,8 +33,16 @@ const USER_FALLBACK_NAMES: [256][]const u8 = blk: {
 };
 
 fn lockTagMutex() void {
+    const SPIN_LIMIT: usize = 64;
+    var spins: usize = 0;
     while (!tag_mutex.tryLock()) {
-        std.atomic.spinLoopHint();
+        spins += 1;
+        if (spins >= SPIN_LIMIT) {
+            std.Thread.yield() catch {};
+            spins = 0;
+        } else {
+            std.atomic.spinLoopHint();
+        }
     }
 }
 
@@ -71,11 +79,10 @@ pub const Tag = union(enum) {
             .hosts => "hosts",
             .adblock => "adblock",
             .custom => |v| {
-                lockTagMutex();
-                defer tag_mutex.unlock();
+                const count = custom_tags_count.load(.acquire);
                 if (v >= TAG_USER and v <= TAG_MAX) {
                     const idx = v - TAG_USER;
-                    if (idx < custom_tags_count) {
+                    if (idx < count) {
                         return custom_tags[idx].slice();
                     }
                 }
@@ -84,9 +91,26 @@ pub const Tag = union(enum) {
         };
     }
 
-    /// Format tag name into caller-provided buffer (never aliases shared threadlocal state).
+    /// Format tag name into caller-provided buffer (safe against concurrent resetCustomTags).
     pub fn formatName(self: Tag, buf: []u8) []const u8 {
-        const s = self.name();
+        const s: []const u8 = switch (self) {
+            .direct => "direct",
+            .proxy => "proxy",
+            .hosts => "hosts",
+            .adblock => "adblock",
+            .custom => |v| {
+                lockTagMutex();
+                defer tag_mutex.unlock();
+                const count = custom_tags_count.load(.monotonic);
+                const src = if (v >= TAG_USER and v <= TAG_MAX and (v - TAG_USER) < count)
+                    custom_tags[v - TAG_USER].slice()
+                else
+                    USER_FALLBACK_NAMES[v];
+                const n = @min(src.len, buf.len);
+                @memcpy(buf[0..n], src[0..n]);
+                return buf[0..n];
+            },
+        };
         const n = @min(s.len, buf.len);
         @memcpy(buf[0..n], s[0..n]);
         return buf[0..n];
@@ -107,7 +131,7 @@ pub const Tag = union(enum) {
         if (std.mem.eql(u8, s, "direct") or std.mem.eql(u8, s, "polar") or std.mem.eql(u8, s, "chn")) {
             return .direct;
         }
-        if (std.mem.eql(u8, s, "proxy") or std.mem.eql(u8, s, "gfw")) {
+        if (std.mem.eql(u8, s, "proxy") or std.mem.eql(u8, s, "gfw") or std.mem.eql(u8, s, "trust")) {
             return .proxy;
         }
         if (std.mem.eql(u8, s, "hosts")) {
@@ -117,15 +141,59 @@ pub const Tag = union(enum) {
             return .adblock;
         }
 
-        lockTagMutex();
-        defer tag_mutex.unlock();
+        const count = custom_tags_count.load(.acquire);
         var i: usize = 0;
-        while (i < custom_tags_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             if (std.mem.eql(u8, custom_tags[i].slice(), s)) {
                 return Tag{ .custom = @intCast(TAG_USER + i) };
             }
         }
         return null;
+    }
+
+    /// Lock-free case-insensitive tag lookup (supporting built-in aliases and registered custom tags).
+    pub fn fromNameIgnoreCase(s: []const u8) ?Tag {
+        if (std.ascii.eqlIgnoreCase(s, "direct") or std.ascii.eqlIgnoreCase(s, "polar") or std.ascii.eqlIgnoreCase(s, "chn")) {
+            return .direct;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "proxy") or std.ascii.eqlIgnoreCase(s, "gfw") or std.ascii.eqlIgnoreCase(s, "trust")) {
+            return .proxy;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "hosts")) {
+            return .hosts;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "adblock") or std.ascii.eqlIgnoreCase(s, "block")) {
+            return .adblock;
+        }
+
+        const count = custom_tags_count.load(.acquire);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(custom_tags[i].slice(), s)) {
+                return Tag{ .custom = @intCast(TAG_USER + i) };
+            }
+        }
+        return null;
+    }
+
+    /// Lock-free case-insensitive check whether `self` matches `s` (including built-in aliases).
+    pub fn eqlNameIgnoreCase(self: Tag, s: []const u8) bool {
+        return switch (self) {
+            .direct => std.ascii.eqlIgnoreCase(s, "direct") or std.ascii.eqlIgnoreCase(s, "polar") or std.ascii.eqlIgnoreCase(s, "chn"),
+            .proxy => std.ascii.eqlIgnoreCase(s, "proxy") or std.ascii.eqlIgnoreCase(s, "gfw") or std.ascii.eqlIgnoreCase(s, "trust"),
+            .hosts => std.ascii.eqlIgnoreCase(s, "hosts"),
+            .adblock => std.ascii.eqlIgnoreCase(s, "adblock") or std.ascii.eqlIgnoreCase(s, "block"),
+            .custom => |v| {
+                const count = custom_tags_count.load(.acquire);
+                if (v >= TAG_USER and v <= TAG_MAX) {
+                    const idx = v - TAG_USER;
+                    if (idx < count) {
+                        return std.ascii.eqlIgnoreCase(custom_tags[idx].slice(), s);
+                    }
+                }
+                return std.ascii.eqlIgnoreCase(USER_FALLBACK_NAMES[v], s);
+            },
+        };
     }
 
     /// Register a user-defined tag.
@@ -144,22 +212,23 @@ pub const Tag = union(enum) {
         defer tag_mutex.unlock();
 
         // Double check under lock
+        const count = custom_tags_count.load(.monotonic);
         var i: usize = 0;
-        while (i < custom_tags_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             if (std.mem.eql(u8, custom_tags[i].slice(), s)) {
                 return Tag{ .custom = @intCast(TAG_USER + i) };
             }
         }
 
-        if (custom_tags_count >= MAX_CUSTOM_TAGS) {
+        if (count >= MAX_CUSTOM_TAGS) {
             return error.OutOfTags;
         }
 
-        const new_id: u8 = @intCast(TAG_USER + custom_tags_count);
-        var entry = &custom_tags[custom_tags_count];
+        const new_id: u8 = @intCast(TAG_USER + count);
+        var entry = &custom_tags[count];
         entry.len = @intCast(s.len);
         @memcpy(entry.buf[0..s.len], s);
-        custom_tags_count += 1;
+        custom_tags_count.store(count + 1, .release);
 
         return Tag{ .custom = new_id };
     }
@@ -172,7 +241,7 @@ pub const Tag = union(enum) {
 pub fn resetCustomTags() void {
     lockTagMutex();
     defer tag_mutex.unlock();
-    custom_tags_count = 0;
+    custom_tags_count.store(0, .release);
 }
 
 test "tag to_name" {
@@ -189,6 +258,7 @@ test "tag from_name aliases" {
 
     try std.testing.expect(Tag.fromName("proxy").?.eql(Tag.Proxy));
     try std.testing.expect(Tag.fromName("gfw").?.eql(Tag.Proxy));
+    try std.testing.expect(Tag.fromName("trust").?.eql(Tag.Proxy));
 
     try std.testing.expect(Tag.fromName("hosts").?.eql(Tag.Hosts));
 
@@ -261,4 +331,17 @@ test "tag unregistered custom name does not alias across calls" {
 
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("<user-200>", Tag.Custom(200).formatName(&buf));
+}
+
+test "tag case-insensitive helpers" {
+    resetCustomTags();
+    defer resetCustomTags();
+
+    const netflix = try Tag.register("Netflix");
+    try std.testing.expect(Tag.fromNameIgnoreCase("DIRECT").?.eql(Tag.Direct));
+    try std.testing.expect(Tag.fromNameIgnoreCase("GFW").?.eql(Tag.Proxy));
+    try std.testing.expect(Tag.fromNameIgnoreCase("netflix").?.eql(netflix));
+    try std.testing.expect(netflix.eqlNameIgnoreCase("NETFLIX"));
+    try std.testing.expect(Tag.Direct.eqlNameIgnoreCase("CHN"));
+    try std.testing.expect(!Tag.Direct.eqlNameIgnoreCase("netflix"));
 }

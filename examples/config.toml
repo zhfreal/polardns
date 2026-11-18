@@ -84,12 +84,12 @@ udp_only = false
 # Disable binding to IPv6 Link-Local (fe80::/10) addresses for TLS listeners
 # no_ipv6_link_local = false
 
-# Enable DNS-over-TLS (DoT) listener (Experimental / In-development)
-# enable_dot = false
+# Enable DNS-over-TLS (DoT) listener
+enable_dot = false
 dot_port = [853]
 
-# Enable DNS-over-HTTPS (DoH) listener (Experimental / In-development)
-# enable_doh = false
+# Enable DNS-over-HTTPS (DoH) listener
+enable_doh = false
 doh_port = [443]
 doh_path = "/dns-query"
 
@@ -116,6 +116,9 @@ cert_pairs = [
 
 # Reject local TLS handshakes without a matching DNS SNI name
 strict_sni = false
+
+# Enable legacy TLS 1.2 support alongside TLS 1.3 (requires -Denable-tls12=true at build time)
+enable_tls12 = false
 
 # ==============================================================================
 # 3. UPSTREAM DNS CONFIGURATION & ROUTING TARGET SETS

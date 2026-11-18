@@ -1,6 +1,7 @@
 //! General string, parsing, and socket configuration utilities for PolarDNS.
 
 const std = @import("std");
+const os_compat = @import("os_compat.zig");
 const builtin = @import("builtin");
 pub const net = std.Io.net;
 
@@ -10,30 +11,30 @@ pub fn parsePort(s: []const u8) ?u16 {
 }
 
 pub const SockAddr = extern union {
-    any: std.posix.sockaddr,
-    in: std.posix.sockaddr.in,
-    in6: std.posix.sockaddr.in6,
-    storage: std.posix.sockaddr.storage,
+    any: os_compat.posix.sockaddr,
+    in: os_compat.posix.sockaddr.in,
+    in6: os_compat.posix.sockaddr.in6,
+    storage: os_compat.posix.sockaddr.storage,
 };
 
 /// Convert an IpAddress to a SockAddr union and its length.
-pub fn toSockaddr(addr: net.IpAddress) struct { sa: SockAddr, len: std.posix.socklen_t } {
+pub fn toSockaddr(addr: net.IpAddress) struct { sa: SockAddr, len: os_compat.posix.socklen_t } {
     var res: SockAddr = std.mem.zeroes(SockAddr);
     switch (addr) {
         .ip4 => |ip4| {
             res.in = .{
-                .family = std.posix.AF.INET,
+                .family = os_compat.posix.AF.INET,
                 .port = std.mem.nativeToBig(u16, ip4.port),
                 .addr = @as(u32, @bitCast(ip4.bytes)),
             };
             return .{
                 .sa = res,
-                .len = @sizeOf(std.posix.sockaddr.in),
+                .len = @sizeOf(os_compat.posix.sockaddr.in),
             };
         },
         .ip6 => |ip6| {
             res.in6 = .{
-                .family = std.posix.AF.INET6,
+                .family = os_compat.posix.AF.INET6,
                 .port = std.mem.nativeToBig(u16, ip6.port),
                 .flowinfo = ip6.flow,
                 .addr = ip6.bytes,
@@ -41,24 +42,24 @@ pub fn toSockaddr(addr: net.IpAddress) struct { sa: SockAddr, len: std.posix.soc
             };
             return .{
                 .sa = res,
-                .len = @sizeOf(std.posix.sockaddr.in6),
+                .len = @sizeOf(os_compat.posix.sockaddr.in6),
             };
         },
     }
 }
 
-/// Convert a std.posix.sockaddr to an IpAddress if family is AF_INET or AF_INET6.
-pub fn fromSockaddr(sa: *const std.posix.sockaddr) ?net.IpAddress {
-    if (sa.family == std.posix.AF.INET) {
-        const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(sa));
+/// Convert a os_compat.posix.sockaddr to an IpAddress if family is AF_INET or AF_INET6.
+pub fn fromSockaddr(sa: *const os_compat.posix.sockaddr) ?net.IpAddress {
+    if (sa.family == os_compat.posix.AF.INET) {
+        const in: *const os_compat.posix.sockaddr.in = @ptrCast(@alignCast(sa));
         return .{
             .ip4 = .{
                 .bytes = @as([4]u8, @bitCast(in.addr)),
                 .port = std.mem.bigToNative(u16, in.port),
             },
         };
-    } else if (sa.family == std.posix.AF.INET6) {
-        const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
+    } else if (sa.family == os_compat.posix.AF.INET6) {
+        const in6: *const os_compat.posix.sockaddr.in6 = @ptrCast(@alignCast(sa));
         return .{
             .ip6 = .{
                 .bytes = in6.addr,
@@ -129,11 +130,23 @@ pub fn isInterfaceExcluded(name: []const u8, except_list: []const []const u8) bo
 /// Resolve network interface name (e.g. "eth0") to its OS interface index (scope ID).
 pub fn resolveScopeId(iface: []const u8) ?u32 {
     if (iface.len == 0 or iface.len >= 16) return null;
+    if (!os_compat.is_linux) {
+        if (os_compat.is_macos) {
+            const DarwinIf = struct {
+                extern "c" fn if_nametoindex(ifname: [*:0]const u8) c_uint;
+            };
+            var name_z: [16:0]u8 = @splat(0);
+            @memcpy(name_z[0..iface.len], iface);
+            const idx = DarwinIf.if_nametoindex(&name_z);
+            return if (idx > 0) @intCast(idx) else null;
+        }
+        return if (std.mem.eql(u8, iface, "lo")) 1 else null;
+    }
 
-    const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    if (std.posix.errno(rc) != .SUCCESS) return null;
-    const fd: std.posix.system.fd_t = @intCast(rc);
-    defer _ = std.posix.system.close(fd);
+    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    if (os_compat.posix.errno(rc) != .SUCCESS) return null;
+    const fd: os_compat.posix.system.fd_t = @intCast(rc);
+    defer _ = os_compat.posix.system.close(fd);
 
     var ifr: extern struct {
         name: [16]u8 = std.mem.zeroes([16]u8),
@@ -144,96 +157,107 @@ pub fn resolveScopeId(iface: []const u8) ?u32 {
     ifr.name[iface.len] = 0;
 
     const SIOCGIFINDEX: u32 = 0x8933;
-    const io_rc = std.posix.system.ioctl(fd, SIOCGIFINDEX, @intFromPtr(&ifr));
-    if (std.posix.errno(io_rc) != .SUCCESS) return null;
+    const io_rc = os_compat.posix.system.ioctl(fd, SIOCGIFINDEX, @intFromPtr(&ifr));
+    if (os_compat.posix.errno(io_rc) != .SUCCESS) return null;
     if (ifr.ifindex > 0) return @intCast(ifr.ifindex);
     return null;
 }
 
 /// Enable or disable SO_REUSEADDR.
-pub fn setReuseAddr(fd: std.posix.system.fd_t, enable: bool) !void {
+pub fn setReuseAddr(fd: os_compat.posix.system.fd_t, enable: bool) !void {
     const val: c_int = if (enable) 1 else 0;
-    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&val));
+    try os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEADDR, std.mem.asBytes(&val));
 }
 
 /// Enable or disable SO_REUSEPORT.
-pub fn setReusePort(fd: std.posix.system.fd_t, enable: bool) !void {
+pub fn setReusePort(fd: os_compat.posix.system.fd_t, enable: bool) !void {
+    if (os_compat.is_windows) return;
     const val: c_int = if (enable) 1 else 0;
-    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&val));
+    try os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.REUSEPORT, std.mem.asBytes(&val));
 }
 
 /// Enable IPV6_V6ONLY to prevent hybrid IPv4-mapped IPv6 sockets.
-pub fn setOnlyIpv6(fd: std.posix.system.fd_t, enable: bool) !void {
+pub fn setOnlyIpv6(fd: os_compat.posix.system.fd_t, enable: bool) !void {
     const val: c_int = if (enable) 1 else 0;
-    try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.V6ONLY, std.mem.asBytes(&val));
+    try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IPV6, os_compat.posix.IPV6.V6ONLY, std.mem.asBytes(&val));
 }
 
 /// Enable IP_FREEBIND or IPV6_FREEBIND (allows binding to non-local or unassigned IP).
-pub fn setFreebind(fd: std.posix.system.fd_t, is_ipv6: bool) !void {
+pub fn setFreebind(fd: os_compat.posix.system.fd_t, is_ipv6: bool) !void {
+    if (!os_compat.is_linux) return;
     const val: c_int = 1;
     if (!is_ipv6) {
-        try std.posix.setsockopt(fd, std.posix.IPPROTO.IP, std.posix.IP.FREEBIND, std.mem.asBytes(&val));
+        try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IP, os_compat.posix.IP.FREEBIND, std.mem.asBytes(&val));
     } else {
-        try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.FREEBIND, std.mem.asBytes(&val));
+        try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IPV6, os_compat.posix.IPV6.FREEBIND, std.mem.asBytes(&val));
     }
 }
 
-/// Bind socket to a specific network interface via SO_BINDTODEVICE.
-pub fn setBindToDevice(fd: std.posix.system.fd_t, iface: []const u8) !void {
+/// Bind socket to a specific network interface via SO_BINDTODEVICE (Linux) or IP_BOUND_IF (macOS).
+pub fn setBindToDevice(fd: os_compat.posix.system.fd_t, iface: []const u8) !void {
     if (iface.len == 0) return;
-    var buf: [16]u8 = std.mem.zeroes([16]u8);
-    const copy_len = @min(iface.len, 15);
-    @memcpy(buf[0..copy_len], iface[0..copy_len]);
-    buf[copy_len] = 0;
-    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.BINDTODEVICE, buf[0 .. copy_len + 1]);
+    if (os_compat.is_linux) {
+        var buf: [16]u8 = std.mem.zeroes([16]u8);
+        const copy_len = @min(iface.len, 15);
+        @memcpy(buf[0..copy_len], iface[0..copy_len]);
+        buf[copy_len] = 0;
+        try os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.BINDTODEVICE, buf[0 .. copy_len + 1]);
+    } else if (os_compat.is_macos) {
+        if (resolveScopeId(iface)) |idx| {
+            const val: c_uint = idx;
+            const IP_BOUND_IF: u32 = 25;
+            try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IP, IP_BOUND_IF, std.mem.asBytes(&val));
+        }
+    }
 }
 
 /// Set socket firewall mark via SO_MARK (Linux only).
-pub fn setSocketMark(fd: std.posix.system.fd_t, mark: u32) !void {
+pub fn setSocketMark(fd: os_compat.posix.system.fd_t, mark: u32) !void {
+    if (!os_compat.is_linux) return;
     const val: c_uint = mark;
-    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.MARK, std.mem.asBytes(&val));
+    try os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.MARK, std.mem.asBytes(&val));
 }
 
 /// Enable packet info receipt (IP_PKTINFO for IPv4, IPV6_RECVPKTINFO for IPv6).
-pub fn setPktInfo(fd: std.posix.system.fd_t, is_ipv6: bool) !void {
+pub fn setPktInfo(fd: os_compat.posix.system.fd_t, is_ipv6: bool) !void {
     const val: c_int = 1;
     if (!is_ipv6) {
-        try std.posix.setsockopt(fd, std.posix.IPPROTO.IP, std.posix.IP.PKTINFO, std.mem.asBytes(&val));
+        try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IP, os_compat.posix.IP.PKTINFO, std.mem.asBytes(&val));
     } else {
-        try std.posix.setsockopt(fd, std.posix.IPPROTO.IPV6, std.posix.IPV6.RECVPKTINFO, std.mem.asBytes(&val));
+        try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IPV6, os_compat.posix.IPV6.RECVPKTINFO, std.mem.asBytes(&val));
     }
 }
 
 /// Set non-blocking mode on a file descriptor.
-pub fn setNonBlocking(fd: std.posix.system.fd_t, enable: bool) !void {
-    const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
-    if (std.posix.errno(rc) != .SUCCESS) return error.FcntlFailed;
+pub fn setNonBlocking(fd: os_compat.posix.system.fd_t, enable: bool) !void {
+    const rc = os_compat.posix.system.fcntl(fd, os_compat.posix.F.GETFL, @as(usize, 0));
+    if (os_compat.posix.errno(rc) != .SUCCESS) return error.FcntlFailed;
     var flags: u32 = @intCast(rc);
-    const nonblock = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
+    const nonblock = @as(u32, @bitCast(os_compat.posix.O{ .NONBLOCK = true }));
     if (enable) {
         flags |= nonblock;
     } else {
         flags &= ~nonblock;
     }
-    const set_rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, flags);
-    if (std.posix.errno(set_rc) != .SUCCESS) return error.FcntlFailed;
+    const set_rc = os_compat.posix.system.fcntl(fd, os_compat.posix.F.SETFL, flags);
+    if (os_compat.posix.errno(set_rc) != .SUCCESS) return error.FcntlFailed;
 }
 
 /// Set socket send and receive buffer sizes.
-pub fn setBufferSize(fd: std.posix.system.fd_t, recv_size: usize, send_size: usize) !void {
+pub fn setBufferSize(fd: os_compat.posix.system.fd_t, recv_size: usize, send_size: usize) !void {
     if (recv_size > 0) {
         const val: c_int = @intCast(recv_size);
-        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&val)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.RCVBUF, std.mem.asBytes(&val)) catch {};
     }
     if (send_size > 0) {
         const val: c_int = @intCast(send_size);
-        _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&val)) catch {};
+        _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.SNDBUF, std.mem.asBytes(&val)) catch {};
     }
 }
 
 /// Configure listener socket with PolarDNS cross-platform options and interface constraints.
 pub fn configureListenerSocket(
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     addr: net.IpAddress,
     iface: ?[]const u8,
     is_udp: bool,
@@ -278,7 +302,7 @@ pub fn configureListenerSocket(
 
 /// Configure outbound socket (used for sending queries to upstreams).
 pub fn configureOutboundSocket(
-    fd: std.posix.system.fd_t,
+    fd: os_compat.posix.system.fd_t,
     is_ipv6: bool,
     mark: ?u32,
     iface: ?[]const u8,
@@ -308,17 +332,19 @@ pub const ifaddrs = extern struct {
     ifa_next: ?*ifaddrs,
     ifa_name: ?[*:0]const u8,
     ifa_flags: c_uint,
-    ifa_addr: ?*std.posix.sockaddr,
-    ifa_netmask: ?*std.posix.sockaddr,
+    ifa_addr: ?*os_compat.posix.sockaddr,
+    ifa_netmask: ?*os_compat.posix.sockaddr,
     ifa_ifu: extern union {
-        ifu_broadaddr: ?*std.posix.sockaddr,
-        ifu_dstaddr: ?*std.posix.sockaddr,
+        ifu_broadaddr: ?*os_compat.posix.sockaddr,
+        ifu_dstaddr: ?*os_compat.posix.sockaddr,
     },
     ifa_data: ?*anyopaque,
 };
 
-pub extern "c" fn getifaddrs(ifap: *?*ifaddrs) c_int;
-pub extern "c" fn freeifaddrs(ifa: ?*ifaddrs) void;
+const PosixIfaddrs = struct {
+    extern "c" fn getifaddrs(ifap: *?*ifaddrs) c_int;
+    extern "c" fn freeifaddrs(ifa: ?*ifaddrs) void;
+};
 
 /// Get all active network interfaces and their bound IP addresses.
 /// Link-local IPv4 addresses (169.254.x.x) are filtered out.
@@ -331,9 +357,20 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
         list.deinit(allocator);
     }
 
+    if (os_compat.is_windows) {
+        const lo_name = try allocator.dupe(u8, "lo");
+        errdefer allocator.free(lo_name);
+        try list.append(allocator, .{
+            .name = lo_name,
+            .addr = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } },
+            .scope_id = 1,
+        });
+        return list.toOwnedSlice(allocator);
+    }
+
     var ifap: ?*ifaddrs = null;
-    if (getifaddrs(&ifap) != 0) return list.toOwnedSlice(allocator);
-    defer freeifaddrs(ifap);
+    if (PosixIfaddrs.getifaddrs(&ifap) != 0) return list.toOwnedSlice(allocator);
+    defer PosixIfaddrs.freeifaddrs(ifap);
 
     var cur = ifap;
     while (cur) |ifa| : (cur = ifa.ifa_next) {
@@ -341,8 +378,8 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
         const sa = ifa.ifa_addr.?;
         const raw_name = std.mem.span(ifa.ifa_name.?);
 
-        if (sa.family == std.posix.AF.INET) {
-            const in = @as(*const std.posix.sockaddr.in, @ptrCast(@alignCast(sa)));
+        if (sa.family == os_compat.posix.AF.INET) {
+            const in = @as(*const os_compat.posix.sockaddr.in, @ptrCast(@alignCast(sa)));
             const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
             if (isIpv4LinkLocal(bytes)) continue;
 
@@ -359,8 +396,8 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
                 .addr = net_addr,
                 .scope_id = null,
             });
-        } else if (sa.family == std.posix.AF.INET6) {
-            const in6 = @as(*const std.posix.sockaddr.in6, @ptrCast(@alignCast(sa)));
+        } else if (sa.family == os_compat.posix.AF.INET6) {
+            const in6 = @as(*const os_compat.posix.sockaddr.in6, @ptrCast(@alignCast(sa)));
             const scope_id = if (in6.scope_id != 0)
                 in6.scope_id
             else
@@ -464,10 +501,10 @@ test "utils: resolveScopeId" {
 }
 
 test "utils: socket options" {
-    const rc = std.posix.system.socket(std.posix.AF.INET, std.posix.SOCK.DGRAM, 0);
-    try std.testing.expect(std.posix.errno(rc) == .SUCCESS);
-    const fd: std.posix.system.fd_t = @intCast(rc);
-    defer _ = std.posix.system.close(fd);
+    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(rc) == .SUCCESS);
+    const fd: os_compat.posix.system.fd_t = @intCast(rc);
+    defer _ = os_compat.posix.system.close(fd);
 
     try setReuseAddr(fd, true);
     try setReusePort(fd, true);
@@ -506,14 +543,14 @@ test "utils: getAllInterfaces and getInterfaceAddrs" {
 test "utils: toSockaddr and fromSockaddr" {
     const ip4 = try net.IpAddress.parse("1.2.3.4", 8080);
     const sa_res4 = toSockaddr(ip4);
-    try std.testing.expectEqual(@as(u32, @sizeOf(std.posix.sockaddr.in)), sa_res4.len);
+    try std.testing.expectEqual(@as(u32, @sizeOf(os_compat.posix.sockaddr.in)), sa_res4.len);
     const back4 = fromSockaddr(&sa_res4.sa.any).?;
     try std.testing.expectEqual(ip4.ip4.port, back4.ip4.port);
     try std.testing.expectEqualSlices(u8, &ip4.ip4.bytes, &back4.ip4.bytes);
 
     const ip6 = try net.IpAddress.parse("2001:db8::1", 9090);
     const sa_res6 = toSockaddr(ip6);
-    try std.testing.expectEqual(@as(u32, @sizeOf(std.posix.sockaddr.in6)), sa_res6.len);
+    try std.testing.expectEqual(@as(u32, @sizeOf(os_compat.posix.sockaddr.in6)), sa_res6.len);
     const back6 = fromSockaddr(&sa_res6.sa.any).?;
     try std.testing.expectEqual(ip6.ip6.port, back6.ip6.port);
     try std.testing.expectEqualSlices(u8, &ip6.ip6.bytes, &back6.ip6.bytes);

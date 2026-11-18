@@ -6,15 +6,19 @@
 //! - Automatic unlinking of stale socket files before binding and safe teardown ordering
 
 const std = @import("std");
-const linux = std.os.linux;
-const posix = std.posix;
+const os_compat = @import("../os_compat.zig");
+const linux = os_compat.linux;
+const posix = os_compat.posix;
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
+const udp = @import("udp.zig");
 const event_loop = @import("../event_loop.zig");
 const timer = @import("../timer.zig");
 
 pub const DNS_MAX_PACKET_SIZE: usize = 65535;
+pub const INITIAL_CONN_BUF_SIZE: usize = 4096;
 pub const ACCEPT_ERROR_BACKOFF_MS: u64 = 10;
+pub const MAX_SUN_PATH: usize = @typeInfo(@FieldType(linux.sockaddr.un, "path")).array.len;
 
 pub const UnixQueryHandlerFn = *const fn (
     ctx: *anyopaque,
@@ -59,8 +63,7 @@ const UnixQueryJob = struct {
     fd: i32,
     client_addr: SocketAddr,
     query: []u8,
-    resp_backing: []u8,
-    resp_len: ?usize = null,
+    resp_data: ?[]u8 = null,
 };
 
 pub const UnixStreamServer = struct {
@@ -81,6 +84,8 @@ pub const UnixStreamServer = struct {
     next_conn_id: u64 = 1,
     completed_lock: timer.SpinLock = .{},
     completed_jobs: std.ArrayListUnmanaged(*UnixQueryJob) = .empty,
+    submitted_jobs: usize = 0,
+    resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -96,7 +101,7 @@ pub const UnixStreamServer = struct {
         else
             path_raw;
 
-        if (path.len == 0 or path.len >= 108) return error.InvalidPath;
+        if (path.len == 0 or path.len >= MAX_SUN_PATH) return error.InvalidPath;
 
         unlinkFile(path);
 
@@ -130,6 +135,7 @@ pub const UnixStreamServer = struct {
 
         const bind_rc = linux.bind(fd, @ptrCast(&addr_un), @sizeOf(linux.sockaddr.un));
         if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
+        errdefer unlinkFile(path);
 
         const listen_rc = linux.listen(fd, 128);
         if (linux.errno(listen_rc) != .SUCCESS) return error.ListenFailed;
@@ -172,7 +178,7 @@ pub const UnixStreamServer = struct {
             .allocator = allocator,
         };
 
-        self.thread = try std.Thread.spawn(.{}, reactorLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, reactorLoop, .{self});
         return self;
     }
 
@@ -185,12 +191,11 @@ pub const UnixStreamServer = struct {
         }
 
         self.worker_pool.deinit();
+        self.resp_pool.deinit(self.allocator);
 
         self.completed_lock.lock();
         for (self.completed_jobs.items) |job| {
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
+            self.freeQueryJob(job);
         }
         self.completed_jobs.deinit(self.allocator);
         self.completed_lock.unlock();
@@ -225,6 +230,15 @@ pub const UnixStreamServer = struct {
         var ev = linux.epoll_event{ .events = desired, .data = .{ .fd = conn.fd } };
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, conn.fd, &ev);
         conn.events = desired;
+    }
+
+    fn syncConnEvents(self: *UnixStreamServer, conn: *UnixConn) void {
+        const allow_in = !(conn.in_flight and conn.read_len >= conn.read_buf.len);
+        const need_out = conn.write_off < conn.write_buf.items.len;
+        var desired: u32 = linux.EPOLL.RDHUP;
+        if (allow_in) desired |= linux.EPOLL.IN;
+        if (need_out) desired |= linux.EPOLL.OUT;
+        self.updateConnEvents(conn, desired);
     }
 
     fn reactorLoop(self: *UnixStreamServer) void {
@@ -286,7 +300,7 @@ pub const UnixStreamServer = struct {
                 continue;
             }
 
-            const read_buf = self.allocator.alloc(u8, 2 + DNS_MAX_PACKET_SIZE) catch {
+            const read_buf = self.allocator.alloc(u8, INITIAL_CONN_BUF_SIZE) catch {
                 _ = linux.close(client_fd);
                 continue;
             };
@@ -353,6 +367,7 @@ pub const UnixStreamServer = struct {
                 self.closeConn(fd);
                 return;
             }
+            self.syncConnEvents(conn);
             if (eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
                 self.closeConn(fd);
                 return;
@@ -379,18 +394,16 @@ pub const UnixStreamServer = struct {
         if (query_len < 12 or query_len > DNS_MAX_PACKET_SIZE) {
             return false;
         }
+        if (2 + query_len > conn.read_buf.len) {
+            conn.read_buf = self.allocator.realloc(conn.read_buf, 2 + query_len) catch return false;
+        }
         if (conn.read_len < 2 + query_len) return true;
 
         const query_copy = self.allocator.alloc(u8, query_len) catch return false;
         @memcpy(query_copy, conn.read_buf[2 .. 2 + query_len]);
 
-        const resp_backing = self.allocator.alloc(u8, DNS_MAX_PACKET_SIZE) catch {
-            self.allocator.free(query_copy);
-            return false;
-        };
         const job = self.allocator.create(UnixQueryJob) catch {
             self.allocator.free(query_copy);
-            self.allocator.free(resp_backing);
             return false;
         };
         job.* = .{
@@ -399,8 +412,18 @@ pub const UnixStreamServer = struct {
             .fd = conn.fd,
             .client_addr = conn.client_addr,
             .query = query_copy,
-            .resp_backing = resp_backing,
+            .resp_data = null,
         };
+
+        self.completed_lock.lock();
+        self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
+            self.completed_lock.unlock();
+            self.allocator.free(query_copy);
+            self.allocator.destroy(job);
+            return false;
+        };
+        self.submitted_jobs += 1;
+        self.completed_lock.unlock();
 
         const consumed = 2 + query_len;
         if (conn.read_len > consumed) {
@@ -408,12 +431,15 @@ pub const UnixStreamServer = struct {
             conn.read_len -= consumed;
         } else {
             conn.read_len = 0;
+            event_loop.shrinkSliceToInitial(self.allocator, &conn.read_buf, INITIAL_CONN_BUF_SIZE);
         }
 
         conn.in_flight = true;
         self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            self.completed_lock.lock();
+            if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+            self.completed_lock.unlock();
             self.allocator.free(query_copy);
-            self.allocator.free(resp_backing);
             self.allocator.destroy(job);
             conn.in_flight = false;
             return false;
@@ -424,75 +450,97 @@ pub const UnixStreamServer = struct {
     fn executeQueryJob(ctx: *anyopaque) void {
         const job: *UnixQueryJob = @ptrCast(@alignCast(ctx));
         const self = job.server;
-        job.resp_len = self.handler(self.handler_ctx, job.query, job.client_addr, false, job.resp_backing);
+        if (self.resp_pool.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
+            defer self.resp_pool.release(self.allocator, resp_buf);
+            if (self.handler(self.handler_ctx, job.query, job.client_addr, false, resp_buf)) |r_len| {
+                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
+                    job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+                }
+            }
+        }
 
         self.completed_lock.lock();
-        self.completed_jobs.append(self.allocator, job) catch {
-            self.completed_lock.unlock();
-            self.allocator.free(job.query);
-            self.allocator.free(job.resp_backing);
-            self.allocator.destroy(job);
-            return;
-        };
+        self.completed_jobs.appendAssumeCapacity(job);
         self.completed_lock.unlock();
 
         const one: u64 = 1;
         _ = posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
     }
 
+    fn freeQueryJob(self: *UnixStreamServer, job: *UnixQueryJob) void {
+        self.allocator.free(job.query);
+        if (job.resp_data) |rd| self.allocator.free(rd);
+        self.allocator.destroy(job);
+    }
+
+    fn finishCompletedJob(self: *UnixStreamServer, job: *UnixQueryJob) void {
+        defer self.freeQueryJob(job);
+
+        const conn = self.conns.get(job.fd) orelse return;
+        if (conn.id != job.conn_id) return;
+
+        conn.in_flight = false;
+        const now = timer.nowMs();
+        conn.last_activity_ms = now;
+
+        if (job.resp_data) |resp_slice| {
+            if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
+                const r_len_u16: u16 = @intCast(resp_slice.len);
+                const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
+                conn.write_buf.appendSlice(self.allocator, &prefix) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+                conn.write_buf.appendSlice(self.allocator, resp_slice) catch {
+                    self.closeConn(conn.fd);
+                    return;
+                };
+                if (conn.write_started_ms == null) conn.write_started_ms = now;
+                if (!self.flushConnWrites(conn, now)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+                if (!self.tryDispatchFrame(conn)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+                self.syncConnEvents(conn);
+            } else {
+                self.closeConn(conn.fd);
+            }
+        } else {
+            self.closeConn(conn.fd);
+        }
+    }
+
     fn handleCompletedJobs(self: *UnixStreamServer) void {
         var drain: u64 = 0;
         _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
 
-        while (true) {
-            self.completed_lock.lock();
-            const job_opt: ?*UnixQueryJob = if (self.completed_jobs.items.len > 0)
-                self.completed_jobs.orderedRemove(0)
-            else
-                null;
-            self.completed_lock.unlock();
-
-            const job = job_opt orelse break;
+        var batch: std.ArrayListUnmanaged(*UnixQueryJob) = .empty;
+        if (event_loop.swapCompletedBatch(*UnixQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &batch)) {
+            var processed: usize = 0;
             defer {
-                self.allocator.free(job.query);
-                self.allocator.free(job.resp_backing);
-                self.allocator.destroy(job);
+                for (batch.items[processed..]) |rem| self.freeQueryJob(rem);
+                batch.deinit(self.allocator);
             }
-
-            const conn = self.conns.get(job.fd) orelse continue;
-            if (conn.id != job.conn_id) continue;
-
-            conn.in_flight = false;
-            const now = timer.nowMs();
-            conn.last_activity_ms = now;
-
-            if (job.resp_len) |r_len| {
-                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                    const r_len_u16: u16 = @intCast(r_len);
-                    const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
-                    conn.write_buf.appendSlice(self.allocator, &prefix) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                    conn.write_buf.appendSlice(self.allocator, job.resp_backing[0..r_len]) catch {
-                        self.closeConn(conn.fd);
-                        continue;
-                    };
-                    if (conn.write_started_ms == null) conn.write_started_ms = now;
-                    if (!self.flushConnWrites(conn, now)) {
-                        self.closeConn(conn.fd);
-                        continue;
-                    }
-                    if (!self.tryDispatchFrame(conn)) {
-                        self.closeConn(conn.fd);
-                        continue;
-                    }
-                } else {
-                    self.closeConn(conn.fd);
-                }
-            } else {
-                self.closeConn(conn.fd);
+            for (batch.items) |job| {
+                processed += 1;
+                self.finishCompletedJob(job);
             }
+            return;
+        }
+
+        while (true) {
+            const job_opt: ?*UnixQueryJob = blk: {
+                self.completed_lock.lock();
+                defer self.completed_lock.unlock();
+                if (self.completed_jobs.items.len == 0) break :blk null;
+                if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
+                break :blk self.completed_jobs.orderedRemove(0);
+            };
+            const job = job_opt orelse break;
+            self.finishCompletedJob(job);
         }
     }
 
@@ -502,7 +550,7 @@ pub const UnixStreamServer = struct {
             const n = linux.write(conn.fd, rem.ptr, rem.len);
             const err = linux.errno(n);
             if (err == .AGAIN) {
-                self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.RDHUP);
+                self.syncConnEvents(conn);
                 return true;
             }
             if (err == .INTR) continue;
@@ -512,10 +560,10 @@ pub const UnixStreamServer = struct {
             conn.write_off += @intCast(signed_n);
             conn.last_activity_ms = now;
         }
-        conn.write_buf.clearRetainingCapacity();
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
         conn.write_off = 0;
         conn.write_started_ms = null;
-        self.updateConnEvents(conn, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+        self.syncConnEvents(conn);
         return true;
     }
 
@@ -566,7 +614,7 @@ pub const UnixDatagramServer = struct {
         else
             path_raw;
 
-        if (path.len == 0 or path.len >= 108) return error.InvalidPath;
+        if (path.len == 0 or path.len >= MAX_SUN_PATH) return error.InvalidPath;
 
         unlinkFile(path);
 
@@ -590,6 +638,7 @@ pub const UnixDatagramServer = struct {
 
         const bind_rc = linux.bind(fd, @ptrCast(&addr_un), @sizeOf(linux.sockaddr.un));
         if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
+        errdefer unlinkFile(path);
 
         const cpus = std.Thread.getCpuCount() catch 1;
         const worker_count: usize = @min(@max(cpus, 1), 8);
@@ -620,7 +669,7 @@ pub const UnixDatagramServer = struct {
             for (threads[0..spawned]) |t| t.join();
         }
         for (0..worker_count) |i| {
-            threads[i] = try std.Thread.spawn(.{}, workerLoop, .{self});
+            threads[i] = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, workerLoop, .{self});
             spawned += 1;
         }
         return self;
@@ -662,7 +711,7 @@ pub const UnixDatagramServer = struct {
             };
 
             const poll_rc = linux.poll(&pfds, 2, 500);
-            if (poll_rc <= 0) continue;
+            if (linux.errno(poll_rc) != .SUCCESS or poll_rc == 0) continue;
             if ((pfds[1].revents & linux.POLL.IN) != 0) break;
             if ((pfds[0].revents & linux.POLL.IN) == 0) continue;
 
@@ -713,6 +762,7 @@ fn mockUnixHandler(
 }
 
 test "UnixStreamServer query and response" {
+    if (os_compat.is_windows) return;
     const allocator = std.testing.allocator;
     const test_sock = "/tmp/test_dns_stream.sock";
 
@@ -749,6 +799,7 @@ test "UnixStreamServer query and response" {
 }
 
 test "UnixDatagramServer query and response with multi-worker pool" {
+    if (os_compat.is_windows) return;
     const allocator = std.testing.allocator;
     const srv_sock = "/tmp/test_dns_dgram_srv.sock";
     const cli_sock = "/tmp/test_dns_dgram_cli.sock";

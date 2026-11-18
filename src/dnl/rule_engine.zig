@@ -1,4 +1,5 @@
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 const tag_mod = @import("../tag.zig");
 pub const Tag = tag_mod.Tag;
 pub const matcher_mod = @import("matcher.zig");
@@ -11,51 +12,22 @@ pub const enable_yaml: bool = build_info.enable_yaml;
 pub const enable_file_log: bool = build_info.enable_file_log;
 
 pub const RwLock = struct {
-    state: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-
-    const WRITER_BIT: u32 = 1 << 31;
+    inner: std.Io.RwLock = .init,
 
     pub fn lockShared(self: *RwLock) void {
-        var spins: usize = 0;
-        while (true) {
-            const s = self.state.load(.monotonic);
-            if (s & WRITER_BIT == 0) {
-                if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) {
-                    return;
-                }
-            }
-            spins += 1;
-            if (spins > 1000) {
-                std.Thread.yield() catch {};
-                spins = 0;
-            } else {
-                std.atomic.spinLoopHint();
-            }
-        }
+        self.inner.lockSharedUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn unlockShared(self: *RwLock) void {
-        _ = self.state.fetchSub(1, .release);
+        self.inner.unlockShared(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn lock(self: *RwLock) void {
-        var spins: usize = 0;
-        while (true) {
-            if (self.state.cmpxchgWeak(0, WRITER_BIT, .acquire, .monotonic) == null) {
-                return;
-            }
-            spins += 1;
-            if (spins > 1000) {
-                std.Thread.yield() catch {};
-                spins = 0;
-            } else {
-                std.atomic.spinLoopHint();
-            }
-        }
+        self.inner.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 
     pub fn unlock(self: *RwLock) void {
-        self.state.store(0, .release);
+        self.inner.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 };
 
@@ -104,17 +76,17 @@ pub const MatchLogger = struct {
             e.* = .{};
         }
 
-        const wfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const wfd_res = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
         const signed_wfd: isize = @bitCast(wfd_res);
         if (signed_wfd < 0) return error.EventfdInitFailed;
         const wake_fd: i32 = @intCast(signed_wfd);
-        errdefer _ = std.os.linux.close(wake_fd);
+        errdefer _ = os_compat.linux.close(wake_fd);
 
-        const sfd_res = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
+        const sfd_res = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
         const signed_sfd: isize = @bitCast(sfd_res);
         if (signed_sfd < 0) return error.EventfdInitFailed;
         const stop_fd: i32 = @intCast(signed_sfd);
-        errdefer _ = std.os.linux.close(stop_fd);
+        errdefer _ = os_compat.linux.close(stop_fd);
 
         const self = try allocator.create(MatchLogger);
         errdefer allocator.destroy(self);
@@ -135,24 +107,25 @@ pub const MatchLogger = struct {
         };
 
         try self.openFile();
+        errdefer self.closeFile();
 
         self.running.store(true, .release);
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerLoop, .{self});
 
         return self;
     }
 
     fn workerLoop(self: *MatchLogger) void {
-        var poll_fds = [_]std.os.linux.pollfd{
-            .{ .fd = self.wake_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
-            .{ .fd = self.stop_fd, .events = std.os.linux.POLL.IN, .revents = 0 },
+        var poll_fds = [_]os_compat.linux.pollfd{
+            .{ .fd = self.wake_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
+            .{ .fd = self.stop_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
         };
 
         while (self.running.load(.acquire)) {
             poll_fds[0].revents = 0;
             poll_fds[1].revents = 0;
 
-            const rc = std.os.linux.poll(&poll_fds, 2, 50);
+            const rc = os_compat.linux.poll(&poll_fds, 2, 50);
             const signed_rc: isize = @bitCast(rc);
             if (signed_rc <= 0) {
                 self.queue_lock.lock();
@@ -164,13 +137,13 @@ pub const MatchLogger = struct {
                 continue;
             }
 
-            if (poll_fds[1].revents & std.os.linux.POLL.IN != 0) {
+            if (poll_fds[1].revents & os_compat.linux.POLL.IN != 0) {
                 break;
             }
 
-            if (poll_fds[0].revents & std.os.linux.POLL.IN != 0) {
+            if (poll_fds[0].revents & os_compat.linux.POLL.IN != 0) {
                 var val: u64 = 0;
-                _ = std.os.linux.read(self.wake_fd, std.mem.asBytes(&val), 8);
+                _ = os_compat.linux.read(self.wake_fd, std.mem.asBytes(&val), 8);
             }
 
             self.flushPending();
@@ -204,10 +177,10 @@ pub const MatchLogger = struct {
                     const s = entry.slice();
                     var written: usize = 0;
                     while (written < s.len) {
-                        const rc = std.os.linux.write(fd, s[written..].ptr, s.len - written);
+                        const rc = os_compat.linux.write(fd, s[written..].ptr, s.len - written);
                         const signed: isize = @bitCast(rc);
                         if (signed < 0) {
-                            if (std.os.linux.errno(rc) == .INTR) continue;
+                            if (os_compat.linux.errno(rc) == .INTR) continue;
                             break;
                         }
                         if (signed == 0) break;
@@ -232,7 +205,7 @@ pub const MatchLogger = struct {
         if (!self.running.swap(false, .acq_rel)) return;
         if (self.stop_fd >= 0) {
             const val: u64 = 1;
-            _ = std.os.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
+            _ = os_compat.linux.write(self.stop_fd, std.mem.asBytes(&val), 8);
         }
         if (self.thread) |t| {
             t.join();
@@ -247,8 +220,8 @@ pub const MatchLogger = struct {
         for (self.queue) |*entry| {
             entry.freeBuf(self.allocator);
         }
-        if (self.wake_fd >= 0) _ = std.os.linux.close(self.wake_fd);
-        if (self.stop_fd >= 0) _ = std.os.linux.close(self.stop_fd);
+        if (self.wake_fd >= 0) _ = os_compat.linux.close(self.wake_fd);
+        if (self.stop_fd >= 0) _ = os_compat.linux.close(self.stop_fd);
         self.allocator.free(self.queue);
         self.allocator.free(self.path);
         self.allocator.destroy(self);
@@ -260,7 +233,7 @@ pub const MatchLogger = struct {
         @memcpy(path_z[0..self.path.len], self.path);
         path_z[self.path.len] = 0;
 
-        const res = std.os.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
+        const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
         const signed_res: isize = @bitCast(res);
         if (signed_res < 0) return error.OpenFileFailed;
         const fd: i32 = @intCast(signed_res);
@@ -271,7 +244,7 @@ pub const MatchLogger = struct {
     fn closeFile(self: *MatchLogger) void {
         const fd = self.fd.swap(-1, .acq_rel);
         if (fd >= 0) {
-            _ = std.os.linux.close(fd);
+            _ = os_compat.linux.close(fd);
         }
     }
 
@@ -291,39 +264,60 @@ pub const MatchLogger = struct {
         const total_len = domain.len + 1 + tag_name.len + 1 + rule.len + 1;
 
         var inline_tmp: [512]u8 = undefined;
-        var heap_tmp: ?[]u8 = null;
-        const formatted: []const u8 = if (total_len <= inline_tmp.len) blk: {
-            break :blk std.fmt.bufPrint(&inline_tmp, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
-        } else blk: {
-            const alloc_buf = std.fmt.allocPrint(self.allocator, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
-            heap_tmp = alloc_buf;
-            break :blk alloc_buf;
-        };
+        if (total_len <= inline_tmp.len) {
+            const formatted = std.fmt.bufPrint(&inline_tmp, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
+            var should_wake = false;
+
+            self.queue_lock.lock();
+            if (self.count < QUEUE_CAP) {
+                const entry = &self.queue[self.tail];
+                entry.freeBuf(self.allocator);
+                @memcpy(entry.inline_buf[0..formatted.len], formatted);
+                entry.len = formatted.len;
+                self.tail = (self.tail + 1) % QUEUE_CAP;
+                should_wake = (self.count == 0);
+                self.count += 1;
+            }
+            self.queue_lock.unlock();
+
+            if (should_wake and self.wake_fd >= 0) {
+                const val: u64 = 1;
+                _ = os_compat.linux.write(self.wake_fd, std.mem.asBytes(&val), 8);
+            }
+            return;
+        }
+
+        // Check capacity before heap-allocating oversized log entries.
+        self.queue_lock.lock();
+        const has_space = self.count < QUEUE_CAP;
+        self.queue_lock.unlock();
+        if (!has_space) return;
+
+        const alloc_buf = std.fmt.allocPrint(self.allocator, "{s},{s},{s}\n", .{ domain, tag_name, rule }) catch return;
+        var should_wake = false;
+        var enqueued = false;
 
         self.queue_lock.lock();
         if (self.count < QUEUE_CAP) {
             const entry = &self.queue[self.tail];
             entry.freeBuf(self.allocator);
-            if (heap_tmp) |hb| {
-                entry.heap_buf = hb;
-                entry.len = hb.len;
-                heap_tmp = null;
-            } else {
-                @memcpy(entry.inline_buf[0..formatted.len], formatted);
-                entry.len = formatted.len;
-            }
+            entry.heap_buf = alloc_buf;
+            entry.len = alloc_buf.len;
             self.tail = (self.tail + 1) % QUEUE_CAP;
+            should_wake = (self.count == 0);
             self.count += 1;
-
-            if (self.wake_fd >= 0) {
-                const val: u64 = 1;
-                _ = std.os.linux.write(self.wake_fd, std.mem.asBytes(&val), 8);
-            }
+            enqueued = true;
         }
         self.queue_lock.unlock();
 
-        if (heap_tmp) |hb| {
-            self.allocator.free(hb);
+        if (!enqueued) {
+            self.allocator.free(alloc_buf);
+            return;
+        }
+
+        if (should_wake and self.wake_fd >= 0) {
+            const val: u64 = 1;
+            _ = os_compat.linux.write(self.wake_fd, std.mem.asBytes(&val), 8);
         }
     }
 };
@@ -362,53 +356,138 @@ pub const RuleEngine = struct {
         }
     }
 
-    pub fn setLogger(self: *RuleEngine, logger: *MatchLogger) void {
+    /// Attach a MatchLogger (freeing any prior logger if overwritten).
+    /// Passing `null` detaches the logger without freeing it so callers managing
+    /// logger lifetime externally (e.g. shutdown sequence) can deinit it themselves.
+    pub fn setLogger(self: *RuleEngine, logger: ?*MatchLogger) void {
         self.lock.lock();
-        defer self.lock.unlock();
+        const old = self.logger;
         self.logger = logger;
+        self.lock.unlock();
+
+        if (logger != null) {
+            if (old) |prev| {
+                if (prev != logger.?) {
+                    prev.deinit();
+                }
+            }
+        }
+    }
+
+    fn copyPatternForLog(
+        self: *const RuleEngine,
+        pattern: []const u8,
+        stack_buf: *[512]u8,
+        heap_out: *?[]u8,
+    ) []const u8 {
+        if (pattern.len <= stack_buf.len) {
+            @memcpy(stack_buf[0..pattern.len], pattern);
+            return stack_buf[0..pattern.len];
+        }
+        if (self.allocator.dupe(u8, pattern)) |dup| {
+            heap_out.* = dup;
+            return dup;
+        } else |_| {
+            @memcpy(stack_buf, pattern[0..stack_buf.len]);
+            return stack_buf[0..];
+        }
     }
 
     pub fn checkAdblock(self: *const RuleEngine, domain: []const u8) ?[]const u8 {
-        var non_const = @constCast(self);
-        non_const.lock.lockShared();
-        defer non_const.lock.unlockShared();
+        var pat_stack: [512]u8 = undefined;
+        var pat_heap: ?[]u8 = null;
+        var pat_slice: []const u8 = "";
+        var matched = false;
+        var lg_opt: ?*MatchLogger = null;
 
-        if (self.adblock.count() == 0) return null;
+        {
+            var non_const = @constCast(self);
+            non_const.lock.lockShared();
+            defer non_const.lock.unlockShared();
 
-        if (self.adblock.match(domain)) |res| {
-            if (res.tag.eql(Tag.Adblock)) {
-                if (self.logger) |lg| {
-                    lg.log(domain, Tag.Adblock, res.pattern);
+            if (self.adblock.count() == 0) return null;
+
+            if (self.adblock.match(domain)) |res| {
+                if (res.tag.eql(Tag.Adblock)) {
+                    matched = true;
+                    lg_opt = self.logger;
+                    if (lg_opt != null) {
+                        pat_slice = self.copyPatternForLog(res.pattern, &pat_stack, &pat_heap);
+                    }
                 }
-                return res.pattern;
             }
+        }
+
+        if (matched) {
+            defer if (pat_heap) |ph| self.allocator.free(ph);
+            if (lg_opt) |lg| {
+                lg.log(domain, Tag.Adblock, pat_slice);
+            }
+            return "adblock";
         }
         return null;
     }
 
     pub fn getTag(self: *const RuleEngine, domain: []const u8, default_tag: Tag) Tag {
-        const res = self.getTagWithRule(domain, default_tag);
-        return res.tag;
-    }
+        var pat_stack: [512]u8 = undefined;
+        var pat_heap: ?[]u8 = null;
+        var pat_slice: []const u8 = "none";
+        var result_tag = default_tag;
+        var lg_opt: ?*MatchLogger = null;
 
-    pub fn getTagWithRule(self: *const RuleEngine, domain: []const u8, default_tag: Tag) struct { tag: Tag, rule: ?[]const u8 } {
-        var non_const = @constCast(self);
-        non_const.lock.lockShared();
-        defer non_const.lock.unlockShared();
+        {
+            var non_const = @constCast(self);
+            non_const.lock.lockShared();
+            defer non_const.lock.unlockShared();
 
-        if (self.routing.count() > 0) {
-            if (self.routing.match(domain)) |res| {
-                if (self.logger) |lg| {
-                    lg.log(domain, res.tag, res.pattern);
+            lg_opt = self.logger;
+            if (self.routing.count() > 0) {
+                if (self.routing.match(domain)) |res| {
+                    result_tag = res.tag;
+                    if (lg_opt != null) {
+                        pat_slice = self.copyPatternForLog(res.pattern, &pat_stack, &pat_heap);
+                    }
                 }
-                return .{ .tag = res.tag, .rule = res.pattern };
             }
         }
 
-        if (self.logger) |lg| {
-            lg.log(domain, default_tag, "none");
+        defer if (pat_heap) |ph| self.allocator.free(ph);
+        if (lg_opt) |lg| {
+            lg.log(domain, result_tag, pat_slice);
         }
-        return .{ .tag = default_tag, .rule = null };
+        return result_tag;
+    }
+
+    pub fn getTagWithRule(self: *const RuleEngine, domain: []const u8, default_tag: Tag) struct { tag: Tag, rule: ?[]const u8 } {
+        var pat_stack: [512]u8 = undefined;
+        var pat_heap: ?[]u8 = null;
+        var pat_slice: []const u8 = "none";
+        var result_tag = default_tag;
+        var matched_rule: ?[]const u8 = null;
+        var lg_opt: ?*MatchLogger = null;
+
+        {
+            var non_const = @constCast(self);
+            non_const.lock.lockShared();
+            defer non_const.lock.unlockShared();
+
+            lg_opt = self.logger;
+            if (self.routing.count() > 0) {
+                if (self.routing.match(domain)) |res| {
+                    result_tag = res.tag;
+                    matched_rule = "matched";
+                    if (lg_opt != null) {
+                        pat_slice = self.copyPatternForLog(res.pattern, &pat_stack, &pat_heap);
+                    }
+                }
+            }
+        }
+
+        defer if (pat_heap) |ph| self.allocator.free(ph);
+        if (lg_opt) |lg| {
+            lg.log(domain, result_tag, pat_slice);
+        }
+        return .{ .tag = result_tag, .rule = matched_rule };
     }
 
     pub fn loadAdblockFile(self: *RuleEngine, path_or_spec: []const u8) !void {
@@ -442,10 +521,11 @@ pub const RuleEngine = struct {
 
             try std.base64.standard.Decoder.decode(decoded_buf, b64_data);
             try self.parseContent(matcher, decoded_buf, target_tag, false, is_adblock);
+            matcher.compact();
             return;
         }
 
-        const is_yaml = if (enable_yaml)
+        const is_yaml = if (comptime enable_yaml)
             (std.mem.endsWith(u8, clean_path, ".yaml") or std.mem.endsWith(u8, clean_path, ".yml"))
         else
             false;
@@ -455,26 +535,30 @@ pub const RuleEngine = struct {
             if (self.cached_stdin) |cached| {
                 self.stdin_lock.unlock();
                 try self.parseContent(matcher, cached, target_tag, is_yaml, is_adblock);
+                matcher.compact();
                 return;
             }
             var stdin_content = std.ArrayListUnmanaged(u8).empty;
             defer stdin_content.deinit(self.allocator);
-            var stdin_chunk: [4096]u8 = undefined;
-            while (true) {
-                const rc = std.os.linux.read(0, &stdin_chunk, stdin_chunk.len);
-                const n_signed: isize = @bitCast(rc);
-                if (n_signed < 0) {
-                    if (std.os.linux.errno(rc) == .INTR) continue;
-                    self.stdin_lock.unlock();
-                    return error.ReadFailed;
+            {
+                errdefer self.stdin_lock.unlock();
+                var stdin_chunk: [4096]u8 = undefined;
+                while (true) {
+                    const rc = os_compat.linux.read(0, &stdin_chunk, stdin_chunk.len);
+                    const n_signed: isize = @bitCast(rc);
+                    if (n_signed < 0) {
+                        if (os_compat.linux.errno(rc) == .INTR) continue;
+                        return error.ReadFailed;
+                    }
+                    if (n_signed == 0) break;
+                    const n: usize = @intCast(n_signed);
+                    try stdin_content.appendSlice(self.allocator, stdin_chunk[0..n]);
                 }
-                if (n_signed == 0) break;
-                const n: usize = @intCast(n_signed);
-                try stdin_content.appendSlice(self.allocator, stdin_chunk[0..n]);
+                self.cached_stdin = self.allocator.dupe(u8, stdin_content.items) catch null;
             }
-            self.cached_stdin = self.allocator.dupe(u8, stdin_content.items) catch null;
             self.stdin_lock.unlock();
             try self.parseContent(matcher, stdin_content.items, target_tag, is_yaml, is_adblock);
+            matcher.compact();
             return;
         }
 
@@ -483,55 +567,102 @@ pub const RuleEngine = struct {
         @memcpy(path_z[0..clean_path.len], clean_path);
         path_z[clean_path.len] = 0;
 
-        const res = std.os.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
         const signed_res: isize = @bitCast(res);
         if (signed_res < 0) return error.FileNotFound;
         const fd: i32 = @intCast(signed_res);
-        defer _ = std.os.linux.close(fd);
+        defer _ = os_compat.linux.close(fd);
 
-        var content = std.ArrayListUnmanaged(u8).empty;
-        defer content.deinit(self.allocator);
+        const max_line_bytes: usize = 256 * 1024;
+        var leftover = std.ArrayListUnmanaged(u8).empty;
+        defer leftover.deinit(self.allocator);
+
+        var in_rule_array = false;
+        const effective_yaml = if (comptime enable_yaml) is_yaml else false;
 
         var chunk: [4096]u8 = undefined;
         while (true) {
-            const rc = std.os.linux.read(fd, &chunk, chunk.len);
+            const rc = os_compat.linux.read(fd, &chunk, chunk.len);
             const n_signed: isize = @bitCast(rc);
             if (n_signed < 0) {
-                if (std.os.linux.errno(rc) == .INTR) continue;
+                if (os_compat.linux.errno(rc) == .INTR) continue;
                 return error.ReadFailed;
             }
             if (n_signed == 0) break;
             const n: usize = @intCast(n_signed);
-            try content.appendSlice(self.allocator, chunk[0..n]);
+            var data: []const u8 = chunk[0..n];
+
+            if (leftover.items.len > 0) {
+                if (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
+                    if (leftover.items.len + nl > max_line_bytes) return error.LineTooLong;
+                    try leftover.appendSlice(self.allocator, data[0..nl]);
+                    try self.parseLine(matcher, leftover.items, target_tag, effective_yaml, is_adblock, &in_rule_array);
+                    leftover.clearRetainingCapacity();
+                    data = data[nl + 1 ..];
+                } else {
+                    if (leftover.items.len + data.len > max_line_bytes) return error.LineTooLong;
+                    try leftover.appendSlice(self.allocator, data);
+                    continue;
+                }
+            }
+
+            while (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
+                try self.parseLine(matcher, data[0..nl], target_tag, effective_yaml, is_adblock, &in_rule_array);
+                data = data[nl + 1 ..];
+            }
+            if (data.len > 0) {
+                if (data.len > max_line_bytes) return error.LineTooLong;
+                try leftover.appendSlice(self.allocator, data);
+            }
         }
 
-        try self.parseContent(matcher, content.items, target_tag, is_yaml, is_adblock);
+        if (leftover.items.len > 0) {
+            try self.parseLine(matcher, leftover.items, target_tag, effective_yaml, is_adblock, &in_rule_array);
+        }
+        matcher.compact();
+    }
+
+    fn parseLine(
+        self: *RuleEngine,
+        matcher: *DnlMatcher,
+        line_raw: []const u8,
+        default_tag: Tag,
+        is_yaml: bool,
+        is_adblock: bool,
+        in_rule_array: *bool,
+    ) !void {
+        _ = is_adblock;
+        var line = stripComment(line_raw);
+        line = std.mem.trim(u8, line, " \t\r\n");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) return;
+
+        if ((comptime enable_yaml) and is_yaml) {
+            if (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:")) {
+                in_rule_array.* = true;
+                return;
+            }
+            const is_indented = line_raw.len > 0 and (line_raw[0] == ' ' or line_raw[0] == '\t');
+            if (!is_indented and line[0] != '-') {
+                in_rule_array.* = false;
+                return;
+            }
+            if (in_rule_array.* and line[0] == '-') {
+                var item = std.mem.trim(u8, line[1..], " \t\r\n");
+                item = stripQuotes(item);
+                try self.parseRuleItem(matcher, item, default_tag);
+            }
+        } else {
+            try self.parseRuleItem(matcher, line, default_tag);
+        }
     }
 
     pub fn parseContent(self: *RuleEngine, matcher: *DnlMatcher, content: []const u8, default_tag: Tag, is_yaml_hint: bool, is_adblock: bool) !void {
-        _ = is_adblock;
         var in_rule_array = false;
-        const is_yaml = if (enable_yaml) is_yaml_hint else false;
+        const is_yaml = if (comptime enable_yaml) is_yaml_hint else false;
 
         var line_it = std.mem.splitScalar(u8, content, '\n');
         while (line_it.next()) |line_raw| {
-            var line = stripComment(line_raw);
-            line = std.mem.trim(u8, line, " \t\r\n");
-            if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
-
-            if (enable_yaml and is_yaml) {
-                if (std.mem.eql(u8, line, "payload:") or std.mem.eql(u8, line, "rules:")) {
-                    in_rule_array = true;
-                    continue;
-                }
-                if (in_rule_array and line[0] == '-') {
-                    var item = std.mem.trim(u8, line[1..], " \t\r\n");
-                    item = stripQuotes(item);
-                    try self.parseRuleItem(matcher, item, default_tag);
-                }
-            } else {
-                try self.parseRuleItem(matcher, line, default_tag);
-            }
+            try self.parseLine(matcher, line_raw, default_tag, is_yaml, is_adblock, &in_rule_array);
         }
     }
 
@@ -701,20 +832,27 @@ fn isIpAddr(token: []const u8) bool {
 
 pub fn buildNxdomain(query: []const u8, out_allocator: std.mem.Allocator) ![]u8 {
     if (query.len < 12) return error.InvalidQuery;
+    const qdcount = std.mem.readInt(u16, query[4..6], .big);
+    if (qdcount == 0) return error.InvalidQuery;
     var idx: usize = 12;
+    var terminated = false;
     while (idx < query.len) {
         const len = query[idx];
         if (len == 0) {
             idx += 1 + 4; // null byte + qtype(2) + qclass(2)
+            terminated = true;
             break;
         }
-        if ((len & 0xc0) == 0xc0) {
+        const tag_bits = len & 0xc0;
+        if (tag_bits == 0xc0) {
             idx += 2 + 4;
+            terminated = true;
             break;
         }
-        idx += 1 + len;
+        if (tag_bits != 0) return error.InvalidQuery;
+        idx += 1 + @as(usize, len);
     }
-    if (idx > query.len) return error.InvalidQuery;
+    if (!terminated or idx > query.len) return error.InvalidQuery;
 
     const total_len = idx;
     const out = try out_allocator.alloc(u8, total_len);
@@ -853,7 +991,7 @@ test "rule_engine match logging and reopen" {
 
     const log_path = "/tmp/test_polardns_match.log";
     const log_path_z = "/tmp/test_polardns_match.log\x00";
-    defer _ = std.os.linux.unlink(log_path_z.ptr);
+    defer _ = os_compat.linux.unlink(log_path_z.ptr);
 
     const logger = try MatchLogger.init(allocator, log_path);
     engine.setLogger(logger);
@@ -866,12 +1004,12 @@ test "rule_engine match logging and reopen" {
     _ = engine.getTag("google.com", Tag.Direct);
 
     // Verify log file has content
-    const fd_res = std.os.linux.open(log_path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_res = os_compat.linux.open(log_path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
     const fd: i32 = @intCast(fd_res);
     try std.testing.expect(fd >= 0);
     var buf: [256]u8 = undefined;
-    const n = std.os.linux.read(fd, &buf, buf.len);
-    _ = std.os.linux.close(fd);
+    const n = os_compat.linux.read(fd, &buf, buf.len);
+    _ = os_compat.linux.close(fd);
 
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "google.com,proxy,google.com") != null);
@@ -917,7 +1055,7 @@ test "rule_engine bare comma classical rules, non-YAML guard, and >512B MatchLog
     // 2. MatchLogger >512B entry without truncation or drop
     const log_path = "/tmp/test_polardns_long_match.log";
     const log_path_z = "/tmp/test_polardns_long_match.log\x00";
-    defer _ = std.os.linux.unlink(log_path_z.ptr);
+    defer _ = os_compat.linux.unlink(log_path_z.ptr);
 
     const logger = try MatchLogger.init(allocator, log_path);
     engine.setLogger(logger);
@@ -927,13 +1065,64 @@ test "rule_engine bare comma classical rules, non-YAML guard, and >512B MatchLog
     logger.log("long.example.com", Tag.Proxy, long_rule);
     logger.flush();
 
-    const fd_res = std.os.linux.open(log_path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_res = os_compat.linux.open(log_path_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
     const fd: i32 = @intCast(fd_res);
     try std.testing.expect(fd >= 0);
-    defer _ = std.os.linux.close(fd);
+    defer _ = os_compat.linux.close(fd);
     var buf: [1024]u8 = undefined;
-    const n_raw = std.os.linux.read(fd, &buf, buf.len);
+    const n_raw = os_compat.linux.read(fd, &buf, buf.len);
     const n: usize = @intCast(n_raw);
     try std.testing.expect(n > 600);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], long_rule) != null);
+}
+
+test "rule_engine setLogger overwrite frees prior logger and streaming loadRoutingFile across 4KB" {
+    const allocator = std.testing.allocator;
+    var engine = try RuleEngine.init(allocator);
+    defer engine.deinit();
+
+    const p1 = "/tmp/test_polardns_logger_1.log";
+    const p1_z = "/tmp/test_polardns_logger_1.log\x00";
+    const p2 = "/tmp/test_polardns_logger_2.log";
+    const p2_z = "/tmp/test_polardns_logger_2.log\x00";
+    defer {
+        _ = os_compat.linux.unlink(p1_z.ptr);
+        _ = os_compat.linux.unlink(p2_z.ptr);
+    }
+
+    const l1 = try MatchLogger.init(allocator, p1);
+    const l2 = try MatchLogger.init(allocator, p2);
+    engine.setLogger(l1);
+    // Overwriting with l2 must deinit/free l1 (std.testing.allocator verifies zero leak).
+    engine.setLogger(l2);
+
+    // Streaming file load > 4KB across chunk boundary
+    const rule_path = "/tmp/test_polardns_stream_rules.txt";
+    const rule_path_z = "/tmp/test_polardns_stream_rules.txt\x00";
+    defer _ = os_compat.linux.unlink(rule_path_z.ptr);
+
+    const fd_res = os_compat.linux.open(rule_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    const fd: i32 = @intCast(fd_res);
+    try std.testing.expect(fd >= 0);
+
+    var buf = std.ArrayListUnmanaged(u8).empty;
+    defer buf.deinit(allocator);
+    for (0..220) |i| {
+        const line = try std.fmt.allocPrint(allocator, "stream-{d}.example.com @proxy\n", .{i});
+        defer allocator.free(line);
+        try buf.appendSlice(allocator, line);
+    }
+    try buf.appendSlice(allocator, "+.tail-stream.org @direct");
+
+    var written: usize = 0;
+    while (written < buf.items.len) {
+        const w = os_compat.linux.write(fd, buf.items[written..].ptr, buf.items.len - written);
+        written += @intCast(w);
+    }
+    _ = os_compat.linux.close(fd);
+
+    try engine.loadRoutingFile(rule_path, Tag.Direct);
+    try std.testing.expect(engine.getTag("stream-0.example.com", Tag.Direct).eql(Tag.Proxy));
+    try std.testing.expect(engine.getTag("stream-219.example.com", Tag.Direct).eql(Tag.Proxy));
+    try std.testing.expect(engine.getTag("sub.tail-stream.org", Tag.Proxy).eql(Tag.Direct));
 }

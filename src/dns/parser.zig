@@ -136,10 +136,9 @@ pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?stru
         // Reject reserved label lengths 64..191 ((len & 0xC0) == 0x40 or 0x80)
         if ((len & 0xC0) != 0) return null;
 
-        // Standard label: 1..63 bytes
+        // Standard label: 1..63 bytes (RFC 1035 octets are 8-bit opaque bytes, not required to be UTF-8)
         pos += 1;
         if (pos + len > bytes.len) return null;
-        if (!std.unicode.utf8ValidateSlice(bytes[pos .. pos + len])) return null;
         if (out_len + len + 1 > out_buf.len) return null;
 
         @memcpy(out_buf[out_len .. out_len + len], bytes[pos .. pos + len]);
@@ -281,6 +280,48 @@ pub fn parseOpt(bytes: []const u8) ?OptRecord {
     return null;
 }
 
+/// Check if the OPT record in the Additional section has a non-zero extended RCODE.
+/// Avoids parsing EDNS0 options (e.g. ECS) when only extended RCODE validation is needed.
+pub fn hasOptExtendedRcodeError(bytes: []const u8) bool {
+    if (bytes.len < msg.HEADER_SIZE) return false;
+    const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
+    if (ar_count == 0) return false;
+
+    const an_count = std.mem.readInt(u16, bytes[6..8], .big);
+    const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
+
+    var pos = findQuestionEnd(bytes) orelse return false;
+
+    var i: usize = 0;
+    const skip_count = @as(usize, an_count) + @as(usize, ns_count);
+    while (i < skip_count) : (i += 1) {
+        pos = skipName(bytes, pos) orelse return false;
+        if (pos + 10 > bytes.len) return false;
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        pos += 10 + @as(usize, rdlen);
+    }
+
+    i = 0;
+    while (i < ar_count) : (i += 1) {
+        if (pos >= bytes.len) break;
+        pos = skipName(bytes, pos) orelse break;
+        if (pos + 10 > bytes.len) break;
+
+        const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        pos += 10;
+        if (pos + rdlen > bytes.len) break;
+
+        if (rtype == msg.TYPE_OPT) {
+            const extended_rcode: u8 = @intCast((ttl >> 24) & 0xFF);
+            return extended_rcode != 0;
+        }
+        pos += rdlen;
+    }
+    return false;
+}
+
 /// Retrieve the EDNS0 max payload size, defaulting to 512 if no valid OPT record is present.
 pub fn getEdnsMaxPayload(bytes: []const u8) u16 {
     if (parseOpt(bytes)) |opt| {
@@ -289,7 +330,15 @@ pub fn getEdnsMaxPayload(bytes: []const u8) u16 {
     return 512;
 }
 
+fn parseSoaMinimum(rdata_bounded: []const u8, rdata_start: usize) ?u32 {
+    const mname_end = skipName(rdata_bounded, rdata_start) orelse return null;
+    const rname_end = skipName(rdata_bounded, mname_end) orelse return null;
+    if (rname_end + 20 > rdata_bounded.len) return null;
+    return std.mem.readInt(u32, rdata_bounded[rname_end + 16 ..][0..4], .big);
+}
+
 /// Extract minimum TTL across Answer and Authority sections (ignoring OPT type 41 records).
+/// For SOA records in the Authority section, computes min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308.
 pub fn getMinTtl(bytes: []const u8) u32 {
     var pos = findQuestionEnd(bytes) orelse return 0;
     const an_count = std.mem.readInt(u16, bytes[6..8], .big);
@@ -305,16 +354,26 @@ pub fn getMinTtl(bytes: []const u8) u32 {
         if (pos + 10 > bytes.len) break;
 
         const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        const rdata_start = pos + 10;
+        const rdata_end = rdata_start + @as(usize, rdlen);
+        if (rdata_end > bytes.len) break;
+
         if (rtype != msg.TYPE_OPT) {
-            const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
-            if (ttl < min_ttl) {
-                min_ttl = ttl;
+            var effective_ttl = ttl;
+            if (rtype == msg.TYPE_SOA and i >= an_count) {
+                if (parseSoaMinimum(bytes[0..rdata_end], rdata_start)) |soa_min| {
+                    effective_ttl = @min(ttl, soa_min);
+                }
+            }
+            if (effective_ttl < min_ttl) {
+                min_ttl = effective_ttl;
             }
             found = true;
         }
 
-        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
-        pos += 10 + @as(usize, rdlen);
+        pos = rdata_end;
     }
 
     return if (found) min_ttl else 0;
@@ -530,12 +589,43 @@ test "skipName and decompressQname bounds, reserved label lengths, and UTF-8 val
     try std.testing.expect(skipName(&buf_reserved2, 0) == null);
     try std.testing.expect(decompressQname(&buf_reserved2, 0, &name_buf) == null);
 
-    // 4. decompressQname must reject invalid UTF-8 sequences inside labels
-    const bad_utf8 = [_]u8{ 2, 0xFF, 0xFE, 0 };
-    try std.testing.expect(decompressQname(&bad_utf8, 0, &name_buf) == null);
+    // 4. decompressQname must accept valid non-UTF-8 RFC 1035 octets inside labels
+    const non_utf8_label = [_]u8{ 2, 0xFF, 0xFE, 3, 'c', 'o', 'm', 0 };
+    const non_utf8_res = decompressQname(&non_utf8_label, 0, &name_buf).?;
+    try std.testing.expectEqualStrings("\xFF\xFE.com", non_utf8_res.name);
 
     // 5. decompressQname must accept valid UTF-8 labels
     const valid_utf8 = [_]u8{ 6, 0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87, 3, 'c', 'o', 'm', 0 };
     const res = decompressQname(&valid_utf8, 0, &name_buf).?;
     try std.testing.expectEqualStrings("\xE4\xB8\xAD\xE6\x96\x87.com", res.name);
+}
+
+test "getMinTtl uses min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308" {
+    // NXDOMAIN response: QD=1, AN=0, NS=1 (SOA with RR TTL=3600, RDATA MINIMUM=120)
+    var resp = [_]u8{
+        0,    1,    0x81, 0x83, 0, 1, 0, 0, 0, 1, 0, 0, // Header: NXDOMAIN, QD=1, NS=1
+        7,    'e',  'x',  'a',  'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, // QNAME at 12
+        0,    1,    0,    1, // QTYPE=A, QCLASS=IN
+        // Authority SOA RR: name ptr 0xC00C, TYPE=SOA(6), CLASS=IN(1), TTL=3600 (0x0E10), RDLEN=27
+        0xC0, 12,
+        0,    6,
+        0,    1,
+        0,    0,    0x0E, 0x10,
+        0,    27,
+        // MNAME: 3 'n' 's' '1' 0xC0 12 (6 bytes)
+        3,    'n',  's',  '1',  0xC0, 12,
+        // RNAME: 0 (1 byte)
+        0,
+        // SERIAL(4), REFRESH(4), RETRY(4), EXPIRE(4), MINIMUM=120 (0x78) (20 bytes)
+        0,    0,    0,    1,
+        0,    0,    0x0E, 0x10,
+        0,    0,    0x03, 0x84,
+        0,    0x09, 0x3A, 0x80,
+        0,    0,    0,    120,
+    };
+    try std.testing.expectEqual(@as(u32, 120), getMinTtl(&resp));
+
+    // When SOA RR TTL (45) < SOA RDATA MINIMUM (120), result is 45
+    std.mem.writeInt(u32, resp[35..39], 45, .big);
+    try std.testing.expectEqual(@as(u32, 45), getMinTtl(&resp));
 }

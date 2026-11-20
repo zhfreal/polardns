@@ -16,6 +16,12 @@ const enable_doh_feature: bool = if (@hasDecl(build_options, "enable_server_doh"
 const enable_tls12_feature: bool = if (@hasDecl(build_options, "enable_tls12")) build_options.enable_tls12 else build_options.enable_tls;
 const enable_shared_codecs: bool = build_options.enable_tls or build_options.enable_quic;
 const enable_server_tls: bool = enable_dot_feature or enable_doh_feature;
+const is_wolfssl: bool = if (@hasDecl(build_options, "crypto_backend"))
+    build_options.crypto_backend == .wolfssl
+else if (@hasDecl(build_options, "is_wolfssl"))
+    build_options.is_wolfssl
+else
+    false;
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
 const IpAddr = iface_watcher.IpAddr;
@@ -763,7 +769,117 @@ pub const appendH2DnsResponseFrames = if (enable_doh_feature) DohCodecs.appendH2
 // OpenSSL C Declarations
 // --------------------------------------------------------------------------------
 
-pub const c = if (enable_server_tls) struct {
+pub const c = if (!enable_server_tls) struct {
+    pub const SSL = struct {};
+    pub const SSL_CTX = struct {};
+    pub fn ERR_clear_error() void {}
+} else if (is_wolfssl) struct {
+    pub const SSL_CTX = opaque {};
+    pub const SSL = opaque {};
+    pub const SSL_METHOD = opaque {};
+
+    pub const SSL_FILETYPE_PEM: c_int = 1;
+    pub const SSL_CTRL_MODE: c_int = 33;
+    pub const SSL_CTRL_SET_SESS_CACHE_SIZE: c_int = 42;
+    pub const SSL_MODE_ENABLE_PARTIAL_WRITE: c_long = 2;
+    pub const SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER: c_long = 4;
+    pub const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 0;
+    pub const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+    pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
+    pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG: c_int = 54;
+    pub const TLSEXT_NAMETYPE_host_name: c_int = 0;
+
+    pub const SSL_TLSEXT_ERR_OK: c_int = 0;
+    pub const SSL_TLSEXT_ERR_ALERT_WARNING: c_int = 1;
+    pub const SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2;
+    pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
+
+    pub const SSL_ERROR_NONE: c_int = 0;
+    pub const SSL_ERROR_SSL: c_int = 1;
+    pub const SSL_ERROR_WANT_READ: c_int = 2;
+    pub const SSL_ERROR_WANT_WRITE: c_int = 3;
+    pub const SSL_ERROR_SYSCALL: c_int = 5;
+    pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
+
+    pub extern "c" fn wolfSSL_Init() c_int;
+    pub extern "c" fn wolfTLS_server_method() ?*const SSL_METHOD;
+    pub extern "c" fn wolfSSL_CTX_new(meth: ?*const SSL_METHOD) ?*SSL_CTX;
+    pub extern "c" fn wolfSSL_CTX_free(ctx: *SSL_CTX) void;
+    pub extern "c" fn wolfSSL_CTX_use_certificate_chain_file(ctx: *SSL_CTX, file: [*:0]const u8) c_int;
+    pub extern "c" fn wolfSSL_CTX_use_PrivateKey_file(ctx: *SSL_CTX, file: [*:0]const u8, @"type": c_int) c_int;
+    pub extern "c" fn wolfSSL_CTX_check_private_key(ctx: *const SSL_CTX) c_int;
+    pub extern "c" fn wolfSSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+    pub extern "c" fn wolfSSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64;
+    pub extern "c" fn wolfSSL_CTX_set_tlsext_servername_callback(
+        ctx: *SSL_CTX,
+        cb: ?*const fn (ssl: ?*SSL, ad: ?*c_int, arg: ?*anyopaque) callconv(.c) c_int,
+    ) c_int;
+    pub extern "c" fn wolfSSL_CTX_set_servername_arg(ctx: *SSL_CTX, arg: ?*anyopaque) c_int;
+    pub extern "c" fn wolfSSL_CTX_set_alpn_select_cb(
+        ctx: *SSL_CTX,
+        cb: ?*const fn (
+            ssl: ?*SSL,
+            out: [*c][*c]const u8,
+            outlen: [*c]u8,
+            in: [*c]const u8,
+            inlen: c_uint,
+            arg: ?*anyopaque,
+        ) callconv(.c) c_int,
+        arg: ?*anyopaque,
+    ) void;
+
+    pub extern "c" fn wolfSSL_new(ctx: *SSL_CTX) ?*SSL;
+    pub extern "c" fn wolfSSL_free(ssl: *SSL) void;
+    pub extern "c" fn wolfSSL_set_fd(ssl: *SSL, fd: c_int) c_int;
+    pub extern "c" fn wolfSSL_accept(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_read(ssl: *SSL, buf: [*]u8, num: c_int) c_int;
+    pub extern "c" fn wolfSSL_write(ssl: *SSL, buf: [*]const u8, num: c_int) c_int;
+    pub extern "c" fn wolfSSL_pending(ssl: *const SSL) c_int;
+    pub extern "c" fn wolfSSL_shutdown(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_get_error(ssl: *const SSL, ret: c_int) c_int;
+    pub extern "c" fn wolfSSL_get_servername(ssl: *const SSL, @"type": c_int) ?[*:0]const u8;
+    pub extern "c" fn wolfSSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
+    pub extern "c" fn wolfSSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
+    pub extern "c" fn wolfSSL_ERR_clear_error() void;
+
+    pub const TLS_server_method = wolfTLS_server_method;
+    pub const SSL_CTX_new = wolfSSL_CTX_new;
+    pub const SSL_CTX_free = wolfSSL_CTX_free;
+    pub const SSL_CTX_use_certificate_chain_file = wolfSSL_CTX_use_certificate_chain_file;
+    pub const SSL_CTX_use_PrivateKey_file = wolfSSL_CTX_use_PrivateKey_file;
+    pub const SSL_CTX_check_private_key = wolfSSL_CTX_check_private_key;
+    pub const SSL_CTX_set_options = wolfSSL_CTX_set_options;
+    pub const SSL_CTX_set_alpn_select_cb = wolfSSL_CTX_set_alpn_select_cb;
+
+    pub const SSL_new = wolfSSL_new;
+    pub const SSL_free = wolfSSL_free;
+    pub const SSL_set_fd = wolfSSL_set_fd;
+    pub const SSL_accept = wolfSSL_accept;
+    pub const SSL_read = wolfSSL_read;
+    pub const SSL_write = wolfSSL_write;
+    pub const SSL_pending = wolfSSL_pending;
+    pub const SSL_shutdown = wolfSSL_shutdown;
+    pub const SSL_get_error = wolfSSL_get_error;
+    pub const SSL_get_servername = wolfSSL_get_servername;
+    pub const SSL_set_SSL_CTX = wolfSSL_set_SSL_CTX;
+    pub const SSL_get0_alpn_selected = wolfSSL_get0_alpn_selected;
+    pub const ERR_clear_error = wolfSSL_ERR_clear_error;
+
+    pub fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, cb: ?*const fn () callconv(.c) void) c_long {
+        if (cmd == SSL_CTRL_SET_TLSEXT_SERVERNAME_CB) {
+            const sni_cb: ?*const fn (?*SSL, ?*c_int, ?*anyopaque) callconv(.c) c_int = @ptrCast(cb);
+            return wolfSSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+        }
+        return 0;
+    }
+
+    pub fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long {
+        if (cmd == SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG) {
+            return wolfSSL_CTX_set_servername_arg(ctx, parg);
+        }
+        return wolfSSL_CTX_ctrl(ctx, cmd, larg, parg);
+    }
+} else struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
@@ -826,10 +942,6 @@ pub const c = if (enable_server_tls) struct {
     pub extern "c" fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
     pub extern "c" fn SSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
     pub extern "c" fn ERR_clear_error() void;
-} else struct {
-    pub const SSL = struct {};
-    pub const SSL_CTX = struct {};
-    pub fn ERR_clear_error() void {}
 };
 
 // --------------------------------------------------------------------------------
@@ -1142,6 +1254,9 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         tls_config: TlsServerConfig,
         alpn_cb: AlpnSelectFn,
     ) !struct { default_ctx: *c.SSL_CTX, default_domains: std.ArrayListUnmanaged([]const u8), sni_entries: std.ArrayListUnmanaged(SniContextEntry) } {
+        if (is_wolfssl) {
+            _ = c.wolfSSL_Init();
+        }
         c.ERR_clear_error();
         const meth = c.TLS_server_method() orelse {
             c.ERR_clear_error();
@@ -1186,7 +1301,11 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
                 continue;
             }
 
-            const pair_ctx = c.SSL_CTX_new(meth) orelse {
+            const pair_meth = c.TLS_server_method() orelse {
+                c.ERR_clear_error();
+                continue;
+            };
+            const pair_ctx = c.SSL_CTX_new(pair_meth) orelse {
                 c.ERR_clear_error();
                 continue;
             };
@@ -1252,7 +1371,10 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         const sni_c = c.SSL_get_servername(ssl.?, c.TLSEXT_NAMETYPE_host_name);
 
         if (sni_c) |name_ptr| {
-            const sni = std.mem.span(name_ptr);
+            var sni: []const u8 = std.mem.span(name_ptr);
+            if (sni.len > 1 and sni[sni.len - 1] == '.') {
+                sni = sni[0 .. sni.len - 1];
+            }
             for (server.sni_entries.items) |entry| {
                 if (entry.matches(sni)) {
                     _ = c.SSL_set_SSL_CTX(ssl.?, entry.ctx);
@@ -4106,6 +4228,15 @@ test "SniContextEntry single-label wildcard matching" {
     try std.testing.expect(!entry.matches("a.b.example.com"));
     try std.testing.expect(!entry.matches(".example.com"));
     try std.testing.expect(!entry.matches("example.com"));
+}
+
+test "matchesDomainList case-insensitivity and exact matches" {
+    const list = [_][]const u8{ "example.com", "*.sub.example.com" };
+    try std.testing.expect(matchesDomainList(&list, "example.com"));
+    try std.testing.expect(matchesDomainList(&list, "EXAMPLE.COM"));
+    try std.testing.expect(matchesDomainList(&list, "node1.sub.example.com"));
+    try std.testing.expect(!matchesDomainList(&list, "a.b.sub.example.com"));
+    try std.testing.expect(!matchesDomainList(&list, "other.com"));
 }
 
 test "extractCertDomainsFromDer parses long-form lengths, dNSName 0x82, and IP SAN 0x87" {

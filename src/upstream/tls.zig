@@ -13,7 +13,28 @@ pub const CancelSignal = udp_mux.CancelSignal;
 const enable_upstream_quic: bool = if (@hasDecl(build_options, "enable_upstream_h3")) build_options.enable_upstream_h3 else build_options.enable_quic;
 const enable_tls_or_quic: bool = build_options.enable_tls or enable_upstream_quic;
 
-const x509_c = if (os_compat.is_windows and enable_tls_or_quic) struct {
+const is_wolfssl: bool = if (@hasDecl(build_options, "crypto_backend"))
+    build_options.crypto_backend == .wolfssl
+else if (@hasDecl(build_options, "is_wolfssl"))
+    build_options.is_wolfssl
+else
+    false;
+
+const x509_c = if (os_compat.is_windows and enable_tls_or_quic) (if (is_wolfssl) struct {
+    pub const X509 = opaque {};
+    pub const X509_STORE = opaque {};
+    pub extern "c" fn wolfSSL_CTX_get_cert_store(ctx: *const anyopaque) ?*X509_STORE;
+    pub extern "c" fn wolfSSL_X509_STORE_add_cert(xs: *X509_STORE, x: *X509) c_int;
+    pub extern "c" fn wolfSSL_d2i_X509(px: ?*?*X509, der_in: *[*]const u8, len: c_long) ?*X509;
+    pub extern "c" fn wolfSSL_X509_free(a: ?*X509) void;
+    pub extern "c" fn wolfSSL_ERR_clear_error() void;
+
+    pub const SSL_CTX_get_cert_store = wolfSSL_CTX_get_cert_store;
+    pub const X509_STORE_add_cert = wolfSSL_X509_STORE_add_cert;
+    pub const d2i_X509 = wolfSSL_d2i_X509;
+    pub const X509_free = wolfSSL_X509_free;
+    pub const ERR_clear_error = wolfSSL_ERR_clear_error;
+} else struct {
     pub const X509 = opaque {};
     pub const X509_STORE = opaque {};
     pub extern "c" fn SSL_CTX_get_cert_store(ctx: *const anyopaque) ?*X509_STORE;
@@ -21,7 +42,7 @@ const x509_c = if (os_compat.is_windows and enable_tls_or_quic) struct {
     pub extern "c" fn d2i_X509(px: ?*?*X509, der_in: *[*]const u8, len: c_long) ?*X509;
     pub extern "c" fn X509_free(a: ?*X509) void;
     pub extern "c" fn ERR_clear_error() void;
-} else struct {};
+}) else struct {};
 
 /// Load Windows Trusted Root CAs ("ROOT" store) into an OpenSSL `SSL_CTX`.
 pub fn loadWindowsRootCerts(ssl_ctx_raw: *anyopaque) bool {
@@ -55,7 +76,119 @@ pub fn loadWindowsRootCerts(ssl_ctx_raw: *anyopaque) bool {
     }
 }
 
-pub const c = if (build_options.enable_tls) struct {
+pub const c = if (!build_options.enable_tls) struct {
+    pub const SSL = struct {};
+    pub const SSL_CTX = struct {};
+    pub const SSL_SESSION = struct {};
+    pub fn SSL_shutdown(_: *SSL) c_int {
+        return 0;
+    }
+    pub fn SSL_free(_: *SSL) void {}
+    pub fn SSL_CTX_up_ref(_: *SSL_CTX) c_int {
+        return 0;
+    }
+    pub fn SSL_CTX_free(_: *SSL_CTX) void {}
+    pub fn SSL_SESSION_up_ref(_: *SSL_SESSION) c_int {
+        return 0;
+    }
+    pub fn SSL_SESSION_is_resumable(_: *const SSL_SESSION) c_int {
+        return 0;
+    }
+    pub fn SSL_SESSION_free(_: ?*SSL_SESSION) void {}
+    pub fn ERR_clear_error() void {}
+} else if (is_wolfssl) struct {
+    pub const SSL_CTX = opaque {};
+    pub const SSL = opaque {};
+    pub const SSL_METHOD = opaque {};
+    pub const SSL_SESSION = opaque {};
+    pub const X509_VERIFY_PARAM = opaque {};
+
+    pub const SSL_VERIFY_NONE: c_int = 0;
+    pub const SSL_VERIFY_PEER: c_int = 1;
+    pub const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+    pub const TLSEXT_NAMETYPE_host_name: c_long = 0;
+
+    pub const SSL_ERROR_NONE: c_int = 0;
+    pub const SSL_ERROR_SSL: c_int = 1;
+    pub const SSL_ERROR_WANT_READ: c_int = 2;
+    pub const SSL_ERROR_WANT_WRITE: c_int = 3;
+    pub const SSL_ERROR_SYSCALL: c_int = 5;
+    pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
+
+    pub const SSL_CTRL_SET_SESS_CACHE_MODE: c_int = 44;
+    pub const SSL_SESS_CACHE_CLIENT: c_long = 0x0001;
+
+    pub extern "c" fn wolfSSL_Init() c_int;
+    pub extern "c" fn wolfTLS_client_method() ?*const SSL_METHOD;
+    pub extern "c" fn wolfSSL_CTX_new(meth: ?*const SSL_METHOD) ?*SSL_CTX;
+    pub extern "c" fn wolfSSL_CTX_up_ref(ctx: *SSL_CTX) c_int;
+    pub extern "c" fn wolfSSL_CTX_free(ctx: *SSL_CTX) void;
+    pub extern "c" fn wolfSSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, callback: ?*const anyopaque) void;
+    pub extern "c" fn wolfSSL_CTX_load_verify_locations(ctx: *SSL_CTX, CAfile: ?[*:0]const u8, CApath: ?[*:0]const u8) c_int;
+    pub extern "c" fn wolfSSL_CTX_set_default_verify_paths(ctx: *SSL_CTX) c_int;
+    pub extern "c" fn wolfSSL_CTX_set_alpn_protos(ctx: *SSL_CTX, protos: [*]const u8, protos_len: c_uint) c_int;
+    pub extern "c" fn wolfSSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+
+    pub extern "c" fn wolfSSL_new(ctx: *SSL_CTX) ?*SSL;
+    pub extern "c" fn wolfSSL_free(ssl: *SSL) void;
+    pub extern "c" fn wolfSSL_set_fd(ssl: *SSL, fd: c_int) c_int;
+    pub extern "c" fn wolfSSL_set_alpn_protos(ssl: *SSL, protos: [*]const u8, protos_len: c_uint) c_int;
+    pub extern "c" fn wolfSSL_ctrl(ssl: *SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+    pub extern "c" fn wolfSSL_connect(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_write(ssl: *SSL, buf: [*]const u8, num: c_int) c_int;
+    pub extern "c" fn wolfSSL_read(ssl: *SSL, buf: [*]u8, num: c_int) c_int;
+    pub extern "c" fn wolfSSL_shutdown(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_get_error(ssl: *SSL, ret: c_int) c_int;
+    pub extern "c" fn wolfSSL_set1_host(s: *SSL, hostname: [*:0]const u8) c_int;
+    pub extern "c" fn wolfSSL_get0_param(ssl: *SSL) ?*X509_VERIFY_PARAM;
+    pub extern "c" fn wolfSSL_X509_VERIFY_PARAM_set1_ip_asc(param: *X509_VERIFY_PARAM, ipasc: [*:0]const u8) c_int;
+    pub extern "c" fn wolfSSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
+
+    pub extern "c" fn wolfSSL_get1_session(ssl: *SSL) ?*SSL_SESSION;
+    pub extern "c" fn wolfSSL_set_session(to: *SSL, session: ?*SSL_SESSION) c_int;
+    pub extern "c" fn wolfSSL_SESSION_up_ref(ses: *SSL_SESSION) c_int;
+    pub extern "c" fn wolfSSL_SESSION_is_resumable(ses: *const SSL_SESSION) c_int;
+    pub extern "c" fn wolfSSL_SESSION_free(ses: ?*SSL_SESSION) void;
+    pub extern "c" fn wolfSSL_set_verify(s: *SSL, mode: c_int, callback: ?*const anyopaque) void;
+    pub extern "c" fn wolfSSL_ERR_clear_error() void;
+
+    pub const TLS_client_method = wolfTLS_client_method;
+    pub const SSL_CTX_new = wolfSSL_CTX_new;
+    pub const SSL_CTX_up_ref = wolfSSL_CTX_up_ref;
+    pub const SSL_CTX_free = wolfSSL_CTX_free;
+    pub const SSL_CTX_set_verify = wolfSSL_CTX_set_verify;
+    pub const SSL_CTX_load_verify_locations = wolfSSL_CTX_load_verify_locations;
+    pub const SSL_CTX_set_default_verify_paths = wolfSSL_CTX_set_default_verify_paths;
+    pub const SSL_CTX_set_alpn_protos = wolfSSL_CTX_set_alpn_protos;
+    pub const SSL_CTX_ctrl = wolfSSL_CTX_ctrl;
+
+    pub const SSL_new = wolfSSL_new;
+    pub const SSL_free = wolfSSL_free;
+    pub const SSL_set_fd = wolfSSL_set_fd;
+    pub const SSL_set_alpn_protos = wolfSSL_set_alpn_protos;
+    pub const SSL_ctrl = wolfSSL_ctrl;
+    pub const SSL_connect = wolfSSL_connect;
+    pub const SSL_write = wolfSSL_write;
+    pub const SSL_read = wolfSSL_read;
+    pub const SSL_shutdown = wolfSSL_shutdown;
+    pub const SSL_get_error = wolfSSL_get_error;
+    pub const SSL_set1_host = wolfSSL_set1_host;
+    pub const SSL_get0_param = wolfSSL_get0_param;
+    pub const X509_VERIFY_PARAM_set1_ip_asc = wolfSSL_X509_VERIFY_PARAM_set1_ip_asc;
+    pub const SSL_get0_alpn_selected = wolfSSL_get0_alpn_selected;
+
+    pub const SSL_get1_session = wolfSSL_get1_session;
+    pub const SSL_set_session = wolfSSL_set_session;
+    pub const SSL_SESSION_up_ref = wolfSSL_SESSION_up_ref;
+    pub const SSL_SESSION_is_resumable = wolfSSL_SESSION_is_resumable;
+    pub const SSL_SESSION_free = wolfSSL_SESSION_free;
+    pub const SSL_set_verify = wolfSSL_set_verify;
+    pub const ERR_clear_error = wolfSSL_ERR_clear_error;
+
+    pub fn SSL_CTX_set_session_cache_mode(ctx: *SSL_CTX, mode: c_long) c_long {
+        return wolfSSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, mode, null);
+    }
+} else struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
@@ -113,26 +246,6 @@ pub const c = if (build_options.enable_tls) struct {
     pub fn SSL_CTX_set_session_cache_mode(ctx: *SSL_CTX, mode: c_long) c_long {
         return SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, mode, null);
     }
-} else struct {
-    pub const SSL = struct {};
-    pub const SSL_CTX = struct {};
-    pub const SSL_SESSION = struct {};
-    pub fn SSL_shutdown(_: *SSL) c_int {
-        return 0;
-    }
-    pub fn SSL_free(_: *SSL) void {}
-    pub fn SSL_CTX_up_ref(_: *SSL_CTX) c_int {
-        return 0;
-    }
-    pub fn SSL_CTX_free(_: *SSL_CTX) void {}
-    pub fn SSL_SESSION_up_ref(_: *SSL_SESSION) c_int {
-        return 0;
-    }
-    pub fn SSL_SESSION_is_resumable(_: *const SSL_SESSION) c_int {
-        return 0;
-    }
-    pub fn SSL_SESSION_free(_: ?*SSL_SESSION) void {}
-    pub fn ERR_clear_error() void {}
 };
 
 fn punycodeAdapt(delta_in: u32, numpoints: u32, first_time: bool) u32 {
@@ -265,6 +378,10 @@ pub fn toAsciiHostnameBuf(hostname: []const u8, out: []u8) ![]const u8 {
 pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?[]const u8) !*c.SSL_CTX {
     if (!build_options.enable_tls) return error.TlsDisabled;
 
+    if (is_wolfssl) {
+        _ = c.wolfSSL_Init();
+    }
+
     c.ERR_clear_error();
     const meth = c.TLS_client_method() orelse {
         c.ERR_clear_error();
@@ -287,14 +404,17 @@ pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?
 
     if (alpn_wire) |protos| {
         if (protos.len > 0) {
-            _ = c.SSL_CTX_set_alpn_protos(ctx, protos.ptr, @intCast(protos.len));
+            if (c.SSL_CTX_set_alpn_protos(ctx, protos.ptr, @intCast(protos.len)) != 0) {
+                c.ERR_clear_error();
+                return error.SslInitFailed;
+            }
         }
     }
 
     if (cert_verify) {
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
         if (ca_certs) |ca_path| {
-            var ca_buf: [1024:0]u8 = undefined;
+            var ca_buf: [4096:0]u8 = undefined;
             if (ca_path.len == 0 or ca_path.len >= ca_buf.len) return error.InvalidCaCerts;
             @memcpy(ca_buf[0..ca_path.len], ca_path);
             ca_buf[ca_path.len] = 0;
@@ -352,20 +472,27 @@ pub fn configureSslVerification(
         hostname[0 .. hostname.len - 1]
     else
         hostname;
-    const parsed_ip: ?net.IpAddress = if (norm_host.len > 0)
-        (net.IpAddress.parse(norm_host, 0) catch null)
+    const clean_host = if (norm_host.len >= 2 and norm_host[0] == '[' and norm_host[norm_host.len - 1] == ']')
+        norm_host[1 .. norm_host.len - 1]
+    else
+        norm_host;
+    const parsed_ip: ?net.IpAddress = if (clean_host.len > 0)
+        (net.IpAddress.parse(clean_host, 0) catch null)
     else
         null;
-    const is_hostname_ip = (norm_host.len == 0) or (parsed_ip != null);
+    const is_hostname_ip = (clean_host.len == 0) or (parsed_ip != null);
 
     var ascii_host_z: [256:0]u8 = undefined;
     var has_dns_name = false;
     if (!is_hostname_ip) {
-        const ascii = toAsciiHostnameBuf(norm_host, &ascii_host_z) catch return false;
+        const ascii = toAsciiHostnameBuf(clean_host, &ascii_host_z) catch return false;
         if (ascii.len == 0 or ascii.len >= ascii_host_z.len) return false;
         ascii_host_z[ascii.len] = 0;
         has_dns_name = true;
-        _ = c.SSL_ctrl(ssl, c.SSL_CTRL_SET_TLSEXT_HOSTNAME, c.TLSEXT_NAMETYPE_host_name, @ptrCast(&ascii_host_z));
+        if (c.SSL_ctrl(ssl, c.SSL_CTRL_SET_TLSEXT_HOSTNAME, c.TLSEXT_NAMETYPE_host_name, @ptrCast(&ascii_host_z)) != 1) {
+            c.ERR_clear_error();
+            return false;
+        }
     }
 
     if (!cert_verify) {
@@ -1748,4 +1875,26 @@ test "tls: DotConnectionPool resolveMeasuredCancel aborts mid-handshake on Cance
         .{ .cancelled = &cancelled, .deadline_ms = &dl, .cancel_fd = cancel_fd },
     ));
     try std.testing.expect(timer.nowMs() - t0 < 500);
+}
+
+test "tls: configureSslVerification handles bracketed IPv6 and sets IP SAN" {
+    if (!build_options.enable_tls) return;
+    const ctx = try createClientSslCtx(true, null, "\x03dot");
+    defer c.SSL_CTX_free(ctx);
+
+    const ssl = c.SSL_new(ctx) orelse return error.SslInitFailed;
+    defer c.SSL_free(ssl);
+
+    const addr = net.IpAddress{ .ip6 = .{
+        .bytes = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        .port = 853,
+    } };
+    const ok = configureSslVerification(ssl, "[::1]", addr, true);
+    try std.testing.expect(ok);
+}
+
+test "tls: createClientSslCtx configures ALPN dot wire format successfully" {
+    if (!build_options.enable_tls) return;
+    const ctx = try createClientSslCtx(false, null, "\x03dot");
+    defer c.SSL_CTX_free(ctx);
 }

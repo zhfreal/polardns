@@ -9,12 +9,14 @@ const tls = @import("tls.zig");
 const timer = @import("../timer.zig");
 const linux = os_compat.linux;
 const CancelSignal = @import("udp_mux.zig").CancelSignal;
+const is_wolfssl = (build_options.crypto_backend == .wolfssl);
+const quic_client_ngtcp2 = if (is_wolfssl) @import("quic_client_ngtcp2.zig") else struct {};
 
 // --------------------------------------------------------------------------------
 // OpenSSL C Externs (verified against OpenSSL 3.5 ssl.h and quic.h)
 // --------------------------------------------------------------------------------
 
-const c = if (enable_upstream_quic) struct {
+const c = if (enable_upstream_quic and !is_wolfssl) struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
@@ -1916,7 +1918,7 @@ const QuicConn = if (enable_upstream_quic) struct {
     }
 } else struct {};
 
-pub const QuicClientPool = if (enable_upstream_quic) struct {
+const OpenSslQuicClientPool = struct {
     pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8, timeout_ms: u64) ?net.IpAddress;
 
     allocator: std.mem.Allocator,
@@ -2668,7 +2670,9 @@ pub const QuicClientPool = if (enable_upstream_quic) struct {
         defer self.allocator.free(pool_resp);
         return try allocator.dupe(u8, pool_resp);
     }
-} else struct {
+};
+
+const DisabledQuicClientPool = struct {
     pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8, timeout_ms: u64) ?net.IpAddress;
 
     allocator: std.mem.Allocator,
@@ -2809,6 +2813,13 @@ pub const QuicClientPool = if (enable_upstream_quic) struct {
     }
 };
 
+pub const QuicClientPool = if (!enable_upstream_quic)
+    DisabledQuicClientPool
+else if (is_wolfssl)
+    quic_client_ngtcp2.QuicClientPool
+else
+    OpenSslQuicClientPool;
+
 /// Resolve DNS query via DNS-over-QUIC (DoQ, RFC 9250).
 pub fn resolveViaDoq(
     allocator: std.mem.Allocator,
@@ -2832,6 +2843,9 @@ pub fn resolveViaDoqCancel(
 ) !?[]u8 {
     if (!enable_upstream_quic) {
         return error.QuicDisabled;
+    }
+    if (is_wolfssl) {
+        return quic_client_ngtcp2.resolveViaDoqCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, cancel);
     }
     const pool = try QuicClientPool.init(allocator);
     defer pool.deinit();
@@ -2859,6 +2873,9 @@ pub fn resolveViaDoh3Cancel(
 ) !?[]u8 {
     if (!enable_upstream_quic) {
         return error.QuicDisabled;
+    }
+    if (is_wolfssl) {
+        return quic_client_ngtcp2.resolveViaDoh3Cancel(allocator, query_bytes, url, opts, timeout_ms, cancel);
     }
     const pool = try QuicClientPool.init(allocator);
     defer pool.deinit();

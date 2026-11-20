@@ -1,5 +1,10 @@
 const std = @import("std");
 
+pub const CryptoBackend = enum {
+    openssl,
+    wolfssl,
+};
+
 pub const TargetPreset = enum {
     native,
     @"linux-amd64",
@@ -122,6 +127,18 @@ pub fn build(b: *std.Build) void {
     const openssl_include_dir = b.option([]const u8, "openssl-include-dir", "Optional custom OpenSSL header include directory");
     const openssl_lib_dir = b.option([]const u8, "openssl-lib-dir", "Optional custom OpenSSL library search directory");
 
+    const crypto_backend = b.option(
+        CryptoBackend,
+        "crypto-backend",
+        "Crypto backend provider: openssl (default) or wolfssl",
+    ) orelse .openssl;
+    const wolfssl_include_dir = b.option([]const u8, "wolfssl-include-dir", "Optional custom wolfSSL header include directory");
+    const wolfssl_lib_dir = b.option([]const u8, "wolfssl-lib-dir", "Optional custom wolfSSL library search directory");
+    const ngtcp2_include_dir = b.option([]const u8, "ngtcp2-include-dir", "Optional custom ngtcp2 header include directory");
+    const ngtcp2_lib_dir = b.option([]const u8, "ngtcp2-lib-dir", "Optional custom ngtcp2 library search directory");
+    const nghttp3_include_dir = b.option([]const u8, "nghttp3-include-dir", "Optional custom nghttp3 header include directory");
+    const nghttp3_lib_dir = b.option([]const u8, "nghttp3-lib-dir", "Optional custom nghttp3 library search directory");
+
     const std_optimize = b.standardOptimizeOption(.{});
     const has_explicit_opt = b.user_input_options.get("optimize") != null or b.user_input_options.get("release") != null;
     const optimize = if (lean and !has_explicit_opt) .small else std_optimize;
@@ -159,13 +176,14 @@ pub fn build(b: *std.Build) void {
         enable_yaml: bool,
         enable_regex: bool,
         enable_aho_corasick: bool,
+        crypto_backend: CryptoBackend,
 
         fn createModule(self: @This(), builder: *std.Build, os_tag: std.Target.Os.Tag) *std.Build.Module {
             const tgt_is_linux = os_tag == .linux;
             const tgt_enable_ipset = (self.opt_enable_ipset orelse self.default_features) and tgt_is_linux;
             const tgt_enable_hot_reload = (self.opt_enable_hot_reload orelse self.default_features) and tgt_is_linux;
 
-            var features_buf: [16][]const u8 = undefined;
+            var features_buf: [32][]const u8 = undefined;
             var features_count: usize = 0;
             if (self.enable_aho_corasick) {
                 features_buf[features_count] = "aho-corasick";
@@ -249,6 +267,8 @@ pub fn build(b: *std.Build) void {
             opts.addOption([]const u8, "VERSION", full_version);
             opts.addOption([]const u8, "GIT_COMMIT", self.commit);
             opts.addOption([]const u8, "ENABLED_FEATURES", enabled_features);
+            opts.addOption(CryptoBackend, "crypto_backend", self.crypto_backend);
+            opts.addOption(bool, "is_wolfssl", self.crypto_backend == .wolfssl);
             opts.addOption(bool, "enable_tls", self.any_tls);
             opts.addOption(bool, "enable_tls12", self.enable_tls12 and self.any_tls);
             opts.addOption(bool, "enable_quic", self.any_quic);
@@ -290,11 +310,12 @@ pub fn build(b: *std.Build) void {
         .enable_yaml = enable_yaml,
         .enable_regex = enable_regex,
         .enable_aho_corasick = enable_aho_corasick,
+        .crypto_backend = crypto_backend,
     };
     const build_options_mod = opts_cfg.createModule(b, target.result.os.tag);
 
     const is_small_mode = optimize == .small;
-    const need_openssl = any_tls or any_quic;
+    const need_crypto = any_tls or any_quic;
 
     const toml_c_flags: []const []const u8 = if (is_small_mode)
         &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer" }
@@ -337,15 +358,40 @@ pub fn build(b: *std.Build) void {
     else
         null;
 
+    const CryptoOptions = struct {
+        backend: CryptoBackend = .openssl,
+        openssl_include_dir: ?[]const u8 = null,
+        openssl_lib_dir: ?[]const u8 = null,
+        wolfssl_include_dir: ?[]const u8 = null,
+        wolfssl_lib_dir: ?[]const u8 = null,
+        ngtcp2_include_dir: ?[]const u8 = null,
+        ngtcp2_lib_dir: ?[]const u8 = null,
+        nghttp3_include_dir: ?[]const u8 = null,
+        nghttp3_lib_dir: ?[]const u8 = null,
+    };
+
+    const crypto_opts = CryptoOptions{
+        .backend = crypto_backend,
+        .openssl_include_dir = openssl_include_dir,
+        .openssl_lib_dir = openssl_lib_dir,
+        .wolfssl_include_dir = wolfssl_include_dir,
+        .wolfssl_lib_dir = wolfssl_lib_dir,
+        .ngtcp2_include_dir = ngtcp2_include_dir,
+        .ngtcp2_lib_dir = ngtcp2_lib_dir,
+        .nghttp3_include_dir = nghttp3_include_dir,
+        .nghttp3_lib_dir = nghttp3_lib_dir,
+    };
+
     // Helper to configure a module with PolarDNS common dependencies and size optimizations
     const configureModule = struct {
         fn apply(
+            builder: *std.Build,
             mod: *std.Build.Module,
             opts_mod: *std.Build.Module,
             t_lib: ?*std.Build.Step.Compile,
-            with_tls: bool,
-            ssl_inc_dir: ?[]const u8,
-            ssl_lib_dir: ?[]const u8,
+            with_crypto: bool,
+            with_quic: bool,
+            crypto: CryptoOptions,
             is_small: bool,
             os_tag: std.Target.Os.Tag,
         ) void {
@@ -370,17 +416,59 @@ pub fn build(b: *std.Build) void {
                 mod.linkSystemLibrary("advapi32", .{});
                 mod.linkSystemLibrary("crypt32", .{});
             }
-            if (with_tls) {
-                if (ssl_inc_dir) |inc_dir| {
-                    mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                }
-                if (ssl_lib_dir) |lib_dir| {
-                    mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-                }
-                mod.linkSystemLibrary("ssl", .{});
-                mod.linkSystemLibrary("crypto", .{});
-                if (os_tag == .windows) {
-                    mod.linkSystemLibrary("bcrypt", .{});
+            if (with_crypto) {
+                switch (crypto.backend) {
+                    .openssl => {
+                        if (crypto.openssl_include_dir) |inc_dir| {
+                            mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                        }
+                        if (crypto.openssl_lib_dir) |lib_dir| {
+                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                        }
+                        mod.linkSystemLibrary("ssl", .{});
+                        mod.linkSystemLibrary("crypto", .{});
+                        if (os_tag == .windows) {
+                            mod.linkSystemLibrary("bcrypt", .{});
+                        }
+                    },
+                    .wolfssl => {
+                        if (crypto.wolfssl_include_dir) |inc_dir| {
+                            mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                        }
+                        if (crypto.wolfssl_lib_dir) |lib_dir| {
+                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                        }
+                        mod.linkSystemLibrary("wolfssl", .{});
+                        if (with_quic) {
+                            if (crypto.ngtcp2_include_dir) |inc_dir| {
+                                mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                            }
+                            if (crypto.ngtcp2_lib_dir) |lib_dir| {
+                                mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                            }
+                            if (crypto.nghttp3_include_dir) |inc_dir| {
+                                mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                            }
+                            if (crypto.nghttp3_lib_dir) |lib_dir| {
+                                mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                            }
+                            mod.linkSystemLibrary("ngtcp2", .{});
+                            mod.linkSystemLibrary("nghttp3", .{});
+                            mod.addIncludePath(builder.path("c/ngtcp2_wolfssl"));
+                            mod.addCSourceFile(.{
+                                .file = builder.path("c/ngtcp2_wolfssl/shared.c"),
+                                .flags = &.{ "-std=c99", "-O2" },
+                            });
+                            mod.addCSourceFile(.{
+                                .file = builder.path("c/ngtcp2_wolfssl/wolfssl.c"),
+                                .flags = &.{ "-std=c99", "-O2" },
+                            });
+                            mod.addCSourceFile(.{
+                                .file = builder.path("c/ngtcp2_wolfssl/polardns_quic.c"),
+                                .flags = &.{ "-std=c99", "-O2" },
+                            });
+                        }
+                    },
                 }
             }
         }
@@ -392,7 +480,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(build_info_mod, build_options_mod, null, false, null, null, is_small_mode, target.result.os.tag);
+    configureModule(b, build_info_mod, build_options_mod, null, false, false, crypto_opts, is_small_mode, target.result.os.tag);
 
     // Check if src/main.zig exists, otherwise fallback to build_info.zig
     const main_path = if (fileExists(b, "src/main.zig"))
@@ -405,7 +493,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(polardns_mod, build_options_mod, toml_lib, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, target.result.os.tag);
+    configureModule(b, polardns_mod, build_options_mod, toml_lib, need_crypto, any_quic, crypto_opts, is_small_mode, target.result.os.tag);
     polardns_mod.addImport("build_info", build_info_mod);
 
     // Binary artifact step: 'polardns'
@@ -479,14 +567,14 @@ pub fn build(b: *std.Build) void {
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_info_mod, cp_opts_mod, null, false, null, null, is_small_mode, cp_os);
+        configureModule(b, cp_info_mod, cp_opts_mod, null, false, false, crypto_opts, is_small_mode, cp_os);
 
         const cp_mod = b.createModule(.{
             .root_source_file = main_path,
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_mod, cp_opts_mod, cp_toml, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, cp_os);
+        configureModule(b, cp_mod, cp_opts_mod, cp_toml, need_crypto, any_quic, crypto_opts, is_small_mode, cp_os);
         cp_mod.addImport("build_info", cp_info_mod);
 
         const cp_exe = b.addExecutable(.{
@@ -508,21 +596,36 @@ pub fn build(b: *std.Build) void {
         const install_cp = b.addInstallArtifact(cp_exe, .{});
         cross_step.dependOn(&install_cp.step);
 
-        // Object-compile TLS+QUIC enabled modules across all 12 targets without linking libssl/libcrypto
+        // Object-compile TLS+QUIC enabled modules across all 12 targets without linking libssl/libcrypto/wolfssl
         const cp_tls_opts_mod = tls_opts_cfg.createModule(b, cp_os);
         const cp_tls_info_mod = b.createModule(.{
             .root_source_file = b.path("src/build_info.zig"),
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_tls_info_mod, cp_tls_opts_mod, null, false, null, null, is_small_mode, cp_os);
+        configureModule(b, cp_tls_info_mod, cp_tls_opts_mod, null, false, false, crypto_opts, is_small_mode, cp_os);
 
         const cp_tls_mod = b.createModule(.{
             .root_source_file = main_path,
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_tls_mod, cp_tls_opts_mod, null, false, openssl_include_dir, null, is_small_mode, cp_os);
+        configureModule(b, cp_tls_mod, cp_tls_opts_mod, null, false, false, crypto_opts, is_small_mode, cp_os);
+        if (crypto_opts.backend == .openssl) {
+            if (crypto_opts.openssl_include_dir) |inc_dir| {
+                cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });
+            }
+        } else {
+            if (crypto_opts.wolfssl_include_dir) |inc_dir| {
+                cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });
+            }
+            if (crypto_opts.ngtcp2_include_dir) |inc_dir| {
+                cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });
+            }
+            if (crypto_opts.nghttp3_include_dir) |inc_dir| {
+                cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });
+            }
+        }
         cp_tls_mod.addImport("build_info", cp_tls_info_mod);
 
         const cp_tls_obj = b.addObject(.{
@@ -564,7 +667,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             });
-            configureModule(test_mod, build_options_mod, toml_lib, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, target.result.os.tag);
+            configureModule(b, test_mod, build_options_mod, toml_lib, need_crypto, any_quic, crypto_opts, is_small_mode, target.result.os.tag);
             test_mod.addImport("build_info", build_info_mod);
 
             const unit_test = b.addTest(.{

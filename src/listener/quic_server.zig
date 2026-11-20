@@ -12,6 +12,8 @@ const linux = os_compat.linux;
 const posix = os_compat.posix;
 const build_options = @import("build_options");
 const enable_server_quic: bool = if (@hasDecl(build_options, "enable_server_h3")) build_options.enable_server_h3 else build_options.enable_quic;
+const is_wolfssl = (build_options.crypto_backend == .wolfssl);
+const quic_server_ngtcp2 = if (is_wolfssl) @import("quic_server_ngtcp2.zig") else struct {};
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
 const IpAddr = iface_watcher.IpAddr;
@@ -557,7 +559,7 @@ pub fn encodeH3ServerControlStream(buf: []u8, max_field_section_size: u64) ![]co
 // OpenSSL QUIC C Declarations (OpenSSL 3.5)
 // --------------------------------------------------------------------------------
 
-pub const c = if (build_options.enable_quic) struct {
+pub const c = if (build_options.enable_quic and !is_wolfssl) struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
@@ -693,6 +695,8 @@ pub const c = if (build_options.enable_quic) struct {
     pub const SSL_CTX = struct {};
     pub const SSL_TLSEXT_ERR_OK: c_int = 0;
     pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
+    pub fn SSL_CTX_free(_: ?*SSL_CTX) void {}
+    pub fn SSL_free(_: ?*SSL) void {}
     pub fn ERR_clear_error() void {}
 };
 
@@ -700,7 +704,7 @@ pub const c = if (build_options.enable_quic) struct {
 // QuicServer Implementation
 // --------------------------------------------------------------------------------
 
-pub const QuicServer = if (enable_server_quic) struct {
+const OpenSslQuicServer = struct {
     const QuicSniEntry = tls_server.SniEntry(c.SSL_CTX, c.SSL_CTX_free);
 
     const QuicStreamState = struct {
@@ -1789,7 +1793,9 @@ pub const QuicServer = if (enable_server_quic) struct {
             return c.SSL_TLSEXT_ERR_OK;
         }
     }
-} else struct {
+};
+
+const DisabledQuicServer = struct {
     pub fn init(
         _: std.mem.Allocator,
         _: SocketAddr,
@@ -1837,6 +1843,13 @@ pub const QuicServer = if (enable_server_quic) struct {
     }
     pub fn deinit(_: *QuicServer) void {}
 };
+
+pub const QuicServer = if (!enable_server_quic)
+    DisabledQuicServer
+else if (is_wolfssl)
+    quic_server_ngtcp2.QuicServer
+else
+    OpenSslQuicServer;
 
 fn quicDoqAlpnSelectCb(
     _: ?*c.SSL,

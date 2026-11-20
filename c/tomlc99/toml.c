@@ -29,7 +29,9 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +47,7 @@ void toml_set_memutil(void *(*xxmalloc)(size_t), void (*xxfree)(void *)) {
     ppfree = xxfree;
 }
 
-#define ALIGN8(sz) (((sz) + 7) & ~7)
+#define ALIGN8(sz) (((size_t)(sz) + 7u) & ~(size_t)7u)
 #define MALLOC(a) ppmalloc(a)
 #define FREE(a) ppfree(a)
 
@@ -54,7 +56,12 @@ void toml_set_memutil(void *(*xxmalloc)(size_t), void (*xxfree)(void *)) {
 #define calloc(x, y) error - forbidden - use CALLOC instead
 
 static void *CALLOC(size_t nmemb, size_t sz) {
-  int nb = ALIGN8(sz) * nmemb;
+  if (sz > SIZE_MAX - 7u)
+    return 0;
+  size_t aligned = ALIGN8(sz);
+  if (nmemb != 0 && aligned > SIZE_MAX / nmemb)
+    return 0;
+  size_t nb = aligned * nmemb;
   void *p = MALLOC(nb);
   if (p) {
     memset(p, 0, nb);
@@ -67,7 +74,9 @@ static void *CALLOC(size_t nmemb, size_t sz) {
 #define strdup(x) error - forbidden - use STRDUP instead
 
 static char *STRDUP(const char *s) {
-  int len = strlen(s);
+  size_t len = strlen(s);
+  if (len == SIZE_MAX)
+    return 0;
   char *p = MALLOC(len + 1);
   if (p) {
     memcpy(p, s, len);
@@ -81,7 +90,10 @@ static char *STRDUP(const char *s) {
 #define strndup(x) error - forbiden - use STRNDUP instead
 
 static char *STRNDUP(const char *s, size_t n) {
-  size_t len = strnlen(s, n);
+  const char *nul = (const char *)memchr(s, '\0', n);
+  size_t len = nul ? (size_t)(nul - s) : n;
+  if (len == SIZE_MAX)
+    return 0;
   char *p = MALLOC(len + 1);
   if (p) {
     memcpy(p, s, len);
@@ -95,6 +107,8 @@ static char *STRNDUP(const char *s, size_t n) {
  * Return #bytes consumed or -1 on failure.
  */
 int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
+  if (!orig || !ret || len < 1)
+    return -1;
   const unsigned char *buf = (const unsigned char *)orig;
   unsigned i = *buf++;
   int64_t v;
@@ -121,7 +135,7 @@ int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
         return -1;
       v = (v << 6) | (i & 0x3f);
     }
-    return *ret = v, (const char *)buf - orig;
+    return *ret = v, (int)((const char *)buf - orig);
   }
 
   /* 0x00000800 - 0x0000FFFF:
@@ -137,7 +151,7 @@ int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
         return -1;
       v = (v << 6) | (i & 0x3f);
     }
-    return *ret = v, (const char *)buf - orig;
+    return *ret = v, (int)((const char *)buf - orig);
   }
 
   /* 0x00010000 - 0x001FFFFF:
@@ -153,7 +167,7 @@ int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
         return -1;
       v = (v << 6) | (i & 0x3f);
     }
-    return *ret = v, (const char *)buf - orig;
+    return *ret = v, (int)((const char *)buf - orig);
   }
 
   /* 0x00200000 - 0x03FFFFFF:
@@ -169,7 +183,7 @@ int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
         return -1;
       v = (v << 6) | (i & 0x3f);
     }
-    return *ret = v, (const char *)buf - orig;
+    return *ret = v, (int)((const char *)buf - orig);
   }
 
   /* 0x04000000 - 0x7FFFFFFF:
@@ -185,7 +199,7 @@ int toml_utf8_to_ucs(const char *orig, int len, int64_t *ret) {
         return -1;
       v = (v << 6) | (i & 0x3f);
     }
-    return *ret = v, (const char *)buf - orig;
+    return *ret = v, (int)((const char *)buf - orig);
   }
   return -1;
 }
@@ -210,10 +224,10 @@ int toml_ucs_to_utf8(int64_t code, char buf[6]) {
   /* 0x00000000 - 0x0000007F:
      0xxxxxxx
   */
-  if (code < 0)
+  if (code < 0 || code > 0x10FFFF)
     return -1;
   if (code <= 0x7F) {
-    buf[0] = (unsigned char)code;
+    buf[0] = (char)(unsigned char)code;
     return 1;
   }
 
@@ -221,8 +235,8 @@ int toml_ucs_to_utf8(int64_t code, char buf[6]) {
      110xxxxx 10xxxxxx
   */
   if (code <= 0x000007FF) {
-    buf[0] = (unsigned char)(0xc0 | (code >> 6));
-    buf[1] = (unsigned char)(0x80 | (code & 0x3f));
+    buf[0] = (char)(unsigned char)(0xc0 | (code >> 6));
+    buf[1] = (char)(unsigned char)(0x80 | (code & 0x3f));
     return 2;
   }
 
@@ -230,46 +244,21 @@ int toml_ucs_to_utf8(int64_t code, char buf[6]) {
      1110xxxx 10xxxxxx 10xxxxxx
   */
   if (code <= 0x0000FFFF) {
-    buf[0] = (unsigned char)(0xe0 | (code >> 12));
-    buf[1] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
-    buf[2] = (unsigned char)(0x80 | (code & 0x3f));
+    buf[0] = (char)(unsigned char)(0xe0 | (code >> 12));
+    buf[1] = (char)(unsigned char)(0x80 | ((code >> 6) & 0x3f));
+    buf[2] = (char)(unsigned char)(0x80 | (code & 0x3f));
     return 3;
   }
 
-  /* 0x00010000 - 0x001FFFFF:
+  /* 0x00010000 - 0x0010FFFF:
      11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
   */
-  if (code <= 0x001FFFFF) {
-    buf[0] = (unsigned char)(0xf0 | (code >> 18));
-    buf[1] = (unsigned char)(0x80 | ((code >> 12) & 0x3f));
-    buf[2] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
-    buf[3] = (unsigned char)(0x80 | (code & 0x3f));
+  if (code <= 0x0010FFFF) {
+    buf[0] = (char)(unsigned char)(0xf0 | (code >> 18));
+    buf[1] = (char)(unsigned char)(0x80 | ((code >> 12) & 0x3f));
+    buf[2] = (char)(unsigned char)(0x80 | ((code >> 6) & 0x3f));
+    buf[3] = (char)(unsigned char)(0x80 | (code & 0x3f));
     return 4;
-  }
-
-  /* 0x00200000 - 0x03FFFFFF:
-     111110xx 10xxxxxx 10xxxxxx 10xxxxxx 10xxxxxx
-  */
-  if (code <= 0x03FFFFFF) {
-    buf[0] = (unsigned char)(0xf8 | (code >> 24));
-    buf[1] = (unsigned char)(0x80 | ((code >> 18) & 0x3f));
-    buf[2] = (unsigned char)(0x80 | ((code >> 12) & 0x3f));
-    buf[3] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
-    buf[4] = (unsigned char)(0x80 | (code & 0x3f));
-    return 5;
-  }
-
-  /* 0x04000000 - 0x7FFFFFFF:
-     1111110x 10xxxxxx 10xxxxxx 10xxxxxx 10xxxxxx 10xxxxxx
-  */
-  if (code <= 0x7FFFFFFF) {
-    buf[0] = (unsigned char)(0xfc | (code >> 30));
-    buf[1] = (unsigned char)(0x80 | ((code >> 24) & 0x3f));
-    buf[2] = (unsigned char)(0x80 | ((code >> 18) & 0x3f));
-    buf[3] = (unsigned char)(0x80 | ((code >> 12) & 0x3f));
-    buf[4] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
-    buf[5] = (unsigned char)(0x80 | (code & 0x3f));
-    return 6;
   }
 
   return -1;
@@ -350,12 +339,15 @@ struct token_t {
   int eof;
 };
 
+#define TOML_MAX_DEPTH 64
+
 typedef struct context_t context_t;
 struct context_t {
   char *start;
   char *stop;
   char *errbuf;
   int errbufsz;
+  int depth;
 
   token_t tok;
   toml_table_t *root;
@@ -377,37 +369,47 @@ static int next_token(context_t *ctx, int dotisspecial);
 /*
   Error reporting. Call when an error is detected. Always return -1.
 */
+static inline size_t errbuf_cap(char *errbuf, int errbufsz) {
+  return (errbuf && errbufsz > 0) ? (size_t)errbufsz : 0;
+}
+
 static int e_outofmemory(context_t *ctx, const char *fline) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "ERROR: out of memory (%s)", fline);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "ERROR: out of memory (%s)", fline);
   return -1;
 }
 
 static int e_internal(context_t *ctx, const char *fline) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "internal error (%s)", fline);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "internal error (%s)", fline);
   return -1;
 }
 
 static int e_syntax(context_t *ctx, int lineno, const char *msg) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "line %d: %s", lineno, msg);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "line %d: %s", lineno, msg);
   return -1;
 }
 
 static int e_badkey(context_t *ctx, int lineno) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "line %d: bad key", lineno);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "line %d: bad key", lineno);
   return -1;
 }
 
 static int e_keyexists(context_t *ctx, int lineno) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "line %d: key exists", lineno);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "line %d: key exists", lineno);
   return -1;
 }
 
 static int e_forbid(context_t *ctx, int lineno, const char *msg) {
-  snprintf(ctx->errbuf, ctx->errbufsz, "line %d: %s", lineno, msg);
+  if (ctx->errbuf && ctx->errbufsz > 0)
+    snprintf(ctx->errbuf, (size_t)ctx->errbufsz, "line %d: %s", lineno, msg);
   return -1;
 }
 
-static void *expand(void *p, int sz, int newsz) {
+static void *expand(void *p, size_t sz, size_t newsz) {
   void *s = MALLOC(newsz);
   if (!s)
     return 0;
@@ -420,20 +422,25 @@ static void *expand(void *p, int sz, int newsz) {
 }
 
 static void **expand_ptrarr(void **p, int n) {
-  void **s = MALLOC((n + 1) * sizeof(void *));
+  if (n < 0 || n >= INT_MAX || (size_t)n + 1u > SIZE_MAX / sizeof(void *))
+    return 0;
+  void **s = MALLOC(((size_t)n + 1u) * sizeof(void *));
   if (!s)
     return 0;
 
   s[n] = 0;
   if (p) {
-    memcpy(s, p, n * sizeof(void *));
+    memcpy(s, p, (size_t)n * sizeof(void *));
     FREE(p);
   }
   return s;
 }
 
 static toml_arritem_t *expand_arritem(toml_arritem_t *p, int n) {
-  toml_arritem_t *pp = expand(p, n * sizeof(*p), (n + 1) * sizeof(*p));
+  if (n < 0 || n >= INT_MAX || (size_t)n + 1u > SIZE_MAX / sizeof(*p))
+    return 0;
+  toml_arritem_t *pp =
+      expand(p, (size_t)n * sizeof(*p), ((size_t)n + 1u) * sizeof(*p));
   if (!pp)
     return 0;
 
@@ -447,17 +454,24 @@ static char *norm_lit_str(const char *src, int srclen, int multiline,
   int max = 0;   /* max size of dst[] */
   int off = 0;   /* cur offset in dst[] */
   const char *sp = src;
-  const char *sq = src + srclen;
+  const char *sq = (srclen > 0) ? (src + srclen) : src;
   int ch;
 
   /* scan forward on src */
   for (;;) {
     if (off >= max - 10) { /* have some slack for misc stuff */
-      int newmax = max + 50;
-      char *x = expand(dst, max, newmax);
+      if (max > INT_MAX / 2) {
+        xfree(dst);
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "out of memory");
+        return 0;
+      }
+      int newmax = max ? max * 2 : 64;
+      char *x = expand(dst, (size_t)max, (size_t)newmax);
       if (!x) {
         xfree(dst);
-        snprintf(errbuf, errbufsz, "out of memory");
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "out of memory");
         return 0;
       }
       dst = x;
@@ -473,13 +487,14 @@ static char *norm_lit_str(const char *src, int srclen, int multiline,
     if ((0 <= ch && ch <= 0x08) || (0x0a <= ch && ch <= 0x1f) || (ch == 0x7f)) {
       if (!(multiline && (ch == '\r' || ch == '\n'))) {
         xfree(dst);
-        snprintf(errbuf, errbufsz, "invalid char U+%04x", ch);
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "invalid char U+%04x", ch);
         return 0;
       }
     }
 
     // a plain copy suffice
-    dst[off++] = ch;
+    dst[off++] = (char)ch;
   }
 
   dst[off++] = 0;
@@ -496,17 +511,24 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
   int max = 0;   /* max size of dst[] */
   int off = 0;   /* cur offset in dst[] */
   const char *sp = src;
-  const char *sq = src + srclen;
+  const char *sq = (srclen > 0) ? (src + srclen) : src;
   int ch;
 
   /* scan forward on src */
   for (;;) {
     if (off >= max - 10) { /* have some slack for misc stuff */
-      int newmax = max + 50;
-      char *x = expand(dst, max, newmax);
+      if (max > INT_MAX / 2) {
+        xfree(dst);
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "out of memory");
+        return 0;
+      }
+      int newmax = max ? max * 2 : 64;
+      char *x = expand(dst, (size_t)max, (size_t)newmax);
       if (!x) {
         xfree(dst);
-        snprintf(errbuf, errbufsz, "out of memory");
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "out of memory");
         return 0;
       }
       dst = x;
@@ -525,19 +547,21 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
           (ch == 0x7f)) {
         if (!(multiline && (ch == '\r' || ch == '\n'))) {
           xfree(dst);
-          snprintf(errbuf, errbufsz, "invalid char U+%04x", ch);
+          if (errbuf_cap(errbuf, errbufsz))
+            snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "invalid char U+%04x", ch);
           return 0;
         }
       }
 
       // a plain copy suffice
-      dst[off++] = ch;
+      dst[off++] = (char)ch;
       continue;
     }
 
     /* ch was backslash. we expect the escape char. */
     if (sp >= sq) {
-      snprintf(errbuf, errbufsz, "last backslash is invalid");
+      if (errbuf_cap(errbuf, errbufsz))
+        snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "last backslash is invalid");
       xfree(dst);
       return 0;
     }
@@ -546,9 +570,14 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
     if (multiline) {
 
       // if there is only whitespace after the backslash ...
-      if (sp[strspn(sp, " \t\r")] == '\n') {
+      const char *ws = sp;
+      while (ws < sq && (*ws == ' ' || *ws == '\t' || *ws == '\r'))
+        ws++;
+      if (ws < sq && *ws == '\n') {
         /* skip all the following whitespaces */
-        sp += strspn(sp, " \t\r\n");
+        sp = ws + 1;
+        while (sp < sq && (*sp == ' ' || *sp == '\t' || *sp == '\r' || *sp == '\n'))
+          sp++;
         continue;
       }
     }
@@ -559,19 +588,24 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
     case 'u':
     case 'U': {
       int64_t ucs = 0;
-      int nhex = (ch == 'u' ? 4 : 8);
+      int esc = ch;
+      int nhex = (esc == 'u' ? 4 : 8);
       for (int i = 0; i < nhex; i++) {
         if (sp >= sq) {
-          snprintf(errbuf, errbufsz, "\\%c expects %d hex chars", ch, nhex);
+          if (errbuf_cap(errbuf, errbufsz))
+            snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "\\%c expects %d hex chars", esc, nhex);
           xfree(dst);
           return 0;
         }
         ch = *sp++;
         int v = ('0' <= ch && ch <= '9')
                     ? ch - '0'
-                    : (('A' <= ch && ch <= 'F') ? ch - 'A' + 10 : -1);
+                    : (('A' <= ch && ch <= 'F')
+                           ? ch - 'A' + 10
+                           : (('a' <= ch && ch <= 'f') ? ch - 'a' + 10 : -1));
         if (-1 == v) {
-          snprintf(errbuf, errbufsz, "invalid hex chars for \\u or \\U");
+          if (errbuf_cap(errbuf, errbufsz))
+            snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "invalid hex chars for \\u or \\U");
           xfree(dst);
           return 0;
         }
@@ -579,7 +613,8 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
       }
       int n = toml_ucs_to_utf8(ucs, &dst[off]);
       if (-1 == n) {
-        snprintf(errbuf, errbufsz, "illegal ucs code in \\u or \\U");
+        if (errbuf_cap(errbuf, errbufsz))
+          snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "illegal ucs code in \\u or \\U");
         xfree(dst);
         return 0;
       }
@@ -609,12 +644,13 @@ static char *norm_basic_str(const char *src, int srclen, int multiline,
       ch = '\\';
       break;
     default:
-      snprintf(errbuf, errbufsz, "illegal escape char \\%c", ch);
+      if (errbuf_cap(errbuf, errbufsz))
+        snprintf(errbuf, errbuf_cap(errbuf, errbufsz), "illegal escape char \\%c", ch);
       xfree(dst);
       return 0;
     }
 
-    dst[off++] = ch;
+    dst[off++] = (char)ch;
   }
 
   // Cap with NUL and return it.
@@ -628,28 +664,45 @@ static char *normalize_key(context_t *ctx, token_t strtok) {
   const char *sq = strtok.ptr + strtok.len;
   int lineno = strtok.lineno;
   char *ret;
-  int ch = *sp;
+  int ch;
   char ebuf[80];
+
+  if (strtok.len <= 0 || sq <= sp) {
+    e_badkey(ctx, lineno);
+    return 0;
+  }
+  ch = *sp;
 
   /* handle quoted string */
   if (ch == '\'' || ch == '\"') {
+    if (sq - sp < 2) {
+      e_badkey(ctx, lineno);
+      return 0;
+    }
     /* if ''' or """, take 3 chars off front and back. Else, take 1 char off. */
     int multiline = 0;
-    if (sp[1] == ch && sp[2] == ch) {
+    if ((sq - sp) >= 6 && sp[1] == ch && sp[2] == ch) {
       sp += 3, sq -= 3;
       multiline = 1;
-    } else
+    } else {
       sp++, sq--;
+    }
+
+    ptrdiff_t klen = sq - sp;
+    if (klen < 0 || klen > INT_MAX) {
+      e_badkey(ctx, lineno);
+      return 0;
+    }
 
     if (ch == '\'') {
       /* for single quote, take it verbatim. */
-      if (!(ret = STRNDUP(sp, sq - sp))) {
+      if (!(ret = STRNDUP(sp, (size_t)klen))) {
         e_outofmemory(ctx, FLINE);
         return 0;
       }
     } else {
       /* for double quote, we need to normalize */
-      ret = norm_basic_str(sp, sq - sp, multiline, ebuf, sizeof(ebuf));
+      ret = norm_basic_str(sp, (int)klen, multiline, ebuf, (int)sizeof(ebuf));
       if (!ret) {
         e_syntax(ctx, lineno, ebuf);
         return 0;
@@ -669,7 +722,7 @@ static char *normalize_key(context_t *ctx, token_t strtok) {
   const char *xp;
   for (xp = sp; xp != sq; xp++) {
     int k = *xp;
-    if (isalnum(k))
+    if (isalnum((unsigned char)k))
       continue;
     if (k == '_' || k == '-')
       continue;
@@ -678,7 +731,12 @@ static char *normalize_key(context_t *ctx, token_t strtok) {
   }
 
   /* dup and return it */
-  if (!(ret = STRNDUP(sp, sq - sp))) {
+  ptrdiff_t klen = sq - sp;
+  if (klen < 0) {
+    e_badkey(ctx, lineno);
+    return 0;
+  }
+  if (!(ret = STRNDUP(sp, (size_t)klen))) {
     e_outofmemory(ctx, FLINE);
     return 0;
   }
@@ -693,14 +751,16 @@ static int check_key(toml_table_t *tab, const char *key,
                      toml_keyval_t **ret_val, toml_array_t **ret_arr,
                      toml_table_t **ret_tab) {
   int i;
-  void *dummy;
+  toml_keyval_t *dummy_val;
+  toml_array_t *dummy_arr;
+  toml_table_t *dummy_tab;
 
   if (!ret_tab)
-    ret_tab = (toml_table_t **)&dummy;
+    ret_tab = &dummy_tab;
   if (!ret_arr)
-    ret_arr = (toml_array_t **)&dummy;
+    ret_arr = &dummy_arr;
   if (!ret_val)
-    ret_val = (toml_keyval_t **)&dummy;
+    ret_val = &dummy_val;
 
   *ret_tab = 0;
   *ret_arr = 0;
@@ -943,6 +1003,10 @@ static inline int eat_token(context_t *ctx, tokentype_t typ, int isdotspecial,
  * Parse the table.
  */
 static int parse_inline_table(context_t *ctx, toml_table_t *tab) {
+  if (ctx->depth >= TOML_MAX_DEPTH)
+    return e_syntax(ctx, ctx->tok.lineno, "maximum nesting depth exceeded");
+  ctx->depth++;
+
   if (eat_token(ctx, LBRACE, 1, FLINE))
     return -1;
 
@@ -978,6 +1042,7 @@ static int parse_inline_table(context_t *ctx, toml_table_t *tab) {
     return -1;
 
   tab->readonly = 1;
+  ctx->depth--;
 
   return 0;
 }
@@ -1004,6 +1069,10 @@ static int valtype(const char *val) {
 
 /* We are at '[...]' */
 static int parse_array(context_t *ctx, toml_array_t *arr) {
+  if (ctx->depth >= TOML_MAX_DEPTH)
+    return e_syntax(ctx, ctx->tok.lineno, "maximum nesting depth exceeded");
+  ctx->depth++;
+
   if (eat_token(ctx, LBRACKET, 0, FLINE))
     return -1;
 
@@ -1031,7 +1100,7 @@ static int parse_array(context_t *ctx, toml_array_t *arr) {
       if (!newval)
         return e_outofmemory(ctx, FLINE);
 
-      if (!(newval->val = STRNDUP(val, vlen)))
+      if (vlen < 0 || !(newval->val = STRNDUP(val, (size_t)vlen)))
         return e_outofmemory(ctx, FLINE);
 
       newval->valtype = valtype(newval->val);
@@ -1095,6 +1164,7 @@ static int parse_array(context_t *ctx, toml_array_t *arr) {
 
   if (eat_token(ctx, RBRACKET, 1, FLINE))
     return -1;
+  ctx->depth--;
   return 0;
 }
 
@@ -1133,9 +1203,14 @@ static int parse_keyval(context_t *ctx, toml_table_t *tab) {
       if (!subtab)
         return -1;
     }
+    if (ctx->depth >= TOML_MAX_DEPTH)
+      return e_syntax(ctx, ctx->tok.lineno, "maximum nesting depth exceeded");
     if (next_token(ctx, 1))
       return -1;
-    if (parse_keyval(ctx, subtab))
+    ctx->depth++;
+    int rc = parse_keyval(ctx, subtab);
+    ctx->depth--;
+    if (rc)
       return -1;
     return 0;
   }
@@ -1155,7 +1230,7 @@ static int parse_keyval(context_t *ctx, toml_table_t *tab) {
     token_t val = ctx->tok;
 
     assert(keyval->val == 0);
-    if (!(keyval->val = STRNDUP(val.ptr, val.len)))
+    if (val.len < 0 || !(keyval->val = STRNDUP(val.ptr, (size_t)val.len)))
       return e_outofmemory(ctx, FLINE);
 
     if (next_token(ctx, 1))
@@ -1406,10 +1481,18 @@ toml_table_t *toml_parse(char *conf, char *errbuf, int errbufsz) {
   context_t ctx;
 
   // clear errbuf
-  if (errbufsz <= 0)
+  if (!errbuf || errbufsz <= 0) {
+    errbuf = 0;
     errbufsz = 0;
-  if (errbufsz > 0)
+  } else {
     errbuf[0] = 0;
+  }
+
+  if (!conf) {
+    if (errbuf && errbufsz > 0)
+      snprintf(errbuf, (size_t)errbufsz, "NULL input");
+    return 0;
+  }
 
   // init context
   memset(&ctx, 0, sizeof(ctx));
@@ -1485,14 +1568,34 @@ toml_table_t *toml_parse_file(FILE *fp, char *errbuf, int errbufsz) {
   char *buf = 0;
   int off = 0;
 
+  if (!errbuf || errbufsz <= 0) {
+    errbuf = 0;
+    errbufsz = 0;
+  } else {
+    errbuf[0] = 0;
+  }
+
+  if (!fp) {
+    if (errbuf && errbufsz > 0)
+      snprintf(errbuf, (size_t)errbufsz, "NULL file pointer");
+    return 0;
+  }
+
   /* read from fp into buf */
   while (!feof(fp)) {
 
     if (off == bufsz) {
-      int xsz = bufsz + 1000;
-      char *x = expand(buf, bufsz, xsz);
+      if (bufsz > INT_MAX / 2) {
+        if (errbuf && errbufsz > 0)
+          snprintf(errbuf, (size_t)errbufsz, "out of memory");
+        xfree(buf);
+        return 0;
+      }
+      int xsz = bufsz ? bufsz * 2 : 4096;
+      char *x = expand(buf, (size_t)bufsz, (size_t)xsz);
       if (!x) {
-        snprintf(errbuf, errbufsz, "out of memory");
+        if (errbuf && errbufsz > 0)
+          snprintf(errbuf, (size_t)errbufsz, "out of memory");
         xfree(buf);
         return 0;
       }
@@ -1501,22 +1604,38 @@ toml_table_t *toml_parse_file(FILE *fp, char *errbuf, int errbufsz) {
     }
 
     errno = 0;
-    int n = fread(buf + off, 1, bufsz - off, fp);
+    size_t n = fread(buf + off, 1, (size_t)(bufsz - off), fp);
     if (ferror(fp)) {
-      snprintf(errbuf, errbufsz, "%s",
-               errno ? strerror(errno) : "Error reading file");
+      if (errbuf && errbufsz > 0)
+        snprintf(errbuf, (size_t)errbufsz, "%s",
+                 errno ? strerror(errno) : "Error reading file");
       xfree(buf);
       return 0;
     }
-    off += n;
+    if (n > (size_t)(INT_MAX - off)) {
+      if (errbuf && errbufsz > 0)
+        snprintf(errbuf, (size_t)errbufsz, "out of memory");
+      xfree(buf);
+      return 0;
+    }
+    off += (int)n;
+    if (n == 0)
+      break;
   }
 
   /* tag on a NUL to cap the string */
   if (off == bufsz) {
+    if (bufsz >= INT_MAX) {
+      if (errbuf && errbufsz > 0)
+        snprintf(errbuf, (size_t)errbufsz, "out of memory");
+      xfree(buf);
+      return 0;
+    }
     int xsz = bufsz + 1;
-    char *x = expand(buf, bufsz, xsz);
+    char *x = expand(buf, (size_t)bufsz, (size_t)xsz);
     if (!x) {
-      snprintf(errbuf, errbufsz, "out of memory");
+      if (errbuf && errbufsz > 0)
+        snprintf(errbuf, (size_t)errbufsz, "out of memory");
       xfree(buf);
       return 0;
     }
@@ -1586,12 +1705,12 @@ static void xfree_tab(toml_table_t *p) {
 void toml_free(toml_table_t *tab) { xfree_tab(tab); }
 
 static void set_token(context_t *ctx, tokentype_t tok, int lineno, char *ptr,
-                      int len) {
+                      ptrdiff_t len) {
   token_t t;
   t.tok = tok;
   t.lineno = lineno;
   t.ptr = ptr;
-  t.len = len;
+  t.len = (len < 0) ? 0 : ((len > INT_MAX) ? INT_MAX : (int)len);
   t.eof = 0;
   ctx->tok = t;
 }
@@ -1604,7 +1723,7 @@ static void set_eof(context_t *ctx, int lineno) {
 /* Scan p for n digits compositing entirely of [0-9] */
 static int scan_digits(const char *p, int n) {
   int ret = 0;
-  for (; n > 0 && isdigit(*p); n--, p++) {
+  for (; n > 0 && isdigit((unsigned char)*p); n--, p++) {
     ret = 10 * ret + (*p - '0');
   }
   return n ? -1 : ret;
@@ -1665,7 +1784,11 @@ static int scan_string(context_t *ctx, char *p, int lineno, int dotisspecial) {
       if (0 == q) {
         return e_syntax(ctx, lineno, "unterminated triple-d-quote");
       }
-      if (q[-1] == '\\') {
+      unsigned bs = 0;
+      for (const char *b = q; b > p + 3 && b[-1] == '\\'; b--) {
+        bs++;
+      }
+      if ((bs & 1u) != 0) {
         q++;
         continue;
       }
@@ -1697,7 +1820,7 @@ static int scan_string(context_t *ctx, char *p, int lineno, int dotisspecial) {
       }
       if (hexreq) {
         hexreq--;
-        if (strchr("0123456789ABCDEF", *p))
+        if (strchr("0123456789ABCDEFabcdef", *p))
           continue;
         return e_syntax(ctx, lineno, "expect hex char");
       }
@@ -1746,7 +1869,7 @@ static int scan_string(context_t *ctx, char *p, int lineno, int dotisspecial) {
       }
       if (hexreq) {
         hexreq--;
-        if (strchr("0123456789ABCDEF", *p))
+        if (strchr("0123456789ABCDEFabcdef", *p))
           continue;
         return e_syntax(ctx, lineno, "expect hex char");
       }
@@ -1797,6 +1920,10 @@ static int scan_string(context_t *ctx, char *p, int lineno, int dotisspecial) {
     if (strchr("0123456789+-_.", ch))
       continue;
     break;
+  }
+
+  if (p == orig) {
+    return e_syntax(ctx, lineno, "syntax error");
   }
 
   set_token(ctx, STRING, lineno, orig, p - orig);
@@ -1866,6 +1993,8 @@ static int next_token(context_t *ctx, int dotisspecial) {
 }
 
 const char *toml_key_in(const toml_table_t *tab, int keyidx) {
+  if (!tab || keyidx < 0)
+    return 0;
   if (keyidx < tab->nkval)
     return tab->kval[keyidx]->key;
 
@@ -1882,6 +2011,8 @@ const char *toml_key_in(const toml_table_t *tab, int keyidx) {
 
 int toml_key_exists(const toml_table_t *tab, const char *key) {
   int i;
+  if (!tab || !key)
+    return 0;
   for (i = 0; i < tab->nkval; i++) {
     if (0 == strcmp(key, tab->kval[i]->key))
       return 1;
@@ -1899,6 +2030,8 @@ int toml_key_exists(const toml_table_t *tab, const char *key) {
 
 toml_raw_t toml_raw_in(const toml_table_t *tab, const char *key) {
   int i;
+  if (!tab || !key)
+    return 0;
   for (i = 0; i < tab->nkval; i++) {
     if (0 == strcmp(key, tab->kval[i]->key))
       return tab->kval[i]->val;
@@ -1908,6 +2041,8 @@ toml_raw_t toml_raw_in(const toml_table_t *tab, const char *key) {
 
 toml_array_t *toml_array_in(const toml_table_t *tab, const char *key) {
   int i;
+  if (!tab || !key)
+    return 0;
   for (i = 0; i < tab->narr; i++) {
     if (0 == strcmp(key, tab->arr[i]->key))
       return tab->arr[i];
@@ -1917,6 +2052,8 @@ toml_array_t *toml_array_in(const toml_table_t *tab, const char *key) {
 
 toml_table_t *toml_table_in(const toml_table_t *tab, const char *key) {
   int i;
+  if (!tab || !key)
+    return 0;
   for (i = 0; i < tab->ntab; i++) {
     if (0 == strcmp(key, tab->tab[i]->key))
       return tab->tab[i];
@@ -1925,49 +2062,49 @@ toml_table_t *toml_table_in(const toml_table_t *tab, const char *key) {
 }
 
 toml_raw_t toml_raw_at(const toml_array_t *arr, int idx) {
-  return (0 <= idx && idx < arr->nitem) ? arr->item[idx].val : 0;
+  return (arr && 0 <= idx && idx < arr->nitem) ? arr->item[idx].val : 0;
 }
 
-char toml_array_kind(const toml_array_t *arr) { return arr->kind; }
+char toml_array_kind(const toml_array_t *arr) { return arr ? (char)arr->kind : 0; }
 
 char toml_array_type(const toml_array_t *arr) {
-  if (arr->kind != 'v')
+  if (!arr || arr->kind != 'v')
     return 0;
 
   if (arr->nitem == 0)
     return 0;
 
-  return arr->type;
+  return (char)arr->type;
 }
 
-int toml_array_nelem(const toml_array_t *arr) { return arr->nitem; }
+int toml_array_nelem(const toml_array_t *arr) { return arr ? arr->nitem : 0; }
 
 const char *toml_array_key(const toml_array_t *arr) {
   return arr ? arr->key : (const char *)NULL;
 }
 
-int toml_table_nkval(const toml_table_t *tab) { return tab->nkval; }
+int toml_table_nkval(const toml_table_t *tab) { return tab ? tab->nkval : 0; }
 
-int toml_table_narr(const toml_table_t *tab) { return tab->narr; }
+int toml_table_narr(const toml_table_t *tab) { return tab ? tab->narr : 0; }
 
-int toml_table_ntab(const toml_table_t *tab) { return tab->ntab; }
+int toml_table_ntab(const toml_table_t *tab) { return tab ? tab->ntab : 0; }
 
 const char *toml_table_key(const toml_table_t *tab) {
   return tab ? tab->key : (const char *)NULL;
 }
 
 toml_array_t *toml_array_at(const toml_array_t *arr, int idx) {
-  return (0 <= idx && idx < arr->nitem) ? arr->item[idx].arr : 0;
+  return (arr && 0 <= idx && idx < arr->nitem) ? arr->item[idx].arr : 0;
 }
 
 toml_table_t *toml_table_at(const toml_array_t *arr, int idx) {
-  return (0 <= idx && idx < arr->nitem) ? arr->item[idx].tab : 0;
+  return (arr && 0 <= idx && idx < arr->nitem) ? arr->item[idx].tab : 0;
 }
 
 static int parse_millisec(const char *p, const char **endp);
 
 int toml_rtots(toml_raw_t src_, toml_timestamp_t *ret) {
-  if (!src_)
+  if (!src_ || !ret)
     return -1;
 
   const char *p = src_;
@@ -2027,7 +2164,7 @@ int toml_rtots(toml_raw_t src_, toml_timestamp_t *ret) {
       } else if (*p == '+' || *p == '-') {
         *z++ = *p++;
 
-        if (!(isdigit(p[0]) && isdigit(p[1])))
+        if (!(isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1])))
           return -1;
         *z++ = *p++;
         *z++ = *p++;
@@ -2035,7 +2172,7 @@ int toml_rtots(toml_raw_t src_, toml_timestamp_t *ret) {
         if (*p == ':') {
           *z++ = *p++;
 
-          if (!(isdigit(p[0]) && isdigit(p[1])))
+          if (!(isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1])))
             return -1;
           *z++ = *p++;
           *z++ = *p++;
@@ -2129,7 +2266,7 @@ int toml_rtoi(toml_raw_t src, int64_t *ret_) {
         return -1;
       continue; /* skip _ */
     }
-    *p++ = ch;
+    *p++ = (char)ch;
   }
 
   // if not at end-of-string or we ran out of buffer ...
@@ -2143,11 +2280,11 @@ int toml_rtoi(toml_raw_t src, int64_t *ret_) {
   char *endp;
   errno = 0;
   *ret = strtoll(buf, &endp, base);
-  return (errno || *endp) ? -1 : 0;
+  return (errno || endp == buf || *endp) ? -1 : 0;
 }
 
 int toml_rtod_ex(toml_raw_t src, double *ret_, char *buf, int buflen) {
-  if (!src)
+  if (!src || buflen <= 1)
     return -1;
 
   char *p = buf;
@@ -2169,7 +2306,7 @@ int toml_rtod_ex(toml_raw_t src, double *ret_, char *buf, int buflen) {
   {
     char *dot = strchr(s, '.');
     if (dot) {
-      if (dot == s || !isdigit(dot[-1]) || !isdigit(dot[1]))
+      if (dot == s || !isdigit((unsigned char)dot[-1]) || !isdigit((unsigned char)dot[1]))
         return -1;
     }
   }
@@ -2190,7 +2327,7 @@ int toml_rtod_ex(toml_raw_t src, double *ret_, char *buf, int buflen) {
         return -1;
       continue; /* skip _ */
     }
-    *p++ = ch;
+    *p++ = (char)ch;
   }
   if (*s || p == q)
     return -1; /* reached end of string or buffer is full? */
@@ -2202,7 +2339,7 @@ int toml_rtod_ex(toml_raw_t src, double *ret_, char *buf, int buflen) {
   char *endp;
   errno = 0;
   *ret = strtod(buf, &endp);
-  return (errno || *endp) ? -1 : 0;
+  return (errno || endp == buf || *endp) ? -1 : 0;
 }
 
 int toml_rtod(toml_raw_t src, double *ret_) {
@@ -2215,19 +2352,25 @@ int toml_rtos(toml_raw_t src, char **ret) {
   const char *sp;
   const char *sq;
 
+  if (!ret)
+    return -1;
   *ret = 0;
   if (!src)
     return -1;
 
   // for strings, first char must be a s-quote or d-quote
   int qchar = src[0];
-  int srclen = strlen(src);
+  size_t srclen_sz = strlen(src);
+  if (srclen_sz < 2 || srclen_sz > (size_t)INT_MAX) {
+    return -1;
+  }
+  int srclen = (int)srclen_sz;
   if (!(qchar == '\'' || qchar == '"')) {
     return -1;
   }
 
   // triple quotes?
-  if (qchar == src[1] && qchar == src[2]) {
+  if (srclen >= 6 && qchar == src[1] && qchar == src[2]) {
     multiline = 1;         // triple-quote implies multiline
     sp = src + 3;          // first char after quote
     sq = src + srclen - 3; // first char of ending quote
@@ -2256,10 +2399,14 @@ int toml_rtos(toml_raw_t src, char **ret) {
   //     sp points to first valid char after quote.
   //     sq points to one char beyond last valid char.
   //     string len is (sq - sp).
+  ptrdiff_t slen = sq - sp;
+  if (slen < 0 || slen > INT_MAX) {
+    return -1;
+  }
   if (qchar == '\'') {
-    *ret = norm_lit_str(sp, sq - sp, multiline, 0, 0);
+    *ret = norm_lit_str(sp, (int)slen, multiline, 0, 0);
   } else {
-    *ret = norm_basic_str(sp, sq - sp, multiline, 0, 0);
+    *ret = norm_basic_str(sp, (int)slen, multiline, 0, 0);
   }
 
   return *ret ? 0 : -1;

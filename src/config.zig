@@ -56,6 +56,64 @@ fn appendOwnedStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]
     try list.append(allocator, s);
 }
 
+fn replaceOptStr(allocator: std.mem.Allocator, target: *?[]const u8, val: []const u8) !void {
+    const duped = try allocator.dupe(u8, val);
+    if (target.*) |old| allocator.free(old);
+    target.* = duped;
+}
+
+fn replaceOwnedStr(allocator: std.mem.Allocator, target: *[]const u8, owned: *bool, val: []const u8) !void {
+    const duped = try allocator.dupe(u8, val);
+    if (owned.*) allocator.free(target.*);
+    target.* = duped;
+    owned.* = true;
+}
+
+fn replaceStrSlice(allocator: std.mem.Allocator, target: *[][]const u8, new_slice: [][]const u8) void {
+    if (target.*.len > 0) {
+        for (target.*) |s| allocator.free(s);
+        allocator.free(target.*);
+    }
+    target.* = new_slice;
+}
+
+pub fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+pub fn stripLeadingDotSlash(path: []const u8) []const u8 {
+    var clean = path;
+    while (std.mem.startsWith(u8, clean, "./") or std.mem.startsWith(u8, clean, ".\\")) {
+        clean = clean[2..];
+    }
+    return clean;
+}
+
+pub fn joinBasePath(allocator: std.mem.Allocator, base_dir: []const u8, rel: []const u8) ![]u8 {
+    const clean_rel = stripLeadingDotSlash(rel);
+    if (std.mem.eql(u8, base_dir, "/") or std.mem.eql(u8, base_dir, "\\")) {
+        return std.fmt.allocPrint(allocator, "/{s}", .{clean_rel});
+    }
+    if (base_dir.len == 3 and std.ascii.isAlphabetic(base_dir[0]) and base_dir[1] == ':' and (base_dir[2] == '/' or base_dir[2] == '\\')) {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ base_dir, clean_rel });
+    }
+    const trimmed_base = std.mem.trimEnd(u8, base_dir, "/\\");
+    if (trimmed_base.len == 0) {
+        return std.fmt.allocPrint(allocator, "/{s}", .{clean_rel});
+    }
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed_base, clean_rel });
+}
+
+pub fn isAbsolutePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return true;
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) {
+        return true;
+    }
+    return false;
+}
+
 fn getTomlString(allocator: std.mem.Allocator, tab: ?*tomlc.toml_table_t, key: [:0]const u8) !?[]const u8 {
     if (tab == null) return null;
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
@@ -375,6 +433,7 @@ pub const ConfigFile = struct {
     // Rules
     rules: []RuleConfig = &.{},
     default_tag: []const u8 = "direct",
+    default_tag_owned: bool = false,
     adblock: [][]const u8 = &.{},
     adblock_domains: [][]const u8 = &.{},
     adblock_url_missing_path: bool = false,
@@ -446,20 +505,23 @@ pub const ConfigFile = struct {
         errdefer cfg.deinit();
 
         const is_yaml = if (config_path) |p|
-            std.mem.endsWith(u8, p, ".yaml") or std.mem.endsWith(u8, p, ".yml")
+            endsWithIgnoreCase(p, ".yaml") or endsWithIgnoreCase(p, ".yml")
         else
             false;
         const is_toml = if (config_path) |p|
-            std.mem.endsWith(u8, p, ".toml")
+            endsWithIgnoreCase(p, ".toml")
         else
             !is_yaml;
 
         if (is_yaml) {
-            if (!build_info.enable_yaml) {
+            if (comptime !build_info.enable_yaml) {
                 return error.YamlSupportDisabled;
             }
             try cfg.parseYaml(content);
         } else if (is_toml) {
+            if (comptime !build_info.enable_toml) {
+                return error.TomlSupportDisabled;
+            }
             try cfg.parseToml(content);
         } else {
             return error.UnsupportedConfigFormat;
@@ -473,19 +535,22 @@ pub const ConfigFile = struct {
         }
 
         const config_dir = if (config_path) |p|
-            if (std.mem.lastIndexOfScalar(u8, p, '/')) |idx|
-                (if (idx == 0) "/" else p[0..idx])
+            if (std.mem.lastIndexOfAny(u8, p, "/\\")) |idx|
+                (if (idx == 0) p[0..1] else p[0..idx])
             else
                 "."
         else
             ".";
 
-        if (workspace_override) |ws| {
-            if (cfg.workspace) |old_ws| cfg.allocator.free(old_ws);
-            cfg.workspace = try cfg.allocator.dupe(u8, ws);
+        const has_override = if (workspace_override) |ws| ws.len > 0 else false;
+        if (has_override) {
+            try replaceOptStr(cfg.allocator, &cfg.workspace, workspace_override.?);
         } else if (cfg.workspace) |ws| {
-            // Relative workspace defined inside the config file is relative to config_dir.
-            if (ws.len > 0 and ws[0] != '/') {
+            if (ws.len == 0) {
+                cfg.allocator.free(ws);
+                cfg.workspace = null;
+            } else if (!isAbsolutePath(ws)) {
+                // Relative workspace defined inside the config file is relative to config_dir.
                 const resolved_ws = try resolveWorkspaceRelativeToDir(cfg.allocator, ws, config_dir);
                 cfg.allocator.free(ws);
                 cfg.workspace = resolved_ws;
@@ -561,6 +626,7 @@ pub const ConfigFile = struct {
         if (self.proxy_filter_qtype.len > 0) self.allocator.free(self.proxy_filter_qtype);
         if (self.ca_certs) |cc| self.allocator.free(cc);
 
+        if (self.default_tag_owned) self.allocator.free(self.default_tag);
         for (self.rules) |r| {
             self.allocator.free(r.tag);
             for (r.domains) |d| self.allocator.free(d);
@@ -609,7 +675,7 @@ pub const ConfigFile = struct {
     }
 
     pub fn resolveAllPaths(self: *ConfigFile, base_dir: []const u8) void {
-        const root = if (self.workspace) |ws| ws else base_dir;
+        const root = if (self.workspace) |ws| (if (ws.len > 0) ws else base_dir) else base_dir;
 
         if (self.cert_file) |cf| self.cert_file = resolveSinglePath(self.allocator, cf, root);
         if (self.key_file) |kf| self.key_file = resolveSinglePath(self.allocator, kf, root);
@@ -754,19 +820,21 @@ pub const ConfigFile = struct {
 
         // Global no_ipv6 (bool or string, snake_case or kebab-case)
         if (getTomlBoolMulti(root, &.{ "no_ipv6", "no-ipv6" })) |b| {
-            if (self.no_ipv6) |old| self.allocator.free(old);
-            self.no_ipv6 = if (b) try self.allocator.dupe(u8, "all") else null;
+            if (b) {
+                try replaceOptStr(self.allocator, &self.no_ipv6, "all");
+            } else {
+                if (self.no_ipv6) |old| self.allocator.free(old);
+                self.no_ipv6 = null;
+            }
         } else if (try getTomlStringMulti(self.allocator, root, &.{ "no_ipv6", "no-ipv6" })) |s| {
             defer self.allocator.free(s);
-            if (self.no_ipv6) |old| self.allocator.free(old);
             if (parseYamlBool(s)) {
-                self.no_ipv6 = try self.allocator.dupe(u8, "all");
-            } else if (isExplicitFalse(s)) {
+                try replaceOptStr(self.allocator, &self.no_ipv6, "all");
+            } else if (isExplicitFalse(s) or s.len == 0) {
+                if (self.no_ipv6) |old| self.allocator.free(old);
                 self.no_ipv6 = null;
-            } else if (s.len > 0) {
-                self.no_ipv6 = try self.allocator.dupe(u8, s);
             } else {
-                self.no_ipv6 = null;
+                try replaceOptStr(self.allocator, &self.no_ipv6, s);
             }
         }
 
@@ -815,8 +883,8 @@ pub const ConfigFile = struct {
             var adblock_list = std.ArrayListUnmanaged([]const u8).empty;
             errdefer {
                 for (adblock_list.items) |s| self.allocator.free(s);
-                adblock_list.deinit(self.allocator);
             }
+            defer adblock_list.deinit(self.allocator);
             const n = tomlc.toml_array_nelem(ab_arr);
             var i: c_int = 0;
             while (i < n) : (i += 1) {
@@ -873,32 +941,22 @@ pub const ConfigFile = struct {
                 }
             }
             if (adblock_list.items.len > 0) {
-                if (self.adblock.len > 0) {
-                    for (self.adblock) |s| self.allocator.free(s);
-                    self.allocator.free(self.adblock);
-                }
-                self.adblock = try adblock_list.toOwnedSlice(self.allocator);
+                const new_adblock = try adblock_list.toOwnedSlice(self.allocator);
+                replaceStrSlice(self.allocator, &self.adblock, new_adblock);
             }
         } else if (try getTomlString(self.allocator, root, "adblock")) |ab_str| {
             errdefer self.allocator.free(ab_str);
             if (ab_str.len > 0) {
-                if (self.adblock.len > 0) {
-                    for (self.adblock) |s| self.allocator.free(s);
-                    self.allocator.free(self.adblock);
-                }
                 const slice = try self.allocator.alloc([]const u8, 1);
                 slice[0] = ab_str;
-                self.adblock = slice;
+                replaceStrSlice(self.allocator, &self.adblock, slice);
             } else {
                 self.allocator.free(ab_str);
             }
         }
         if (adblock_domains_list.items.len > 0) {
-            if (self.adblock_domains.len > 0) {
-                for (self.adblock_domains) |s| self.allocator.free(s);
-                self.allocator.free(self.adblock_domains);
-            }
-            self.adblock_domains = try adblock_domains_list.toOwnedSlice(self.allocator);
+            const new_domains = try adblock_domains_list.toOwnedSlice(self.allocator);
+            replaceStrSlice(self.allocator, &self.adblock_domains, new_domains);
         }
 
         // [listeners]
@@ -1006,6 +1064,7 @@ pub const ConfigFile = struct {
                     }
                 }
                 if (cp_list.items.len > 0) {
+                    const new_cp = try cp_list.toOwnedSlice(self.allocator);
                     if (self.cert_pairs.len > 0) {
                         for (self.cert_pairs) |cp| {
                             self.allocator.free(cp.cert);
@@ -1013,7 +1072,7 @@ pub const ConfigFile = struct {
                         }
                         self.allocator.free(self.cert_pairs);
                     }
-                    self.cert_pairs = try cp_list.toOwnedSlice(self.allocator);
+                    self.cert_pairs = new_cp;
                 }
             }
 
@@ -1204,6 +1263,7 @@ pub const ConfigFile = struct {
         }
 
         if (groups_list.items.len > 0) {
+            const new_groups = try groups_list.toOwnedSlice(self.allocator);
             if (self.custom_groups.len > 0) {
                 for (self.custom_groups) |g| {
                     self.allocator.free(g.name);
@@ -1215,7 +1275,7 @@ pub const ConfigFile = struct {
                 }
                 self.allocator.free(self.custom_groups);
             }
-            self.custom_groups = try groups_list.toOwnedSlice(self.allocator);
+            self.custom_groups = new_groups;
         }
 
         // [hosts] & [hosts.rr_records]
@@ -1267,11 +1327,8 @@ pub const ConfigFile = struct {
                 }
             }
             if (dns_rr_ip_list.items.len > 0) {
-                if (self.dns_rr_ip.len > 0) {
-                    for (self.dns_rr_ip) |s| self.allocator.free(s);
-                    self.allocator.free(self.dns_rr_ip);
-                }
-                self.dns_rr_ip = try dns_rr_ip_list.toOwnedSlice(self.allocator);
+                const new_rr = try dns_rr_ip_list.toOwnedSlice(self.allocator);
+                replaceStrSlice(self.allocator, &self.dns_rr_ip, new_rr);
             }
         }
 
@@ -1308,18 +1365,12 @@ pub const ConfigFile = struct {
         }
 
         if (direct_sets_list.items.len > 0) {
-            if (self.direct_sets.len > 0) {
-                for (self.direct_sets) |s| self.allocator.free(s);
-                self.allocator.free(self.direct_sets);
-            }
-            self.direct_sets = try direct_sets_list.toOwnedSlice(self.allocator);
+            const new_sets = try direct_sets_list.toOwnedSlice(self.allocator);
+            replaceStrSlice(self.allocator, &self.direct_sets, new_sets);
         }
         if (proxy_sets_list.items.len > 0) {
-            if (self.proxy_sets.len > 0) {
-                for (self.proxy_sets) |s| self.allocator.free(s);
-                self.allocator.free(self.proxy_sets);
-            }
-            self.proxy_sets = try proxy_sets_list.toOwnedSlice(self.allocator);
+            const new_sets = try proxy_sets_list.toOwnedSlice(self.allocator);
+            replaceStrSlice(self.allocator, &self.proxy_sets, new_sets);
         }
 
         // [limits] / [limit]
@@ -1394,6 +1445,7 @@ pub const ConfigFile = struct {
             }
 
             if (rules_list.items.len > 0) {
+                const new_rules = try rules_list.toOwnedSlice(self.allocator);
                 if (self.rules.len > 0) {
                     for (self.rules) |r| {
                         self.allocator.free(r.tag);
@@ -1404,36 +1456,17 @@ pub const ConfigFile = struct {
                     }
                     self.allocator.free(self.rules);
                 }
-                self.rules = try rules_list.toOwnedSlice(self.allocator);
+                self.rules = new_rules;
             }
         }
 
         // Find default rule tag if specified
-        for (self.rules) |r| {
-            if (r.rule_type == .Default) {
-                self.default_tag = r.tag;
-                break;
-            }
-        }
+        try self.assignDefaultTagFromRules();
 
         // Populate web_rules from rules
-        for (self.rules) |r| {
-            if (r.url != null and r.path != null) {
-                const wr_tag = try self.allocator.dupe(u8, r.tag);
-                errdefer self.allocator.free(wr_tag);
-                const wr_url = try self.allocator.dupe(u8, r.url.?);
-                errdefer self.allocator.free(wr_url);
-                const wr_path = try self.allocator.dupe(u8, r.path.?);
-                errdefer self.allocator.free(wr_path);
-                try web_rules_list.append(self.allocator, .{
-                    .tag = wr_tag,
-                    .url = wr_url,
-                    .path = wr_path,
-                    .refresh = r.refresh orelse 86400,
-                });
-            }
-        }
+        try self.appendRuleWebRules(&web_rules_list);
         if (web_rules_list.items.len > 0) {
+            const new_web_rules = try web_rules_list.toOwnedSlice(self.allocator);
             if (self.web_rules.len > 0) {
                 for (self.web_rules) |w| {
                     self.allocator.free(w.tag);
@@ -1444,7 +1477,38 @@ pub const ConfigFile = struct {
                 }
                 self.allocator.free(self.web_rules);
             }
-            self.web_rules = try web_rules_list.toOwnedSlice(self.allocator);
+            self.web_rules = new_web_rules;
+        }
+    }
+
+    fn assignDefaultTagFromRules(self: *ConfigFile) !void {
+        for (self.rules) |r| {
+            if (r.rule_type == .Default) {
+                const duped = try self.allocator.dupe(u8, r.tag);
+                if (self.default_tag_owned) self.allocator.free(self.default_tag);
+                self.default_tag = duped;
+                self.default_tag_owned = true;
+                break;
+            }
+        }
+    }
+
+    fn appendRuleWebRules(self: *ConfigFile, list: *std.ArrayListUnmanaged(WebRule)) !void {
+        for (self.rules) |r| {
+            if (r.url != null and r.path != null) {
+                const wr_tag = try self.allocator.dupe(u8, r.tag);
+                errdefer self.allocator.free(wr_tag);
+                const wr_url = try self.allocator.dupe(u8, r.url.?);
+                errdefer self.allocator.free(wr_url);
+                const wr_path = try self.allocator.dupe(u8, r.path.?);
+                errdefer self.allocator.free(wr_path);
+                try list.append(self.allocator, .{
+                    .tag = wr_tag,
+                    .url = wr_url,
+                    .path = wr_path,
+                    .refresh = r.refresh orelse 86400,
+                });
+            }
         }
     }
 
@@ -1486,8 +1550,11 @@ pub const ConfigFile = struct {
         var proxy_filter_qtype_list = std.ArrayListUnmanaged(u16).empty;
         defer proxy_filter_qtype_list.deinit(self.allocator);
         var cache_ignore_list = std.ArrayListUnmanaged([]const u8).empty;
+        defer cache_ignore_list.deinit(self.allocator);
         var dns_rr_ip_list = std.ArrayListUnmanaged([]const u8).empty;
+        defer dns_rr_ip_list.deinit(self.allocator);
         var adblock_domains_list = std.ArrayListUnmanaged([]const u8).empty;
+        defer adblock_domains_list.deinit(self.allocator);
 
         // Pending rule tracking
         var in_rule = false;
@@ -1575,11 +1642,8 @@ pub const ConfigFile = struct {
             proxy_sets_list.deinit(self.allocator);
             for (adblock_list.items) |s| self.allocator.free(s);
             for (cache_ignore_list.items) |s| self.allocator.free(s);
-            cache_ignore_list.deinit(self.allocator);
             for (dns_rr_ip_list.items) |s| self.allocator.free(s);
-            dns_rr_ip_list.deinit(self.allocator);
             for (adblock_domains_list.items) |s| self.allocator.free(s);
-            adblock_domains_list.deinit(self.allocator);
             if (current_rule_tag) |t| self.allocator.free(t);
             if (current_rule_path) |p| self.allocator.free(p);
             if (current_rule_url) |u| self.allocator.free(u);
@@ -1687,7 +1751,44 @@ pub const ConfigFile = struct {
                     rule_active_list = null;
 
                     if (item_raw.len > 0) {
-                        if (splitYamlKeyValue(item_raw)) |kv| {
+                        if (std.mem.startsWith(u8, item_raw, "{")) {
+                            var inner = std.mem.trim(u8, item_raw, " \t\r");
+                            if (inner.len >= 2 and inner[0] == '{' and inner[inner.len - 1] == '}') {
+                                inner = inner[1 .. inner.len - 1];
+                            } else if (inner.len >= 1 and inner[0] == '{') {
+                                inner = inner[1..];
+                            }
+                            var p_idx: usize = 0;
+                            while (p_idx < inner.len) {
+                                const p_start = p_idx;
+                                var b_depth: usize = 0;
+                                var p_sq = false;
+                                var p_dq = false;
+                                while (p_idx < inner.len) : (p_idx += 1) {
+                                    const ch = inner[p_idx];
+                                    if (ch == '\'' and !p_dq) {
+                                        p_sq = !p_sq;
+                                    } else if (ch == '"' and !p_sq) {
+                                        p_dq = !p_dq;
+                                    } else if (!p_sq and !p_dq) {
+                                        if (ch == '[') {
+                                            b_depth += 1;
+                                        } else if (ch == ']' and b_depth > 0) {
+                                            b_depth -= 1;
+                                        } else if (ch == ',' and b_depth == 0) {
+                                            break;
+                                        }
+                                    }
+                                }
+                                const entry = std.mem.trim(u8, inner[p_start..p_idx], " \t\r");
+                                if (p_idx < inner.len and inner[p_idx] == ',') p_idx += 1;
+                                if (entry.len > 0) {
+                                    if (splitYamlKeyValue(entry)) |kv| {
+                                        try applyRuleKey(self.allocator, kv.key, kv.val, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &rule_active_list);
+                                    }
+                                }
+                            }
+                        } else if (splitYamlKeyValue(item_raw)) |kv| {
                             try applyRuleKey(self.allocator, kv.key, kv.val, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &rule_active_list);
                         }
                     }
@@ -1701,11 +1802,9 @@ pub const ConfigFile = struct {
                             try parseCertPairs(self.allocator, item_raw, &cert_pairs_list);
                         } else if (splitYamlKeyValue(item_raw)) |kv| {
                             if (std.mem.eql(u8, kv.key, "cert")) {
-                                if (pending_cert) |old| self.allocator.free(old);
-                                pending_cert = try self.allocator.dupe(u8, parseYamlString(kv.val));
+                                try replaceOptStr(self.allocator, &pending_cert, parseYamlString(kv.val));
                             } else if (std.mem.eql(u8, kv.key, "key")) {
-                                if (pending_key) |old| self.allocator.free(old);
-                                pending_key = try self.allocator.dupe(u8, parseYamlString(kv.val));
+                                try replaceOptStr(self.allocator, &pending_key, parseYamlString(kv.val));
                             }
                         }
                     }
@@ -1824,17 +1923,16 @@ pub const ConfigFile = struct {
                     }
                 } else if (std.mem.startsWith(u8, current_section, "upstreams.groups.")) {
                     const group_name = current_section["upstreams.groups.".len..];
-                    if (getOrCreateGroup(self.allocator, &groups_list, group_name)) |g| {
-                        if (active_list_key) |k| {
-                            if (std.mem.eql(u8, k, "servers")) {
-                                try appendStringToGroupServers(self.allocator, g, val_item);
-                            } else if (std.mem.eql(u8, k, "sets")) {
-                                try appendStringToGroupSets(self.allocator, g, val_item);
-                            } else if (eqlAny(k, &.{ "filter_qtype", "filter-qtype" })) {
-                                try appendU16ToGroupFilterQtype(self.allocator, g, val_item);
-                            }
+                    const g = try getOrCreateGroup(self.allocator, &groups_list, group_name);
+                    if (active_list_key) |k| {
+                        if (std.mem.eql(u8, k, "servers")) {
+                            try appendStringToGroupServers(self.allocator, g, val_item);
+                        } else if (std.mem.eql(u8, k, "sets")) {
+                            try appendStringToGroupSets(self.allocator, g, val_item);
+                        } else if (eqlAny(k, &.{ "filter_qtype", "filter-qtype" })) {
+                            try appendU16ToGroupFilterQtype(self.allocator, g, val_item);
                         }
-                    } else |_| {}
+                    }
                 } else if (std.mem.eql(u8, current_section, "hosts.rr_records") or std.mem.eql(u8, current_section, "hosts")) {
                     if (active_list_key) |domain| {
                         if (!eqlAny(domain, &.{ "hosts_file", "hosts-file", "rr_records", "rr-records" })) {
@@ -1866,7 +1964,7 @@ pub const ConfigFile = struct {
 
             if (std.mem.eql(u8, current_section, "rules") and in_rule and line_indent > rule_indent) {
                 if (val.len == 0) {
-                    rule_active_list = key;
+                    rule_active_list = if (std.mem.eql(u8, key, "domains")) "domains" else null;
                 } else {
                     rule_active_list = null;
                     try applyRuleKey(self.allocator, key, val, &current_rule_type, &current_rule_tag, &current_rule_path, &current_rule_url, &current_rule_refresh, &current_rule_domains, &rule_active_list);
@@ -1876,25 +1974,21 @@ pub const ConfigFile = struct {
 
             if (std.mem.eql(u8, current_section, "listeners.tls") and active_list_key != null and eqlAny(active_list_key.?, &.{ "cert_pairs", "cert-pairs" })) {
                 if (std.mem.eql(u8, key, "cert")) {
-                    if (pending_cert) |old| self.allocator.free(old);
-                    pending_cert = try self.allocator.dupe(u8, parseYamlString(val));
+                    try replaceOptStr(self.allocator, &pending_cert, parseYamlString(val));
                 } else if (std.mem.eql(u8, key, "key")) {
-                    if (pending_key) |old| self.allocator.free(old);
-                    pending_key = try self.allocator.dupe(u8, parseYamlString(val));
+                    try replaceOptStr(self.allocator, &pending_key, parseYamlString(val));
                 }
                 continue;
             }
 
             if (std.mem.eql(u8, current_section, "") and active_list_key != null and std.mem.eql(u8, active_list_key.?, "adblock")) {
                 if (std.mem.eql(u8, key, "path")) {
-                    if (pending_adblock_path) |p| self.allocator.free(p);
-                    pending_adblock_path = try self.allocator.dupe(u8, parseYamlString(val));
+                    try replaceOptStr(self.allocator, &pending_adblock_path, parseYamlString(val));
                     in_adblock = true;
                     adblock_active_list = null;
                     continue;
                 } else if (std.mem.eql(u8, key, "url")) {
-                    if (pending_adblock_url) |u| self.allocator.free(u);
-                    pending_adblock_url = try self.allocator.dupe(u8, parseYamlString(val));
+                    try replaceOptStr(self.allocator, &pending_adblock_url, parseYamlString(val));
                     in_adblock = true;
                     adblock_active_list = null;
                     continue;
@@ -1919,58 +2013,58 @@ pub const ConfigFile = struct {
                 const parent = current_section;
                 if (parent.len == 0) {
                     if (std.mem.eql(u8, key, "listeners")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "listeners", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "listeners", false);
                     } else if (std.mem.eql(u8, key, "upstreams")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams", false);
                     } else if (std.mem.eql(u8, key, "rules")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "rules", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "rules", false);
                     } else if (std.mem.eql(u8, key, "hosts") or std.mem.eql(u8, key, "host")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "hosts", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "hosts", false);
                     } else if (std.mem.eql(u8, key, "cache")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "cache", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "cache", false);
                     } else if (std.mem.eql(u8, key, "ssl") or std.mem.eql(u8, key, "tls")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "ssl", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "ssl", false);
                     } else if (std.mem.eql(u8, key, "ipset")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "ipset", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "ipset", false);
                     } else if (std.mem.eql(u8, key, "limits") or std.mem.eql(u8, key, "limit")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "limits", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "limits", false);
                     } else if (std.mem.eql(u8, key, "logging") or std.mem.eql(u8, key, "log")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "logging", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "logging", false);
                     } else if (std.mem.eql(u8, key, "tuning")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.tuning", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.tuning", false);
                     } else {
                         try setActiveListKey(self.allocator, &active_list_key, key);
                         active_list_indent = line_indent;
                     }
                 } else if (std.mem.eql(u8, parent, "listeners")) {
                     if (std.mem.eql(u8, key, "tls")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "listeners.tls", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "listeners.tls", false);
                     } else {
                         try setActiveListKey(self.allocator, &active_list_key, key);
                         active_list_indent = line_indent;
                     }
                 } else if (std.mem.eql(u8, parent, "upstreams")) {
                     if (std.mem.eql(u8, key, "direct")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.direct", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.direct", false);
                     } else if (std.mem.eql(u8, key, "proxy")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.proxy", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.proxy", false);
                     } else if (std.mem.eql(u8, key, "fallback")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.fallback", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.fallback", false);
                     } else if (std.mem.eql(u8, key, "groups")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.groups", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.groups", false);
                     } else if (std.mem.eql(u8, key, "tuning")) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.tuning", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "upstreams.tuning", false);
                     } else {
                         try setActiveListKey(self.allocator, &active_list_key, key);
                         active_list_indent = line_indent;
                     }
                 } else if (std.mem.eql(u8, parent, "upstreams.groups")) {
                     const sec_owned = try std.fmt.allocPrint(self.allocator, "upstreams.groups.{s}", .{key});
-                    pushSection(self.allocator, &stack, &stack_len, line_indent, sec_owned, true);
-                    _ = getOrCreateGroup(self.allocator, &groups_list, key) catch {};
+                    try pushSection(self.allocator, &stack, &stack_len, line_indent, sec_owned, true);
+                    _ = try getOrCreateGroup(self.allocator, &groups_list, key);
                 } else if (std.mem.eql(u8, parent, "hosts")) {
                     if (eqlAny(key, &.{ "rr_records", "rr-records" })) {
-                        pushSection(self.allocator, &stack, &stack_len, line_indent, "hosts.rr_records", false);
+                        try pushSection(self.allocator, &stack, &stack_len, line_indent, "hosts.rr_records", false);
                     } else {
                         try setActiveListKey(self.allocator, &active_list_key, parseYamlString(key));
                         active_list_indent = line_indent;
@@ -1985,24 +2079,23 @@ pub const ConfigFile = struct {
             } else {
                 if (std.mem.eql(u8, current_section, "")) {
                     if (std.mem.eql(u8, key, "workspace")) {
-                        if (self.workspace) |ws| self.allocator.free(ws);
-                        self.workspace = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.workspace, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "user_agent", "user-agent" })) {
-                        if (self.user_agent) |ua| self.allocator.free(ua);
-                        self.user_agent = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.user_agent, parseYamlString(val));
                     } else if (std.mem.eql(u8, key, "adblock")) {
                         try parseAdblockToml(self.allocator, val, &adblock_list, &web_rules_list, &adblock_domains_list, &self.adblock_url_missing_path);
                     } else if (eqlAny(key, &.{ "no_ipv6", "no-ipv6" })) {
-                        if (self.no_ipv6) |n6| self.allocator.free(n6);
                         if (parseYamlBool(val)) {
-                            self.no_ipv6 = try self.allocator.dupe(u8, "all");
+                            try replaceOptStr(self.allocator, &self.no_ipv6, "all");
                         } else if (isExplicitFalse(val)) {
+                            if (self.no_ipv6) |n6| self.allocator.free(n6);
                             self.no_ipv6 = null;
                         } else {
                             const s = parseYamlString(val);
                             if (s.len > 0) {
-                                self.no_ipv6 = try self.allocator.dupe(u8, s);
+                                try replaceOptStr(self.allocator, &self.no_ipv6, s);
                             } else {
+                                if (self.no_ipv6) |n6| self.allocator.free(n6);
                                 self.no_ipv6 = null;
                             }
                         }
@@ -2049,15 +2142,11 @@ pub const ConfigFile = struct {
                     } else if (eqlAny(key, &.{ "doq_port", "doq-port" })) {
                         try parseU16Array(self.allocator, val, &doq_ports);
                     } else if (eqlAny(key, &.{ "doh_path", "doh-path" })) {
-                        if (self.doh_path_owned) self.allocator.free(self.doh_path);
-                        self.doh_path = try self.allocator.dupe(u8, parseYamlString(val));
-                        self.doh_path_owned = true;
+                        try replaceOwnedStr(self.allocator, &self.doh_path, &self.doh_path_owned, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "cert_file", "cert-file" })) {
-                        if (self.cert_file) |cf| self.allocator.free(cf);
-                        self.cert_file = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.cert_file, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "key_file", "key-file" })) {
-                        if (self.key_file) |kf| self.allocator.free(kf);
-                        self.key_file = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.key_file, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "strict_sni", "strict-sni" })) {
                         self.strict_sni = parseYamlBool(val);
                     } else if (eqlAny(key, &.{ "quic_idle_timeout_ms", "quic-idle-timeout-ms" })) {
@@ -2111,48 +2200,47 @@ pub const ConfigFile = struct {
                     }
                 } else if (std.mem.startsWith(u8, current_section, "upstreams.groups.")) {
                     const group_name = current_section["upstreams.groups.".len..];
-                    if (getOrCreateGroup(self.allocator, &groups_list, group_name)) |g| {
-                        if (std.mem.eql(u8, key, "servers")) {
-                            var s_arr = std.ArrayListUnmanaged([]const u8).empty;
-                            errdefer {
-                                for (s_arr.items) |item| self.allocator.free(item);
-                                s_arr.deinit(self.allocator);
-                            }
-                            try parseStringArray(self.allocator, val, &s_arr);
-                            const new_servers = try s_arr.toOwnedSlice(self.allocator);
-                            for (g.servers) |old| self.allocator.free(old);
-                            if (g.servers.len > 0) self.allocator.free(g.servers);
-                            g.servers = new_servers;
-                        } else if (std.mem.eql(u8, key, "sets")) {
-                            var s_arr = std.ArrayListUnmanaged([]const u8).empty;
-                            errdefer {
-                                for (s_arr.items) |item| self.allocator.free(item);
-                                s_arr.deinit(self.allocator);
-                            }
-                            try parseStringArray(self.allocator, val, &s_arr);
-                            const new_sets = try s_arr.toOwnedSlice(self.allocator);
-                            for (g.sets) |old| self.allocator.free(old);
-                            if (g.sets.len > 0) self.allocator.free(g.sets);
-                            g.sets = new_sets;
-                        } else if (eqlAny(key, &.{ "no_ipv6", "no-ipv6" })) {
-                            g.no_ipv6 = parseYamlBool(val);
-                        } else if (std.mem.eql(u8, key, "all")) {
-                            g.all = parseYamlBool(val);
-                            g.all_explicit = true;
-                        } else if (eqlAny(key, &.{ "filter_qtype", "filter-qtype" })) {
-                            var q_arr = std.ArrayListUnmanaged(u16).empty;
-                            errdefer q_arr.deinit(self.allocator);
-                            try parseU16Array(self.allocator, val, &q_arr);
-                            const new_qtypes = try q_arr.toOwnedSlice(self.allocator);
-                            if (g.filter_qtype.len > 0) self.allocator.free(g.filter_qtype);
-                            g.filter_qtype = new_qtypes;
+                    const g = try getOrCreateGroup(self.allocator, &groups_list, group_name);
+                    if (std.mem.eql(u8, key, "servers")) {
+                        var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                        errdefer {
+                            for (s_arr.items) |item| self.allocator.free(item);
+                            s_arr.deinit(self.allocator);
                         }
-                    } else |_| {}
+                        try parseStringArray(self.allocator, val, &s_arr);
+                        const new_servers = try s_arr.toOwnedSlice(self.allocator);
+                        for (g.servers) |old| self.allocator.free(old);
+                        if (g.servers.len > 0) self.allocator.free(g.servers);
+                        g.servers = new_servers;
+                    } else if (std.mem.eql(u8, key, "sets")) {
+                        var s_arr = std.ArrayListUnmanaged([]const u8).empty;
+                        errdefer {
+                            for (s_arr.items) |item| self.allocator.free(item);
+                            s_arr.deinit(self.allocator);
+                        }
+                        try parseStringArray(self.allocator, val, &s_arr);
+                        const new_sets = try s_arr.toOwnedSlice(self.allocator);
+                        for (g.sets) |old| self.allocator.free(old);
+                        if (g.sets.len > 0) self.allocator.free(g.sets);
+                        g.sets = new_sets;
+                    } else if (eqlAny(key, &.{ "no_ipv6", "no-ipv6" })) {
+                        g.no_ipv6 = parseYamlBool(val);
+                    } else if (std.mem.eql(u8, key, "all")) {
+                        g.all = parseYamlBool(val);
+                        g.all_explicit = true;
+                    } else if (eqlAny(key, &.{ "filter_qtype", "filter-qtype" })) {
+                        var q_arr = std.ArrayListUnmanaged(u16).empty;
+                        errdefer q_arr.deinit(self.allocator);
+                        try parseU16Array(self.allocator, val, &q_arr);
+                        const new_qtypes = try q_arr.toOwnedSlice(self.allocator);
+                        if (g.filter_qtype.len > 0) self.allocator.free(g.filter_qtype);
+                        g.filter_qtype = new_qtypes;
+                    }
                 } else if (std.mem.eql(u8, current_section, "upstreams.tuning")) {
                     if (eqlAny(key, &.{ "repeat_times", "repeat-times" })) {
                         self.repeat_times = std.fmt.parseInt(u8, parseYamlString(val), 10) catch 1;
                     } else if (eqlAny(key, &.{ "out_mark", "out-mark" })) {
-                        self.out_mark = std.fmt.parseInt(u32, parseYamlString(val), 10) catch null;
+                        self.out_mark = std.fmt.parseInt(u32, parseYamlString(val), 0) catch null;
                     } else if (eqlAny(key, &.{ "group_upstream_all", "group-upstream-all" })) {
                         self.group_upstream_all = parseYamlBool(val);
                     } else if (eqlAny(key, &.{ "rtt_probe_interval", "rtt-probe-interval" })) {
@@ -2168,8 +2256,7 @@ pub const ConfigFile = struct {
                     }
                 } else if (std.mem.eql(u8, current_section, "hosts") or std.mem.eql(u8, current_section, "hosts.rr_records")) {
                     if (eqlAny(key, &.{ "hosts_file", "hosts-file" })) {
-                        if (self.hosts_file) |hf| self.allocator.free(hf);
-                        self.hosts_file = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.hosts_file, parseYamlString(val));
                     } else {
                         const domain = parseYamlString(key);
                         if (domain.len > 0) {
@@ -2210,8 +2297,7 @@ pub const ConfigFile = struct {
                     } else if (eqlAny(key, &.{ "cache_ignore", "cache-ignore" })) {
                         try parseStringArray(self.allocator, val, &cache_ignore_list);
                     } else if (eqlAny(key, &.{ "db_path", "db-path", "db" })) {
-                        if (self.cache_db) |cd| self.allocator.free(cd);
-                        self.cache_db = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.cache_db, parseYamlString(val));
                     }
                 } else if (std.mem.eql(u8, current_section, "ipset")) {
                     if (eqlAny(key, &.{ "direct_sets", "direct-sets", "polar_sets", "polar-sets" })) {
@@ -2263,8 +2349,7 @@ pub const ConfigFile = struct {
                             if (std.math.cast(usize, sz)) |usz| self.thread_stack_size = usz;
                         }
                     } else if (eqlAny(key, &.{ "h3_profile", "h3-profile" })) {
-                        if (self.h3_profile) |hp| self.allocator.free(hp);
-                        self.h3_profile = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.h3_profile, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "h3_low_memory", "h3-low-memory" })) {
                         self.h3_low_memory = parseYamlBool(val);
                     }
@@ -2272,34 +2357,27 @@ pub const ConfigFile = struct {
                     if (eqlAny(key, &.{ "cert_verify", "cert-verify" })) {
                         self.cert_verify = parseYamlBool(val);
                     } else if (eqlAny(key, &.{ "ca_certs", "ca-certs" })) {
-                        if (self.ca_certs) |cc| self.allocator.free(cc);
-                        self.ca_certs = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.ca_certs, parseYamlString(val));
                     }
                 } else if (std.mem.eql(u8, current_section, "logging")) {
                     if (std.mem.eql(u8, key, "verbose")) {
                         self.verbose = parseYamlBool(val);
                     } else if (eqlAny(key, &.{ "log_file", "log-file" })) {
-                        if (self.log_file) |lf| self.allocator.free(lf);
-                        self.log_file = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_file, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "log_dir", "log-dir" })) {
-                        if (self.log_dir) |ld| self.allocator.free(ld);
-                        self.log_dir = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_dir, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "log_level", "log-level" })) {
-                        if (self.log_level) |ll| self.allocator.free(ll);
-                        self.log_level = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_level, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "log_rotation_period", "log-rotation-period" })) {
-                        if (self.log_rotation_period) |lrp| self.allocator.free(lrp);
-                        self.log_rotation_period = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_rotation_period, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "log_rotation_size", "log-rotation-size" })) {
                         if (parseSize(val)) |sz| self.log_rotation_size = sz;
                     } else if (eqlAny(key, &.{ "log_max_files", "log-max-files" })) {
                         self.log_max_files = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 10;
                     } else if (eqlAny(key, &.{ "log_dns_match", "log-dns-match" })) {
-                        if (self.log_dns_match) |ldm| self.allocator.free(ldm);
-                        self.log_dns_match = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_dns_match, parseYamlString(val));
                     } else if (eqlAny(key, &.{ "log_dns_result", "log-dns-result" })) {
-                        if (self.log_dns_result) |ldr| self.allocator.free(ldr);
-                        self.log_dns_result = try self.allocator.dupe(u8, parseYamlString(val));
+                        try replaceOptStr(self.allocator, &self.log_dns_result, parseYamlString(val));
                     }
                 }
             }
@@ -2338,30 +2416,10 @@ pub const ConfigFile = struct {
         if (cache_ignore_list.items.len > 0) self.cache_ignore = try cache_ignore_list.toOwnedSlice(self.allocator);
         if (dns_rr_ip_list.items.len > 0) self.dns_rr_ip = try dns_rr_ip_list.toOwnedSlice(self.allocator);
 
-        for (self.rules) |r| {
-            if (r.rule_type == .Default) {
-                self.default_tag = r.tag;
-                break;
-            }
-        }
+        try self.assignDefaultTagFromRules();
 
         // Populate web_rules from rules
-        for (self.rules) |r| {
-            if (r.url != null and r.path != null) {
-                const wr_tag = try self.allocator.dupe(u8, r.tag);
-                errdefer self.allocator.free(wr_tag);
-                const wr_url = try self.allocator.dupe(u8, r.url.?);
-                errdefer self.allocator.free(wr_url);
-                const wr_path = try self.allocator.dupe(u8, r.path.?);
-                errdefer self.allocator.free(wr_path);
-                try web_rules_list.append(self.allocator, .{
-                    .tag = wr_tag,
-                    .url = wr_url,
-                    .path = wr_path,
-                    .refresh = r.refresh orelse 86400,
-                });
-            }
-        }
+        try self.appendRuleWebRules(&web_rules_list);
         if (web_rules_list.items.len > 0) {
             self.web_rules = try web_rules_list.toOwnedSlice(self.allocator);
         }
@@ -2575,11 +2633,7 @@ fn parseAdblockToml(
                 const part = block[p_start..p_idx];
                 if (p_idx < block.len and block[p_idx] == ',') p_idx += 1;
 
-                var sep: u8 = '=';
-                if (std.mem.indexOfScalar(u8, part, '=') == null and std.mem.indexOfScalar(u8, part, ':') != null) {
-                    sep = ':';
-                }
-                const sep_pos = std.mem.indexOfScalar(u8, part, sep) orelse continue;
+                const sep_pos = std.mem.indexOfAny(u8, part, "=:") orelse continue;
                 const k = std.mem.trim(u8, part[0..sep_pos], " \t\r\n");
                 const raw_v = std.mem.trim(u8, part[sep_pos + 1 ..], " \t\r\n");
                 const v = parseTomlString(raw_v);
@@ -2641,17 +2695,17 @@ fn parseAdblockToml(
     }
 }
 
-fn pushSection(allocator: std.mem.Allocator, stack: anytype, stack_len: *usize, indent: usize, section_str: []const u8, owned: bool) void {
-    if (stack_len.* < stack.len) {
-        stack[stack_len.*] = .{
-            .indent = indent,
-            .section = section_str,
-            .owned = owned,
-        };
-        stack_len.* += 1;
-    } else if (owned) {
-        allocator.free(section_str);
+fn pushSection(allocator: std.mem.Allocator, stack: anytype, stack_len: *usize, indent: usize, section_str: []const u8, owned: bool) !void {
+    if (stack_len.* >= stack.len) {
+        if (owned) allocator.free(section_str);
+        return error.SectionNestingTooDeep;
     }
+    stack[stack_len.*] = .{
+        .indent = indent,
+        .section = section_str,
+        .owned = owned,
+    };
+    stack_len.* += 1;
 }
 
 fn popYamlSection(allocator: std.mem.Allocator, stack: anytype, stack_len: *usize) void {
@@ -2673,16 +2727,41 @@ fn setActiveListKey(allocator: std.mem.Allocator, key_ref: *?[]const u8, new_key
     }
 }
 
+fn advanceYamlQuoteState(c: u8, in_single: *bool, in_double: *bool, escaped: *bool) bool {
+    if (in_double.*) {
+        if (escaped.*) {
+            escaped.* = false;
+            return true;
+        }
+        if (c == '\\') {
+            escaped.* = true;
+            return true;
+        }
+        if (c == '"') {
+            in_double.* = false;
+            return true;
+        }
+        return false;
+    }
+    if (c == '\'' and !in_double.*) {
+        in_single.* = !in_single.*;
+        return true;
+    }
+    if (c == '"' and !in_single.*) {
+        in_double.* = true;
+        return true;
+    }
+    return false;
+}
+
 fn yamlFlowDelta(line: []const u8) isize {
     var delta: isize = 0;
     var in_single = false;
     var in_double = false;
+    var escaped = false;
     for (line) |c| {
-        if (c == '\'' and !in_double) {
-            in_single = !in_single;
-        } else if (c == '"' and !in_single) {
-            in_double = !in_double;
-        } else if (!in_single and !in_double) {
+        if (advanceYamlQuoteState(c, &in_single, &in_double, &escaped)) continue;
+        if (!in_single and !in_double) {
             if (c == '[' or c == '{') {
                 delta += 1;
             } else if (c == ']' or c == '}') {
@@ -2696,12 +2775,10 @@ fn yamlFlowDelta(line: []const u8) isize {
 fn stripYamlComment(line: []const u8) []const u8 {
     var in_single = false;
     var in_double = false;
+    var escaped = false;
     for (line, 0..) |c, i| {
-        if (c == '\'' and !in_double) {
-            in_single = !in_single;
-        } else if (c == '"' and !in_single) {
-            in_double = !in_double;
-        } else if (c == '#' and !in_single and !in_double) {
+        if (advanceYamlQuoteState(c, &in_single, &in_double, &escaped)) continue;
+        if (c == '#' and !in_single and !in_double and (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t')) {
             return line[0..i];
         }
     }
@@ -2711,12 +2788,10 @@ fn stripYamlComment(line: []const u8) []const u8 {
 fn splitYamlKeyValue(line: []const u8) ?struct { key: []const u8, val: []const u8 } {
     var in_single = false;
     var in_double = false;
+    var escaped = false;
     for (line, 0..) |c, i| {
-        if (c == '\'' and !in_double) {
-            in_single = !in_single;
-        } else if (c == '"' and !in_single) {
-            in_double = !in_double;
-        } else if (c == ':' and !in_single and !in_double) {
+        if (advanceYamlQuoteState(c, &in_single, &in_double, &escaped)) continue;
+        if (c == ':' and !in_single and !in_double) {
             if (i + 1 == line.len or line[i + 1] == ' ' or line[i + 1] == '\t') {
                 const k = std.mem.trim(u8, line[0..i], " \t");
                 const v = if (i + 1 < line.len) std.mem.trim(u8, line[i + 1 ..], " \t") else "";
@@ -2775,14 +2850,11 @@ fn applyRuleKey(
             rule_type.* = .Upstream;
         }
     } else if (std.mem.eql(u8, key, "tag")) {
-        if (rule_tag.*) |t| allocator.free(t);
-        rule_tag.* = try allocator.dupe(u8, parseYamlString(val));
+        try replaceOptStr(allocator, rule_tag, parseYamlString(val));
     } else if (std.mem.eql(u8, key, "path")) {
-        if (rule_path.*) |p| allocator.free(p);
-        rule_path.* = try allocator.dupe(u8, parseYamlString(val));
+        try replaceOptStr(allocator, rule_path, parseYamlString(val));
     } else if (std.mem.eql(u8, key, "url")) {
-        if (rule_url.*) |u| allocator.free(u);
-        rule_url.* = try allocator.dupe(u8, parseYamlString(val));
+        try replaceOptStr(allocator, rule_url, parseYamlString(val));
     } else if (std.mem.eql(u8, key, "refresh")) {
         rule_refresh.* = std.fmt.parseInt(u64, parseYamlString(val), 10) catch null;
     } else if (std.mem.eql(u8, key, "domains")) {
@@ -2801,6 +2873,7 @@ fn getOrCreateGroup(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(
     const new_g = UpstreamGroupConfig{
         .name = try allocator.dupe(u8, name),
     };
+    errdefer allocator.free(new_g.name);
     try list.append(allocator, new_g);
     return &list.items[list.items.len - 1];
 }
@@ -2836,7 +2909,7 @@ fn appendStringToGroupSets(allocator: std.mem.Allocator, group: *UpstreamGroupCo
 }
 
 fn appendU16ToGroupFilterQtype(allocator: std.mem.Allocator, group: *UpstreamGroupConfig, qtype_str: []const u8) !void {
-    const q = std.fmt.parseInt(u16, std.mem.trim(u8, qtype_str, " \t\r\""), 10) catch return;
+    const q = std.fmt.parseInt(u16, std.mem.trim(u8, qtype_str, " \t\r\"'"), 10) catch return;
     var q_arr = std.ArrayListUnmanaged(u16).empty;
     errdefer q_arr.deinit(allocator);
     try q_arr.ensureTotalCapacity(allocator, group.filter_qtype.len + 1);
@@ -2860,15 +2933,10 @@ pub fn resolveUnixEndpointPath(allocator: std.mem.Allocator, endpoint: []const u
         return endpoint;
 
     const raw_path = endpoint[prefix.len..];
-    if (raw_path.len == 0 or raw_path[0] == '/') return endpoint;
-    var clean_path = raw_path;
-    while (std.mem.startsWith(u8, clean_path, "./")) {
-        clean_path = clean_path[2..];
-    }
-    const resolved = if (std.mem.eql(u8, base_dir, "/"))
-        std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, clean_path }) catch return endpoint
-    else
-        std.fmt.allocPrint(allocator, "{s}{s}/{s}", .{ prefix, base_dir, clean_path }) catch return endpoint;
+    if (raw_path.len == 0 or isAbsolutePath(raw_path)) return endpoint;
+    const joined = joinBasePath(allocator, base_dir, raw_path) catch return endpoint;
+    defer allocator.free(joined);
+    const resolved = std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, joined }) catch return endpoint;
     allocator.free(endpoint);
     return resolved;
 }
@@ -2904,17 +2972,11 @@ pub fn resolveServerCaPath(allocator: std.mem.Allocator, server: []const u8, bas
             const eq_idx = std.mem.indexOfScalar(u8, trimmed, '=').?;
             const k = trimmed[0 .. eq_idx + 1];
             const v = std.mem.trim(u8, trimmed[eq_idx + 1 ..], " \t");
-            if (v.len > 0 and v[0] != '/') {
-                var clean_v = v;
-                while (std.mem.startsWith(u8, clean_v, "./")) {
-                    clean_v = clean_v[2..];
-                }
-                const resolved_part = if (std.mem.eql(u8, base_dir, "/"))
-                    std.fmt.allocPrint(allocator, "{s}/{s}", .{ k, clean_v }) catch return server
-                else
-                    std.fmt.allocPrint(allocator, "{s}{s}/{s}", .{ k, base_dir, clean_v }) catch return server;
-                defer allocator.free(resolved_part);
-                out.appendSlice(allocator, resolved_part) catch return server;
+            if (v.len > 0 and !isAbsolutePath(v)) {
+                const joined = joinBasePath(allocator, base_dir, v) catch return server;
+                defer allocator.free(joined);
+                out.appendSlice(allocator, k) catch return server;
+                out.appendSlice(allocator, joined) catch return server;
                 changed = true;
             } else {
                 out.appendSlice(allocator, token) catch return server;
@@ -2937,33 +2999,17 @@ pub fn resolveServerCaPath(allocator: std.mem.Allocator, server: []const u8, bas
 }
 
 fn resolveWorkspaceRelativeToDir(allocator: std.mem.Allocator, ws: []const u8, config_dir: []const u8) ![]const u8 {
-    if (ws.len == 0 or ws[0] == '/') return try allocator.dupe(u8, ws);
-    var clean_ws = ws;
-    while (std.mem.startsWith(u8, clean_ws, "./")) {
-        clean_ws = clean_ws[2..];
-    }
+    if (ws.len == 0 or isAbsolutePath(ws)) return try allocator.dupe(u8, ws);
+    const clean_ws = stripLeadingDotSlash(ws);
     if (clean_ws.len == 0 or std.mem.eql(u8, clean_ws, ".")) {
         return try allocator.dupe(u8, config_dir);
     }
-    if (std.mem.eql(u8, config_dir, "/")) {
-        return try std.fmt.allocPrint(allocator, "/{s}", .{clean_ws});
-    }
-    if (std.mem.eql(u8, config_dir, ".")) {
-        return try std.fmt.allocPrint(allocator, "./{s}", .{clean_ws});
-    }
-    return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ config_dir, clean_ws });
+    return try joinBasePath(allocator, config_dir, clean_ws);
 }
 
 fn resolveSinglePath(allocator: std.mem.Allocator, path: []const u8, base_dir: []const u8) []const u8 {
-    if (path.len == 0 or path[0] == '/' or std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "inline:")) return path;
-    var clean_path = path;
-    while (std.mem.startsWith(u8, clean_path, "./")) {
-        clean_path = clean_path[2..];
-    }
-    const resolved = if (std.mem.eql(u8, base_dir, "/"))
-        std.fmt.allocPrint(allocator, "/{s}", .{clean_path}) catch return path
-    else
-        std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, clean_path }) catch return path;
+    if (path.len == 0 or isAbsolutePath(path) or std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "inline:")) return path;
+    const resolved = joinBasePath(allocator, base_dir, path) catch return path;
     allocator.free(path);
     return resolved;
 }
@@ -2982,13 +3028,11 @@ fn parseStringArray(allocator: std.mem.Allocator, val: []const u8, list: *std.Ar
         const start = idx;
         var in_single = false;
         var in_double = false;
+        var escaped = false;
         while (idx < s.len) : (idx += 1) {
             const c = s[idx];
-            if (c == '\'' and !in_double) {
-                in_single = !in_single;
-            } else if (c == '"' and !in_single) {
-                in_double = !in_double;
-            } else if (c == ',' and !in_single and !in_double) {
+            if (advanceYamlQuoteState(c, &in_single, &in_double, &escaped)) continue;
+            if (c == ',' and !in_single and !in_double) {
                 break;
             }
         }
@@ -3009,7 +3053,7 @@ fn parseU16Array(allocator: std.mem.Allocator, val: []const u8, list: *std.Array
 
     var it = std.mem.splitScalar(u8, s, ',');
     while (it.next()) |item_raw| {
-        const item = std.mem.trim(u8, item_raw, " \t\r\"");
+        const item = std.mem.trim(u8, item_raw, " \t\r\"'");
         if (item.len > 0) {
             if (std.fmt.parseInt(u16, item, 10)) |p| {
                 try list.append(allocator, p);
@@ -3032,13 +3076,9 @@ fn parseCertPairs(allocator: std.mem.Allocator, val: []const u8, list: *std.Arra
 
         var it = std.mem.splitScalar(u8, inner, ',');
         while (it.next()) |part| {
-            var sep: u8 = '=';
-            if (std.mem.indexOfScalar(u8, part, '=') == null and std.mem.indexOfScalar(u8, part, ':') != null) {
-                sep = ':';
-            }
-            var kv = std.mem.splitScalar(u8, part, sep);
-            const k = std.mem.trim(u8, kv.next() orelse continue, " \t");
-            const v = parseYamlString(kv.next() orelse continue);
+            const sep_pos = std.mem.indexOfAny(u8, part, "=:") orelse continue;
+            const k = std.mem.trim(u8, part[0..sep_pos], " \t");
+            const v = parseYamlString(std.mem.trim(u8, part[sep_pos + 1 ..], " \t"));
             if (std.mem.eql(u8, k, "cert")) {
                 const dup = try allocator.dupe(u8, v);
                 if (cert_str) |old| allocator.free(old);
@@ -3068,6 +3108,7 @@ fn parseCertPairs(allocator: std.mem.Allocator, val: []const u8, list: *std.Arra
 // --------------------------------------------------------------------------------
 
 test "config: parse full TOML configuration" {
+    if (!build_info.enable_toml) return;
     const toml_content =
         \\workspace = "."
         \\user-agent = "PolarDNS/1.23.0"
@@ -3219,13 +3260,24 @@ test "config: parse full YAML configuration" {
     try std.testing.expect(cfg.verbose);
 }
 
-fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize) ![]u8 {
-    var path_z: [512:0]u8 = undefined;
-    if (path.len >= path_z.len) return error.NameTooLong;
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize) ![]u8 {
+    var stack_buf: [1024:0]u8 = undefined;
+    var heap_buf: ?[:0]u8 = null;
+    defer if (heap_buf) |hb| allocator.free(hb);
 
-    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const path_z: [*:0]const u8 = if (path.len < stack_buf.len) blk: {
+        @memcpy(stack_buf[0..path.len], path);
+        stack_buf[path.len] = 0;
+        break :blk &stack_buf;
+    } else blk: {
+        if (path.len >= std.fs.max_path_bytes) return error.NameTooLong;
+        const hb = try allocator.allocSentinel(u8, path.len, 0);
+        @memcpy(hb[0..path.len], path);
+        heap_buf = hb;
+        break :blk hb.ptr;
+    };
+
+    const res = os_compat.linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.FileNotFound;
     const fd: i32 = @intCast(signed_res);
@@ -3237,7 +3289,9 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize
     var chunk: [4096]u8 = undefined;
     while (true) {
         const rc = os_compat.linux.read(fd, &chunk, chunk.len);
-        if (rc < 0) return error.ReadFailed;
+        const err = os_compat.linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
         if (rc == 0) break;
         const n: usize = @intCast(rc);
         if (list.items.len + n > max_size) return error.FileTooLarge;
@@ -3248,6 +3302,7 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize
 }
 
 test "config: load examples/config.toml" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const content = try readFileAlloc(allocator, "examples/config.toml", 1024 * 1024);
     defer allocator.free(content);
@@ -3451,6 +3506,7 @@ test "config: reject unsupported .conf format" {
 }
 
 test "config: multi-IP array in hosts.rr_records" {
+    if (!build_info.enable_toml) return;
     const toml_content =
         \\[hosts.rr_records]
         \\"multi.example.com" = ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
@@ -3466,6 +3522,7 @@ test "config: multi-IP array in hosts.rr_records" {
 }
 
 test "config: single cert without key in cert_pairs" {
+    if (!build_info.enable_toml) return;
     const toml_content =
         \\[listeners.tls]
         \\cert_pairs = [
@@ -3482,6 +3539,7 @@ test "config: single cert without key in cert_pairs" {
 }
 
 test "config: no_ipv6 tag string" {
+    if (!build_info.enable_toml) return;
     const toml_content =
         \\no_ipv6 = "direct,proxy"
     ;
@@ -3494,6 +3552,7 @@ test "config: no_ipv6 tag string" {
 }
 
 test "config: parse limits in TOML (section, dotted, aliases, quoted)" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
 
     // 1. Standard [limits] section
@@ -3588,6 +3647,7 @@ test "config: parse limits in YAML (section, aliases, quoted)" {
 }
 
 test "config: parse new options in TOML" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\adblock = [
@@ -3743,6 +3803,7 @@ test "config: parse new options and structured adblock in YAML" {
 }
 
 test "config: tomlc99 parses multiline strings, dotted keys, and complex tables" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
 
     // 1. Multiline strings ("""...""" and '''...'''), dotted keys, inline tables, complex tables
@@ -3991,6 +4052,7 @@ test "config: YAML structural fixes, multiline flow, aliases, and dynamic group 
 }
 
 test "config: TOML kebab-case aliases, adblock domains, and relative workspace" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\workspace = "sub"
@@ -4132,6 +4194,7 @@ test "config: TOML kebab-case aliases, adblock domains, and relative workspace" 
 }
 
 test "config: resolve relative inline ca= and unix/unixgram socket paths against workspace" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\workspace = "sub"
@@ -4170,6 +4233,7 @@ test "config: resolve relative inline ca= and unix/unixgram socket paths against
 }
 
 test "config: resolveSinglePath exempts '-' and validates cache_refresh / min_ttl <= max_ttl" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_stdin =
         \\workspace = "/var/polardns"
@@ -4194,4 +4258,48 @@ test "config: resolveSinglePath exempts '-' and validates cache_refresh / min_tt
         \\max_ttl = 60
     ;
     try std.testing.expectError(error.InvalidCacheConfig, ConfigFile.parse(allocator, bad_ttl, "c.toml"));
+}
+
+test "config: trailing slash workspace, Windows backslash prefix, case-insensitive ext, and YAML escapes/depth" {
+    const allocator = std.testing.allocator;
+
+    if (build_info.enable_toml) {
+        const toml_src =
+            \\workspace = "/etc/polardns//"
+            \\[logging]
+            \\log_file = ".\\logs/app.log"
+            \\[[rules]]
+            \\type = "default"
+            \\tag = "proxy"
+        ;
+        var cfg = try ConfigFile.parse(allocator, toml_src, "CONFIG.TOML");
+        defer cfg.deinit();
+        try std.testing.expectEqualStrings("proxy", cfg.default_tag);
+        try std.testing.expectEqualStrings("/etc/polardns/logs/app.log", cfg.log_file.?);
+    }
+
+    if (build_info.enable_yaml) {
+        const yaml_src =
+            \\listeners:
+            \\  bind_addr: ["127.0.0.1", "a\"#b"] # trailing comment
+            \\logging:
+            \\  log_level: "info\"#quoted" # comment after escaped quote
+        ;
+        var ycfg = try ConfigFile.parse(allocator, yaml_src, "CONFIG.YML");
+        defer ycfg.deinit();
+        try std.testing.expectEqual(@as(usize, 2), ycfg.bind_addr.len);
+        try std.testing.expectEqualStrings("a\\\"#b", ycfg.bind_addr[1]);
+        try std.testing.expectEqualStrings("info\\\"#quoted", ycfg.log_level.?);
+
+        // pushSection depth overflow must free owned section string and return SectionNestingTooDeep
+        const Frame = struct { indent: usize, section: []const u8, owned: bool = false };
+        var st: [2]Frame = undefined;
+        var st_len: usize = 0;
+        try pushSection(allocator, &st, &st_len, 0, "a", false);
+        try pushSection(allocator, &st, &st_len, 2, try allocator.dupe(u8, "b"), true);
+        defer if (st_len > 1 and st[1].owned) allocator.free(st[1].section);
+        const owned_overflow = try allocator.dupe(u8, "c");
+        try std.testing.expectError(error.SectionNestingTooDeep, pushSection(allocator, &st, &st_len, 4, owned_overflow, true));
+        try std.testing.expectError(error.UnsupportedConfigFormat, ConfigFile.parse(allocator, "", "config.json"));
+    }
 }

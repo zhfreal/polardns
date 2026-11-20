@@ -49,9 +49,13 @@ pub fn restoreQuestionCaseInPlace(reply_bytes: []u8, query_bytes: []const u8) vo
     @memcpy(reply_bytes[msg.HEADER_SIZE..pos], query_bytes[msg.HEADER_SIZE..pos]);
 }
 
-/// Decrement all TTLs in Answer, Authority, and Additional sections in-place by `subtract_sec`.
-/// Skips OPT pseudo-records (type 41). Uses saturating subtraction.
-pub fn decrementTtlInPlace(bytes: []u8, subtract_sec: u32) void {
+const TtlRewriteMode = union(enum) {
+    decrement: u32,
+    normalize: struct { min_ttl: u32, eff_max: u32 },
+    set_one: void,
+};
+
+fn rewriteTtlsInPlace(bytes: []u8, mode: TtlRewriteMode) void {
     var pos = parser.findQuestionEnd(bytes) orelse return;
     const an_count = std.mem.readInt(u16, bytes[6..8], .big);
     const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
@@ -64,123 +68,134 @@ pub fn decrementTtlInPlace(bytes: []u8, subtract_sec: u32) void {
         if (pos + 10 > bytes.len) break;
 
         const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) break;
+
         if (rtype != msg.TYPE_OPT) {
             const ttl_ptr = bytes[pos + 4 ..][0..4];
-            const old_ttl = std.mem.readInt(u32, ttl_ptr, .big);
-            const new_ttl = old_ttl -| subtract_sec;
+            const new_ttl: u32 = switch (mode) {
+                .decrement => |sub| blk: {
+                    const raw_ttl = std.mem.readInt(u32, ttl_ptr, .big);
+                    const old_ttl: u32 = if (raw_ttl > 0x7FFF_FFFF) 0 else raw_ttl;
+                    break :blk old_ttl -| sub;
+                },
+                .normalize => |cfg| blk: {
+                    const raw_ttl = std.mem.readInt(u32, ttl_ptr, .big);
+                    var ttl: u32 = if (raw_ttl > 0x7FFF_FFFF) 0 else raw_ttl;
+                    if (ttl < cfg.min_ttl) ttl = cfg.min_ttl;
+                    if (ttl > cfg.eff_max) ttl = cfg.eff_max;
+                    break :blk ttl;
+                },
+                .set_one => 1,
+            };
             std.mem.writeInt(u32, ttl_ptr, new_ttl, .big);
         }
 
-        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
         pos += 10 + @as(usize, rdlen);
     }
+}
+
+/// Decrement all TTLs in Answer, Authority, and Additional sections in-place by `subtract_sec`.
+/// Skips OPT pseudo-records (type 41). Uses saturating subtraction.
+pub fn decrementTtlInPlace(bytes: []u8, subtract_sec: u32) void {
+    rewriteTtlsInPlace(bytes, .{ .decrement = subtract_sec });
 }
 
 /// Normalize all TTLs in Answer, Authority, and Additional sections in-place to the clamp range [min_ttl, max_ttl].
 /// Skips OPT pseudo-records (type 41).
 pub fn normalizeTtlInPlace(bytes: []u8, min_ttl: u32, max_ttl: u32) void {
-    var pos = parser.findQuestionEnd(bytes) orelse return;
-    const an_count = std.mem.readInt(u16, bytes[6..8], .big);
-    const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
-    const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
-
-    var i: usize = 0;
-    const total_rrs = @as(usize, an_count) + @as(usize, ns_count) + @as(usize, ar_count);
-    while (i < total_rrs) : (i += 1) {
-        pos = parser.skipName(bytes, pos) orelse return;
-        if (pos + 10 > bytes.len) break;
-
-        const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
-        if (rtype != msg.TYPE_OPT) {
-            const ttl_ptr = bytes[pos + 4 ..][0..4];
-            var ttl = std.mem.readInt(u32, ttl_ptr, .big);
-            if (ttl < min_ttl) ttl = min_ttl;
-            if (ttl > max_ttl) ttl = max_ttl;
-            std.mem.writeInt(u32, ttl_ptr, ttl, .big);
-        }
-
-        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
-        pos += 10 + @as(usize, rdlen);
-    }
+    rewriteTtlsInPlace(bytes, .{ .normalize = .{
+        .min_ttl = min_ttl,
+        .eff_max = @min(max_ttl, 0x7FFF_FFFF),
+    } });
 }
 
 /// Force all Answer, Authority, and Additional TTLs to 1 in-place.
 /// Skips OPT pseudo-records (type 41).
 pub fn setTtlToOne(bytes: []u8) void {
-    var pos = parser.findQuestionEnd(bytes) orelse return;
-    const an_count = std.mem.readInt(u16, bytes[6..8], .big);
-    const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
-    const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
-
-    var i: usize = 0;
-    const total_rrs = @as(usize, an_count) + @as(usize, ns_count) + @as(usize, ar_count);
-    while (i < total_rrs) : (i += 1) {
-        pos = parser.skipName(bytes, pos) orelse return;
-        if (pos + 10 > bytes.len) break;
-
-        const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
-        if (rtype != msg.TYPE_OPT) {
-            const ttl_ptr = bytes[pos + 4 ..][0..4];
-            std.mem.writeInt(u32, ttl_ptr, 1, .big);
-        }
-
-        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
-        pos += 10 + @as(usize, rdlen);
-    }
+    rewriteTtlsInPlace(bytes, .set_one);
 }
 
 // --- Packet Synthesizers ---
 
+fn skipUncompressedName(bytes: []const u8, pos: usize) ?usize {
+    var p = pos;
+    while (p < bytes.len) {
+        const b = bytes[p];
+        if (b == 0) return p + 1;
+        if ((b & 0xC0) != 0) return null; // Reject compression pointers and reserved label types
+        p += 1;
+        if (p + @as(usize, b) > bytes.len) return null;
+        p += @as(usize, b);
+    }
+    return null;
+}
+
+fn findUncompressedQuestionEnd(bytes: []const u8) ?usize {
+    if (bytes.len < msg.HEADER_SIZE) return null;
+    const qdcount = std.mem.readInt(u16, bytes[4..6], .big);
+    if (qdcount == 0) return msg.HEADER_SIZE;
+
+    var pos: usize = msg.HEADER_SIZE;
+    var i: usize = 0;
+    while (i < qdcount) : (i += 1) {
+        const name_end = skipUncompressedName(bytes, pos) orelse return null;
+        pos = name_end + 4; // + QTYPE (2) + QCLASS (2)
+        if (pos > bytes.len) return null;
+    }
+    return pos;
+}
+
+/// Append an 11-byte EDNS0 OPT RR (UDP payload 1232, TTL=0, RDLEN=0) and set ARCOUNT=1
+/// when `has_opt` is true and `out_buf` has 11 remaining bytes.
+fn appendEdnsOptIfQueried(has_opt: bool, out_buf: []u8, pos: usize) usize {
+    if (!has_opt) return pos;
+    if (pos + 11 > out_buf.len) return pos;
+
+    out_buf[pos] = 0x00; // Root name (.)
+    std.mem.writeInt(u16, out_buf[pos + 1 ..][0..2], msg.TYPE_OPT, .big);
+    std.mem.writeInt(u16, out_buf[pos + 3 ..][0..2], 1232, .big); // UDP payload size
+    std.mem.writeInt(u32, out_buf[pos + 5 ..][0..4], 0, .big); // Extended RCODE / Version / Flags = 0
+    std.mem.writeInt(u16, out_buf[pos + 9 ..][0..2], 0, .big); // RDLEN = 0
+    std.mem.writeInt(u16, out_buf[10..12], 1, .big); // ARCOUNT = 1
+    return pos + 11;
+}
+
+fn buildSimpleReply(query: []const u8, out_buf: []u8, flag2_or: u8, flag3_or: u8) ?[]const u8 {
+    const q_end = findUncompressedQuestionEnd(query) orelse return null;
+    if (q_end > out_buf.len or q_end < msg.HEADER_SIZE) return null;
+    const has_opt = parser.hasEdnsOptAt(query, q_end);
+
+    @memcpy(out_buf[0..q_end], query[0..q_end]);
+    out_buf[2] = (out_buf[2] & 0x79) | flag2_or;
+    out_buf[3] = (out_buf[3] & 0x10) | flag3_or;
+    @memset(out_buf[6..12], 0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    const end_pos = appendEdnsOptIfQueried(has_opt, out_buf, q_end);
+    return out_buf[0..end_pos];
+}
+
 /// Build an NXDOMAIN response for the given `query`, copying question section and resetting counts.
 /// Preserves query ID and flags (sets QR=1, RA=1, clears AD, preserves CD/Z, RCODE=3).
 pub fn buildNxdomain(query: []const u8, out_buf: []u8) ?[]const u8 {
-    const q_end = parser.findQuestionEnd(query) orelse return null;
-    if (q_end > out_buf.len or q_end < msg.HEADER_SIZE) return null;
-
-    @memcpy(out_buf[0..q_end], query[0..q_end]);
-    out_buf[2] |= 0x80; // QR=1
-    out_buf[3] = (out_buf[3] & 0x50) | 0x83; // RA=1, clear AD, preserve CD/Z, RCODE=NXDOMAIN (3)
-    @memset(out_buf[6..12], 0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    return out_buf[0..q_end];
+    return buildSimpleReply(query, out_buf, 0x80, 0x83);
 }
 
 /// Build a SERVFAIL response for the given `query`, copying question section and resetting counts.
 /// Sets QR=1, RA=1, clears AD, preserves CD/Z, RCODE=2.
 pub fn buildServfail(query: []const u8, out_buf: []u8) ?[]const u8 {
-    const q_end = parser.findQuestionEnd(query) orelse return null;
-    if (q_end > out_buf.len or q_end < msg.HEADER_SIZE) return null;
-
-    @memcpy(out_buf[0..q_end], query[0..q_end]);
-    out_buf[2] |= 0x80; // QR=1
-    out_buf[3] = (out_buf[3] & 0x50) | 0x82; // RA=1, clear AD, preserve CD/Z, RCODE=SERVFAIL (2)
-    @memset(out_buf[6..12], 0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    return out_buf[0..q_end];
+    return buildSimpleReply(query, out_buf, 0x80, 0x82);
 }
 
 /// Build a TC (Truncated) response for the given `query`, copying question section and resetting counts.
 /// Sets QR=1, TC=1, RA=1, clears AD, preserves CD/Z, RCODE=0.
 pub fn buildTc(query: []const u8, out_buf: []u8) ?[]const u8 {
-    const q_end = parser.findQuestionEnd(query) orelse return null;
-    if (q_end > out_buf.len or q_end < msg.HEADER_SIZE) return null;
-
-    @memcpy(out_buf[0..q_end], query[0..q_end]);
-    out_buf[2] |= 0x82; // QR=1, TC=1
-    out_buf[3] = (out_buf[3] & 0x50) | 0x80; // RA=1, clear AD, preserve CD/Z, RCODE=NOERROR (0)
-    @memset(out_buf[6..12], 0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    return out_buf[0..q_end];
+    return buildSimpleReply(query, out_buf, 0x82, 0x80);
 }
 
 /// Build a NODATA empty reply (NOERROR with 0 answers) for the given `query`.
 /// Sets QR=1, RA=1, clears AD, preserves CD/Z, RCODE=0.
 pub fn buildEmptyReply(query: []const u8, out_buf: []u8) ?[]const u8 {
-    const q_end = parser.findQuestionEnd(query) orelse return null;
-    if (q_end > out_buf.len or q_end < msg.HEADER_SIZE) return null;
-
-    @memcpy(out_buf[0..q_end], query[0..q_end]);
-    out_buf[2] |= 0x80; // QR=1
-    out_buf[3] = (out_buf[3] & 0x50) | 0x80; // RA=1, clear AD, preserve CD/Z, RCODE=NOERROR (0)
-    @memset(out_buf[6..12], 0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
-    return out_buf[0..q_end];
+    return buildSimpleReply(query, out_buf, 0x80, 0x80);
 }
 
 /// Build a DNS response answering with the given IP addresses as Answer records.
@@ -192,8 +207,11 @@ pub fn buildHostsReply(
     ttl: u32,
     out_buf: []u8,
 ) ?[]const u8 {
-    const q_end = parser.findQuestionEnd(query) orelse return null;
-    if (q_end < msg.HEADER_SIZE) return null;
+    const q_end = findUncompressedQuestionEnd(query) orelse return null;
+    if (q_end <= msg.HEADER_SIZE) return null;
+    if (std.mem.readInt(u16, query[4..6], .big) == 0) return null;
+    if (ips.len > std.math.maxInt(u16)) return null;
+    const has_opt = parser.hasEdnsOptAt(query, q_end);
 
     // Calculate required space:
     // IPv4 A record: Pointer(2) + Type(2) + Class(2) + TTL(4) + RDLen(2) + IP(4) = 16 bytes
@@ -205,8 +223,8 @@ pub fn buildHostsReply(
     if (required_len > out_buf.len) return null;
 
     @memcpy(out_buf[0..q_end], query[0..q_end]);
-    out_buf[2] |= 0x80; // QR=1
-    out_buf[3] = (out_buf[3] & 0x50) | 0x80; // RA=1, clear AD, preserve CD/Z, RCODE=NOERROR (0)
+    out_buf[2] = (out_buf[2] & 0x79) | 0x80; // QR=1, clear AA/TC, preserve OPCODE/RD
+    out_buf[3] = (out_buf[3] & 0x10) | 0x80; // RA=1, clear AD/Z, preserve CD, RCODE=NOERROR (0)
     @memset(out_buf[6..12], 0); // Reset counts
 
     var pos = q_end;
@@ -239,6 +257,7 @@ pub fn buildHostsReply(
     }
 
     std.mem.writeInt(u16, out_buf[6..8], an_count, .big);
+    pos = appendEdnsOptIfQueried(has_opt, out_buf, pos);
     return out_buf[0..pos];
 }
 
@@ -270,8 +289,8 @@ pub fn buildProbeQuery(id: u16, out_buf: []u8) ?[]const u8 {
 
 /// Build a standard DNS query packet for `name` and `qtype`.
 pub fn buildQuery(name: []const u8, qtype: u16, id: u16, out_buf: []u8) ?[]const u8 {
-    // Header (12) + QNAME (name.len + 2 approx) + QTYPE (2) + QCLASS (2)
-    if (out_buf.len < 12 + name.len + 6) return null;
+    // Minimum DNS query: Header (12) + root label (1) + QTYPE (2) + QCLASS (2) = 17 bytes
+    if (out_buf.len < 17) return null;
 
     std.mem.writeInt(u16, out_buf[0..2], id, .big);
     out_buf[2] = 0x01; // RD=1
@@ -279,17 +298,24 @@ pub fn buildQuery(name: []const u8, qtype: u16, id: u16, out_buf: []u8) ?[]const
     std.mem.writeInt(u16, out_buf[4..6], 1, .big); // QDCOUNT=1
     @memset(out_buf[6..12], 0);
 
-    var pos: usize = 12;
-    var it = std.mem.splitScalar(u8, name, '.');
-    while (it.next()) |part| {
-        if (part.len == 0) continue;
-        if (part.len > 63) return null;
-        if (pos + 1 + part.len > out_buf.len) return null;
+    const trimmed = if (name.len > 0 and name[name.len - 1] == '.')
+        name[0 .. name.len - 1]
+    else
+        name;
 
-        out_buf[pos] = @intCast(part.len);
-        pos += 1;
-        @memcpy(out_buf[pos .. pos + part.len], part);
-        pos += part.len;
+    var pos: usize = 12;
+    if (trimmed.len > 0) {
+        var it = std.mem.splitScalar(u8, trimmed, '.');
+        while (it.next()) |part| {
+            if (part.len == 0 or part.len > 63) return null;
+            if ((pos - 12) + 1 + part.len + 1 > 255) return null;
+            if (pos + 1 + part.len > out_buf.len) return null;
+
+            out_buf[pos] = @intCast(part.len);
+            pos += 1;
+            @memcpy(out_buf[pos .. pos + part.len], part);
+            pos += part.len;
+        }
     }
 
     if (pos + 5 > out_buf.len) return null;
@@ -456,4 +482,17 @@ test "buildProbeQuery and buildHostsReply" {
     try std.testing.expectEqual(true, resp_view.isQr());
     try std.testing.expectEqual(@as(u16, 2), resp_view.getAnCount());
     try std.testing.expectEqual(@as(u32, 1800), parser.getMinTtl(resp));
+}
+
+test "builder: preserves EDNS0 OPT record when query has OPT" {
+    const q_edns = [_]u8{
+        0x42, 0x42, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
+        3, 'w', 'w', 'w', 3, 'c', 'o', 'm', 0,
+        0, 1, 0, 1,
+        0, 0, 41, 0x05, 0x00, 0, 0, 0, 0, 0, 0,
+    };
+    var out_buf: [128]u8 = undefined;
+    const nx = buildNxdomain(&q_edns, &out_buf).?;
+    try std.testing.expectEqual(@as(u16, 1), msg.DnsView.parse(nx).?.getArCount());
+    try std.testing.expect(parser.hasEdnsOpt(nx));
 }

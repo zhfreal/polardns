@@ -129,9 +129,10 @@ pub fn isInterfaceExcluded(name: []const u8, except_list: []const []const u8) bo
 
 /// Resolve network interface name (e.g. "eth0") to its OS interface index (scope ID).
 pub fn resolveScopeId(iface: []const u8) ?u32 {
-    if (iface.len == 0 or iface.len >= 16) return null;
+    if (iface.len == 0 or iface.len >= 256) return null;
     if (!os_compat.is_linux) {
         if (os_compat.is_macos) {
+            if (iface.len >= 16) return null;
             const DarwinIf = struct {
                 extern "c" fn if_nametoindex(ifname: [*:0]const u8) c_uint;
             };
@@ -139,9 +140,13 @@ pub fn resolveScopeId(iface: []const u8) ?u32 {
             @memcpy(name_z[0..iface.len], iface);
             const idx = DarwinIf.if_nametoindex(&name_z);
             return if (idx > 0) @intCast(idx) else null;
+        } else if (os_compat.is_windows) {
+            const idx = os_compat.winIfNameToIndex(iface);
+            return if (idx > 0) idx else null;
         }
         return if (std.mem.eql(u8, iface, "lo")) 1 else null;
     }
+    if (iface.len >= 16) return null;
 
     const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
     if (os_compat.posix.errno(rc) != .SUCCESS) return null;
@@ -157,8 +162,8 @@ pub fn resolveScopeId(iface: []const u8) ?u32 {
     ifr.name[iface.len] = 0;
 
     const SIOCGIFINDEX: u32 = 0x8933;
-    const io_rc = os_compat.posix.system.ioctl(fd, SIOCGIFINDEX, @intFromPtr(&ifr));
-    if (os_compat.posix.errno(io_rc) != .SUCCESS) return null;
+    const io_rc = os_compat.linux.ioctl(fd, SIOCGIFINDEX, @intFromPtr(&ifr));
+    if (os_compat.linux.errno(io_rc) != .SUCCESS) return null;
     if (ifr.ifindex > 0) return @intCast(ifr.ifindex);
     return null;
 }
@@ -193,8 +198,13 @@ pub fn setFreebind(fd: os_compat.posix.system.fd_t, is_ipv6: bool) !void {
     }
 }
 
-/// Bind socket to a specific network interface via SO_BINDTODEVICE (Linux) or IP_BOUND_IF (macOS).
-pub fn setBindToDevice(fd: os_compat.posix.system.fd_t, iface: []const u8) !void {
+/// Bind socket to a specific network interface via SO_BINDTODEVICE (Linux) or IP_BOUND_IF / IPV6_BOUND_IF (macOS).
+pub fn setBindToDevice(fd: os_compat.posix.socket_t, iface: []const u8) !void {
+    return setBindToDeviceFamily(fd, iface, false);
+}
+
+/// Bind socket to a specific network interface, selecting IPV6_BOUND_IF for IPv6 sockets on macOS.
+pub fn setBindToDeviceFamily(fd: os_compat.posix.socket_t, iface: []const u8, is_ipv6: bool) !void {
     if (iface.len == 0) return;
     if (os_compat.is_linux) {
         var buf: [16]u8 = std.mem.zeroes([16]u8);
@@ -203,8 +213,12 @@ pub fn setBindToDevice(fd: os_compat.posix.system.fd_t, iface: []const u8) !void
         buf[copy_len] = 0;
         try os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.BINDTODEVICE, buf[0 .. copy_len + 1]);
     } else if (os_compat.is_macos) {
-        if (resolveScopeId(iface)) |idx| {
-            const val: c_uint = idx;
+        const idx = resolveScopeId(iface) orelse return error.InterfaceNotFound;
+        const val: c_uint = idx;
+        if (is_ipv6) {
+            const IPV6_BOUND_IF: u32 = 125;
+            try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IPV6, IPV6_BOUND_IF, std.mem.asBytes(&val));
+        } else {
             const IP_BOUND_IF: u32 = 25;
             try os_compat.posix.setsockopt(fd, os_compat.posix.IPPROTO.IP, IP_BOUND_IF, std.mem.asBytes(&val));
         }
@@ -245,12 +259,13 @@ pub fn setNonBlocking(fd: os_compat.posix.system.fd_t, enable: bool) !void {
 
 /// Set socket send and receive buffer sizes.
 pub fn setBufferSize(fd: os_compat.posix.system.fd_t, recv_size: usize, send_size: usize) !void {
+    const max_buf: usize = @intCast(std.math.maxInt(c_int));
     if (recv_size > 0) {
-        const val: c_int = @intCast(recv_size);
+        const val: c_int = @intCast(@min(recv_size, max_buf));
         _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.RCVBUF, std.mem.asBytes(&val)) catch {};
     }
     if (send_size > 0) {
-        const val: c_int = @intCast(send_size);
+        const val: c_int = @intCast(@min(send_size, max_buf));
         _ = os_compat.posix.setsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.SNDBUF, std.mem.asBytes(&val)) catch {};
     }
 }
@@ -280,7 +295,7 @@ pub fn configureListenerSocket(
 
     // 5. Interface binding constraint
     if (bind_interfaces and iface != null and iface.?.len > 0) {
-        setBindToDevice(fd, iface.?) catch |err| {
+        setBindToDeviceFamily(fd, iface.?, is_v6) catch |err| {
             // EPERM / EACCES means process lacks CAP_NET_RAW; log and continue
             if (err != error.PermissionDenied and err != error.AccessDenied) {
                 return err;
@@ -315,7 +330,7 @@ pub fn configureOutboundSocket(
     }
     if (iface) |dev| {
         if (dev.len > 0) {
-            setBindToDevice(fd, dev) catch {};
+            setBindToDeviceFamily(fd, dev, is_ipv6) catch {};
         }
     }
     try setNonBlocking(fd, true);
@@ -358,13 +373,40 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
     }
 
     if (os_compat.is_windows) {
-        const lo_name = try allocator.dupe(u8, "lo");
-        errdefer allocator.free(lo_name);
-        try list.append(allocator, .{
-            .name = lo_name,
-            .addr = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } },
-            .scope_id = 1,
-        });
+        var win_adapters: std.ArrayListUnmanaged(os_compat.WinAdapterEntry) = .empty;
+        defer win_adapters.deinit(allocator);
+        try os_compat.winEnumerateAdapters(allocator, &win_adapters);
+        for (win_adapters.items) |wa| {
+            if (wa.family == os_compat.posix.AF.INET) {
+                var ip4_bytes: [4]u8 = undefined;
+                @memcpy(&ip4_bytes, wa.addr_bytes[0..4]);
+                if (isIpv4LinkLocal(ip4_bytes)) continue;
+                const name_copy = try allocator.dupe(u8, wa.name());
+                errdefer allocator.free(name_copy);
+                try list.append(allocator, .{
+                    .name = name_copy,
+                    .addr = .{ .ip4 = .{ .bytes = ip4_bytes, .port = 0 } },
+                    .scope_id = null,
+                });
+            } else if (wa.family == os_compat.posix.AF.INET6) {
+                var ip6_bytes: [16]u8 = undefined;
+                @memcpy(&ip6_bytes, wa.addr_bytes[0..16]);
+                const name_copy = try allocator.dupe(u8, wa.name());
+                errdefer allocator.free(name_copy);
+                try list.append(allocator, .{
+                    .name = name_copy,
+                    .addr = .{
+                        .ip6 = .{
+                            .bytes = ip6_bytes,
+                            .port = 0,
+                            .flow = 0,
+                            .interface = if (wa.ifindex > 0) .{ .index = wa.ifindex } else .none,
+                        },
+                    },
+                    .scope_id = wa.ifindex,
+                });
+            }
+        }
         return list.toOwnedSlice(allocator);
     }
 
@@ -372,15 +414,52 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
     if (PosixIfaddrs.getifaddrs(&ifap) != 0) return list.toOwnedSlice(allocator);
     defer PosixIfaddrs.freeifaddrs(ifap);
 
+    const BsdSockAddr = extern struct {
+        len: u8,
+        family: u8,
+        data: [14]u8,
+    };
+    const BsdSockAddrIn = extern struct {
+        len: u8,
+        family: u8,
+        port: u16,
+        addr: u32,
+        zero: [8]u8,
+    };
+    const BsdSockAddrIn6 = extern struct {
+        len: u8,
+        family: u8,
+        port: u16,
+        flowinfo: u32,
+        addr: [16]u8,
+        scope_id: u32,
+    };
+
+    var last_scope_name: ?[]const u8 = null;
+    var last_scope_id: ?u32 = null;
+
     var cur = ifap;
     while (cur) |ifa| : (cur = ifa.ifa_next) {
         if (ifa.ifa_name == null or ifa.ifa_addr == null) continue;
         const sa = ifa.ifa_addr.?;
         const raw_name = std.mem.span(ifa.ifa_name.?);
+        const sa_family: u16 = if (os_compat.is_macos)
+            @as(*const BsdSockAddr, @ptrCast(@alignCast(sa))).family
+        else
+            sa.family;
 
-        if (sa.family == os_compat.posix.AF.INET) {
-            const in = @as(*const os_compat.posix.sockaddr.in, @ptrCast(@alignCast(sa)));
-            const bytes: [4]u8 = @as([4]u8, @bitCast(in.addr));
+        if (sa_family == os_compat.posix.AF.INET) {
+            var bytes: [4]u8 = undefined;
+            var port_be: u16 = undefined;
+            if (os_compat.is_macos) {
+                const in = @as(*const BsdSockAddrIn, @ptrCast(@alignCast(sa)));
+                bytes = @as([4]u8, @bitCast(in.addr));
+                port_be = in.port;
+            } else {
+                const in = @as(*const os_compat.posix.sockaddr.in, @ptrCast(@alignCast(sa)));
+                bytes = @as([4]u8, @bitCast(in.addr));
+                port_be = in.port;
+            }
             if (isIpv4LinkLocal(bytes)) continue;
 
             const name_copy = try allocator.dupe(u8, raw_name);
@@ -388,7 +467,7 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
             const net_addr = net.IpAddress{
                 .ip4 = .{
                     .bytes = bytes,
-                    .port = std.mem.bigToNative(u16, in.port),
+                    .port = std.mem.bigToNative(u16, port_be),
                 },
             };
             try list.append(allocator, .{
@@ -396,20 +475,54 @@ pub fn getAllInterfaces(allocator: std.mem.Allocator) ![]InterfaceEntry {
                 .addr = net_addr,
                 .scope_id = null,
             });
-        } else if (sa.family == os_compat.posix.AF.INET6) {
-            const in6 = @as(*const os_compat.posix.sockaddr.in6, @ptrCast(@alignCast(sa)));
-            const scope_id = if (in6.scope_id != 0)
-                in6.scope_id
-            else
-                resolveScopeId(raw_name);
+        } else if (sa_family == os_compat.posix.AF.INET6) {
+            var v6_addr: [16]u8 = undefined;
+            var port_be: u16 = undefined;
+            var flowinfo: u32 = undefined;
+            var raw_scope_id: u32 = undefined;
+            if (os_compat.is_macos) {
+                const in6 = @as(*const BsdSockAddrIn6, @ptrCast(@alignCast(sa)));
+                v6_addr = in6.addr;
+                port_be = in6.port;
+                flowinfo = in6.flowinfo;
+                raw_scope_id = in6.scope_id;
+                // Strip KAME-embedded 16-bit scope ID in bytes 2..4 for fe80::/10 and ff02::/16
+                if ((v6_addr[0] == 0xfe and (v6_addr[1] & 0xc0) == 0x80) or
+                    (v6_addr[0] == 0xff and v6_addr[1] == 0x02))
+                {
+                    const embedded_scope: u32 = (@as(u32, v6_addr[2]) << 8) | @as(u32, v6_addr[3]);
+                    if (raw_scope_id == 0 and embedded_scope != 0) {
+                        raw_scope_id = embedded_scope;
+                    }
+                    v6_addr[2] = 0;
+                    v6_addr[3] = 0;
+                }
+            } else {
+                const in6 = @as(*const os_compat.posix.sockaddr.in6, @ptrCast(@alignCast(sa)));
+                v6_addr = in6.addr;
+                port_be = in6.port;
+                flowinfo = in6.flowinfo;
+                raw_scope_id = in6.scope_id;
+            }
+            const scope_id = if (raw_scope_id != 0)
+                raw_scope_id
+            else blk: {
+                if (last_scope_name) |lsn| {
+                    if (std.mem.eql(u8, lsn, raw_name)) break :blk last_scope_id;
+                }
+                const resolved = resolveScopeId(raw_name);
+                last_scope_name = raw_name;
+                last_scope_id = resolved;
+                break :blk resolved;
+            };
 
             const name_copy = try allocator.dupe(u8, raw_name);
             errdefer allocator.free(name_copy);
             const net_addr = net.IpAddress{
                 .ip6 = .{
-                    .bytes = in6.addr,
-                    .port = std.mem.bigToNative(u16, in6.port),
-                    .flow = in6.flowinfo,
+                    .bytes = v6_addr,
+                    .port = std.mem.bigToNative(u16, port_be),
+                    .flow = flowinfo,
                     .interface = if (scope_id != null and scope_id.? > 0) .{ .index = scope_id.? } else .none,
                 },
             };
@@ -494,7 +607,8 @@ test "utils: isInterfaceAllowed and isInterfaceExcluded" {
 }
 
 test "utils: resolveScopeId" {
-    const lo_id = resolveScopeId("lo");
+    const lo_name = if (os_compat.is_macos) "lo0" else "lo";
+    const lo_id = resolveScopeId(lo_name);
     try std.testing.expect(lo_id != null);
     try std.testing.expect(lo_id.? > 0);
     try std.testing.expect(resolveScopeId("non_existent_99") == null);
@@ -525,17 +639,17 @@ test "utils: getAllInterfaces and getInterfaceAddrs" {
         }
         gpa.free(ifaces);
     }
-    // "lo" should exist on Linux
+    const lo_name = if (os_compat.is_macos) "lo0" else "lo";
     var found_lo = false;
     for (ifaces) |item| {
-        if (std.mem.eql(u8, item.name, "lo")) {
+        if (std.mem.eql(u8, item.name, lo_name)) {
             found_lo = true;
             break;
         }
     }
     try std.testing.expect(found_lo);
 
-    const lo_addrs = try getInterfaceAddrs(gpa, "lo");
+    const lo_addrs = try getInterfaceAddrs(gpa, lo_name);
     defer gpa.free(lo_addrs);
     try std.testing.expect(lo_addrs.len > 0);
 }

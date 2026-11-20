@@ -15,7 +15,8 @@ const CustomTagEntry = struct {
     buf: [MAX_TAG_NAME_LEN]u8,
 
     pub fn slice(self: *const CustomTagEntry) []const u8 {
-        return self.buf[0..self.len];
+        const l = @min(@atomicLoad(u8, &self.len, .acquire), MAX_TAG_NAME_LEN);
+        return self.buf[0..l];
     }
 };
 
@@ -141,7 +142,9 @@ pub const Tag = union(enum) {
             return .adblock;
         }
 
-        const count = custom_tags_count.load(.acquire);
+        lockTagMutex();
+        defer tag_mutex.unlock();
+        const count = custom_tags_count.load(.monotonic);
         var i: usize = 0;
         while (i < count) : (i += 1) {
             if (std.mem.eql(u8, custom_tags[i].slice(), s)) {
@@ -151,7 +154,7 @@ pub const Tag = union(enum) {
         return null;
     }
 
-    /// Lock-free case-insensitive tag lookup (supporting built-in aliases and registered custom tags).
+    /// Case-insensitive tag lookup (lock-free for built-in aliases; synchronized for custom tags).
     pub fn fromNameIgnoreCase(s: []const u8) ?Tag {
         if (std.ascii.eqlIgnoreCase(s, "direct") or std.ascii.eqlIgnoreCase(s, "polar") or std.ascii.eqlIgnoreCase(s, "chn")) {
             return .direct;
@@ -166,7 +169,9 @@ pub const Tag = union(enum) {
             return .adblock;
         }
 
-        const count = custom_tags_count.load(.acquire);
+        lockTagMutex();
+        defer tag_mutex.unlock();
+        const count = custom_tags_count.load(.monotonic);
         var i: usize = 0;
         while (i < count) : (i += 1) {
             if (std.ascii.eqlIgnoreCase(custom_tags[i].slice(), s)) {
@@ -176,7 +181,7 @@ pub const Tag = union(enum) {
         return null;
     }
 
-    /// Lock-free case-insensitive check whether `self` matches `s` (including built-in aliases).
+    /// Case-insensitive check whether `self` matches `s` (lock-free for built-in aliases; synchronized for custom tags).
     pub fn eqlNameIgnoreCase(self: Tag, s: []const u8) bool {
         return switch (self) {
             .direct => std.ascii.eqlIgnoreCase(s, "direct") or std.ascii.eqlIgnoreCase(s, "polar") or std.ascii.eqlIgnoreCase(s, "chn"),
@@ -184,7 +189,9 @@ pub const Tag = union(enum) {
             .hosts => std.ascii.eqlIgnoreCase(s, "hosts"),
             .adblock => std.ascii.eqlIgnoreCase(s, "adblock") or std.ascii.eqlIgnoreCase(s, "block"),
             .custom => |v| {
-                const count = custom_tags_count.load(.acquire);
+                lockTagMutex();
+                defer tag_mutex.unlock();
+                const count = custom_tags_count.load(.monotonic);
                 if (v >= TAG_USER and v <= TAG_MAX) {
                     const idx = v - TAG_USER;
                     if (idx < count) {
@@ -226,8 +233,8 @@ pub const Tag = union(enum) {
 
         const new_id: u8 = @intCast(TAG_USER + count);
         var entry = &custom_tags[count];
-        entry.len = @intCast(s.len);
         @memcpy(entry.buf[0..s.len], s);
+        @atomicStore(u8, &entry.len, @intCast(s.len), .release);
         custom_tags_count.store(count + 1, .release);
 
         return Tag{ .custom = new_id };

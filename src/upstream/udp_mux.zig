@@ -12,9 +12,23 @@ pub const MUX_SHARD_COUNT: usize = 64;
 pub const MUX_SHARD_MASK: u16 = 63;
 pub const MAX_UDP_PAYLOAD_SIZE: usize = 4096;
 
+pub const CancelSignal = struct {
+    cancelled: *const std.atomic.Value(bool),
+    deadline_ms: *const std.atomic.Value(i64),
+    cancel_fd: os_compat.posix.system.fd_t = -1,
+
+    pub inline fn isCancelled(self: CancelSignal) bool {
+        if (self.cancelled.load(.acquire)) return true;
+        const cap_dl = self.deadline_ms.load(.acquire);
+        return cap_dl < std.math.maxInt(i64) and timer.nowMs() >= cap_dl;
+    }
+
+    pub inline fn effectiveDeadline(self: CancelSignal, deadline_ms: i64) i64 {
+        return @min(deadline_ms, self.deadline_ms.load(.acquire));
+    }
+};
+
 pub const PendingQuery = struct {
-    id: u16,
-    addr: net.IpAddress,
     allocator: std.mem.Allocator,
     mux: ?*UdpMultiplexer = null,
     resp: ?[]u8 = null,
@@ -23,18 +37,26 @@ pub const PendingQuery = struct {
     ref_count: std.atomic.Value(usize) = .init(1),
     has_question: bool = false,
     qtype: u16 = 0,
+    qclass: u16 = 0,
     qname_buf: [256]u8 = undefined,
     qname_len: u8 = 0,
 
     pub fn release(self: *PendingQuery) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            if (self.resp) |r| {
+                self.allocator.free(r);
+                self.resp = null;
+            }
             if (self.mux) |m| {
                 m.releaseEventFd(self.eventfd);
+                self.eventfd = -1;
+                m.recyclePendingQuery(self);
             } else {
-                _ = os_compat.posix.system.close(self.eventfd);
+                if (self.eventfd >= 0) {
+                    _ = os_compat.posix.system.close(self.eventfd);
+                }
+                self.allocator.destroy(self);
             }
-            if (self.resp) |r| self.allocator.free(r);
-            self.allocator.destroy(self);
         }
     }
 };
@@ -44,22 +66,23 @@ pub const MuxKey = struct {
     port: u16,
     id: u16,
     is_v6: bool,
+    scope_id: u32 = 0,
 
     pub fn init(addr: net.IpAddress, id: u16) MuxKey {
         switch (addr) {
             .ip4 => |v4| {
                 var ip = std.mem.zeroes([16]u8);
                 @memcpy(ip[0..4], &v4.bytes);
-                return .{ .ip = ip, .port = v4.port, .id = id, .is_v6 = false };
+                return .{ .ip = ip, .port = v4.port, .id = id, .is_v6 = false, .scope_id = 0 };
             },
             .ip6 => |v6| {
                 // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 on dual-stack sockets
                 if (std.mem.eql(u8, v6.bytes[0..12], &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF })) {
                     var ip = std.mem.zeroes([16]u8);
                     @memcpy(ip[0..4], v6.bytes[12..16]);
-                    return .{ .ip = ip, .port = v6.port, .id = id, .is_v6 = false };
+                    return .{ .ip = ip, .port = v6.port, .id = id, .is_v6 = false, .scope_id = 0 };
                 }
-                return .{ .ip = v6.bytes, .port = v6.port, .id = id, .is_v6 = true };
+                return .{ .ip = v6.bytes, .port = v6.port, .id = id, .is_v6 = true, .scope_id = v6.interface.index };
             },
         }
     }
@@ -70,7 +93,7 @@ pub const Shard = struct {
     map: std.AutoHashMapUnmanaged(MuxKey, *PendingQuery) = .empty,
 };
 
-/// Compare two IP addresses for equality (matching family, IP bytes, and port).
+/// Compare two IP addresses for equality (matching family, IP bytes, scope ID, and port).
 pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
     switch (a) {
         .ip4 => |a_v4| switch (b) {
@@ -78,7 +101,7 @@ pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
             .ip6 => return false,
         },
         .ip6 => |a_v6| switch (b) {
-            .ip6 => |b_v6| return a_v6.port == b_v6.port and std.mem.eql(u8, &a_v6.bytes, &b_v6.bytes),
+            .ip6 => |b_v6| return a_v6.port == b_v6.port and a_v6.interface.index == b_v6.interface.index and std.mem.eql(u8, &a_v6.bytes, &b_v6.bytes),
             .ip4 => return false,
         },
     }
@@ -101,7 +124,7 @@ fn nextRandomTxid() u16 {
     return tl_txid_rng.?.random().int(u16);
 }
 
-const EV_POOL_CAP: usize = 256;
+const EV_POOL_CAP: usize = if (os_compat.is_linux) 256 else 64;
 
 /// Outbound UDP Multiplexer for PolarDNS.
 /// Reuses a single non-blocking socket to transmit thousands of concurrent
@@ -117,6 +140,9 @@ pub const UdpMultiplexer = struct {
     ev_pool_lock: timer.SpinLock = .{},
     ev_pool: [EV_POOL_CAP]os_compat.posix.system.fd_t = undefined,
     ev_pool_len: usize = 0,
+    pq_pool_lock: timer.SpinLock = .{},
+    pq_pool: [EV_POOL_CAP]*PendingQuery = undefined,
+    pq_pool_len: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -126,7 +152,7 @@ pub const UdpMultiplexer = struct {
         mark: ?u32,
     ) !*UdpMultiplexer {
         const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
-        const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM, 0);
+        const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM | os_compat.posix.SOCK.CLOEXEC, 0);
         const sock_err = os_compat.posix.errno(sock_rc);
         if (sock_err != .SUCCESS) {
             if (sock_err == .AFNOSUPPORT) return error.AddressFamilyNotSupported;
@@ -197,17 +223,25 @@ pub const UdpMultiplexer = struct {
         return @intCast(ev_rc);
     }
 
-    fn drainEventFd(ev_fd: os_compat.posix.system.fd_t) void {
+    fn drainEventFd(ev_fd: os_compat.posix.system.fd_t) bool {
         var drain: u64 = 0;
         var i: usize = 0;
-        while (i < 16) : (i += 1) {
+        while (i < 16) {
             const rc = os_compat.posix.system.read(ev_fd, std.mem.asBytes(&drain).ptr, 8);
-            if (os_compat.posix.errno(rc) != .SUCCESS or rc <= 0) break;
+            const err = os_compat.posix.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .AGAIN) return true;
+            if (err != .SUCCESS or rc <= 0) return false;
+            i += 1;
         }
+        return false;
     }
 
     fn releaseEventFd(self: *UdpMultiplexer, ev_fd: os_compat.posix.system.fd_t) void {
-        drainEventFd(ev_fd);
+        if (!drainEventFd(ev_fd)) {
+            _ = os_compat.posix.system.close(ev_fd);
+            return;
+        }
         self.ev_pool_lock.lock();
         if (self.ev_pool_len < EV_POOL_CAP) {
             self.ev_pool[self.ev_pool_len] = ev_fd;
@@ -217,6 +251,50 @@ pub const UdpMultiplexer = struct {
         }
         self.ev_pool_lock.unlock();
         _ = os_compat.posix.system.close(ev_fd);
+    }
+
+    fn acquirePendingQuery(self: *UdpMultiplexer, eventfd: os_compat.posix.system.fd_t) !*PendingQuery {
+        const pq: *PendingQuery = blk: {
+            self.pq_pool_lock.lock();
+            if (self.pq_pool_len > 0) {
+                self.pq_pool_len -= 1;
+                const cached = self.pq_pool[self.pq_pool_len];
+                self.pq_pool_lock.unlock();
+                break :blk cached;
+            }
+            self.pq_pool_lock.unlock();
+            break :blk try self.allocator.create(PendingQuery);
+        };
+        pq.* = .{
+            .allocator = self.allocator,
+            .mux = self,
+            .resp = null,
+            .done = .init(false),
+            .eventfd = eventfd,
+            .ref_count = .init(2),
+            .has_question = false,
+            .qtype = 0,
+            .qclass = 0,
+            .qname_buf = undefined,
+            .qname_len = 0,
+        };
+        return pq;
+    }
+
+    fn recyclePendingQuery(self: *UdpMultiplexer, pq: *PendingQuery) void {
+        if (!self.running.load(.acquire)) {
+            self.allocator.destroy(pq);
+            return;
+        }
+        self.pq_pool_lock.lock();
+        if (self.pq_pool_len < EV_POOL_CAP) {
+            self.pq_pool[self.pq_pool_len] = pq;
+            self.pq_pool_len += 1;
+            self.pq_pool_lock.unlock();
+            return;
+        }
+        self.pq_pool_lock.unlock();
+        self.allocator.destroy(pq);
     }
 
     pub fn deinit(self: *UdpMultiplexer) void {
@@ -253,6 +331,13 @@ pub const UdpMultiplexer = struct {
         self.ev_pool_len = 0;
         self.ev_pool_lock.unlock();
 
+        self.pq_pool_lock.lock();
+        for (self.pq_pool[0..self.pq_pool_len]) |pq| {
+            self.allocator.destroy(pq);
+        }
+        self.pq_pool_len = 0;
+        self.pq_pool_lock.unlock();
+
         const alloc = self.allocator;
         alloc.destroy(self);
     }
@@ -269,7 +354,7 @@ pub const UdpMultiplexer = struct {
         while (self.running.load(.acquire)) {
             pfds[0].revents = 0;
             pfds[1].revents = 0;
-            const poll_res = os_compat.posix.poll(&pfds, 200) catch continue;
+            const poll_res = os_compat.posix.poll(&pfds, -1) catch continue;
             if (poll_res == 0) continue;
 
             if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
@@ -292,7 +377,8 @@ pub const UdpMultiplexer = struct {
             }
 
             if (pfds[0].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR) != 0) {
-                while (true) {
+                var batch: usize = 0;
+                while (batch < 256 and self.running.load(.acquire)) : (batch += 1) {
                     var src_sa: utils.SockAddr = std.mem.zeroes(utils.SockAddr);
                     var sa_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
@@ -312,7 +398,7 @@ pub const UdpMultiplexer = struct {
                     }
 
                     const len: usize = @intCast(rc);
-                    if (len < 2) continue;
+                    if (len < 12) continue;
 
                     // Extract 16-bit transaction ID and parse question outside shard.lock
                     const id = (@as(u16, buf[0]) << 8) | @as(u16, buf[1]);
@@ -327,14 +413,18 @@ pub const UdpMultiplexer = struct {
                     const shard = &self.shards[shard_idx];
                     shard.lock.lock();
                     if (shard.map.get(key)) |q| {
-                        // Validate Question (QNAME and QTYPE)
+                        // Validate QR=1 and Question (QNAME, QTYPE, QCLASS) when query had a question
                         if (q.has_question) {
+                            if ((buf[2] & 0x80) == 0) {
+                                shard.lock.unlock();
+                                continue;
+                            }
                             if (resp_q == null) {
                                 // Invalid packet without question when question expected: drop packet
                                 shard.lock.unlock();
                                 continue;
                             }
-                            if (resp_q.?.qtype != q.qtype) {
+                            if (resp_q.?.qtype != q.qtype or resp_q.?.qclass != q.qclass) {
                                 shard.lock.unlock();
                                 continue;
                             }
@@ -364,6 +454,48 @@ pub const UdpMultiplexer = struct {
         }
     }
 
+    fn pollWaitWithCancel(
+        fd: os_compat.posix.system.fd_t,
+        events: i16,
+        wait_ms: i32,
+        cancel: ?CancelSignal,
+    ) enum { ready, timeout, cancelled, err } {
+        if (cancel) |c| {
+            if (c.isCancelled()) return .cancelled;
+            if (c.cancel_fd >= 0) {
+                var pfds = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = events, .revents = 0 },
+                    .{ .fd = c.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                };
+                const res = os_compat.posix.poll(&pfds, wait_ms) catch |e| {
+                    if (e == error.Interrupted) return .ready;
+                    return .err;
+                };
+                if (c.isCancelled()) return .cancelled;
+                if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                    return .cancelled;
+                }
+                if (res == 0) return .timeout;
+                if (pfds[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                    return .err;
+                }
+                return .ready;
+            }
+        }
+        var pfd = [_]os_compat.posix.pollfd{
+            .{ .fd = fd, .events = events, .revents = 0 },
+        };
+        const res = os_compat.posix.poll(&pfd, wait_ms) catch |e| {
+            if (e == error.Interrupted) return .ready;
+            return .err;
+        };
+        if (res == 0) return .timeout;
+        if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+            return .err;
+        }
+        return .ready;
+    }
+
     /// Send a DNS query through the multiplexer socket and await the matching response.
     /// Replaces the query's transaction ID with a unique randomized multiplexer ID.
     pub fn sendQuery(
@@ -373,7 +505,21 @@ pub const UdpMultiplexer = struct {
         timeout_ms: u64,
         allocator: std.mem.Allocator,
     ) !?[]u8 {
+        return self.sendQueryCancel(dest_addr, query, timeout_ms, allocator, null);
+    }
+
+    pub fn sendQueryCancel(
+        self: *UdpMultiplexer,
+        dest_addr: net.IpAddress,
+        query: []const u8,
+        timeout_ms: u64,
+        allocator: std.mem.Allocator,
+        cancel: ?CancelSignal,
+    ) !?[]u8 {
         if (query.len < 2) return null;
+        if (cancel) |c| {
+            if (c.isCancelled()) return null;
+        }
 
         const eventfd = try self.acquireEventFd();
         var eventfd_owned = false;
@@ -381,26 +527,25 @@ pub const UdpMultiplexer = struct {
             self.releaseEventFd(eventfd);
         };
 
-        const pending = try allocator.create(PendingQuery);
+        const pending = try self.acquirePendingQuery(eventfd);
         errdefer if (!eventfd_owned) {
-            allocator.destroy(pending);
+            pending.mux = null;
+            pending.eventfd = -1;
+            self.recyclePendingQuery(pending);
         };
 
-        var parsed_qname_buf: [256]u8 = undefined;
-        var has_question = false;
-        var qtype: u16 = 0;
-        var qname_buf: [256]u8 = undefined;
-        var qname_len: u8 = 0;
-
-        if (dns.parser.parseQuestion(query, &parsed_qname_buf)) |q_info| {
-            has_question = true;
-            qtype = q_info.qtype;
+        if (dns.parser.parseQuestion(query, &pending.qname_buf)) |q_info| {
+            pending.has_question = true;
+            pending.qtype = q_info.qtype;
+            pending.qclass = q_info.qclass;
             const copy_len = @min(q_info.qname.len, 255);
-            @memcpy(qname_buf[0..copy_len], q_info.qname[0..copy_len]);
-            for (qname_buf[0..copy_len]) |*b| {
+            if (q_info.qname.ptr != &pending.qname_buf) {
+                std.mem.copyForwards(u8, pending.qname_buf[0..copy_len], q_info.qname[0..copy_len]);
+            }
+            for (pending.qname_buf[0..copy_len]) |*b| {
                 b.* = std.ascii.toLower(b.*);
             }
-            qname_len = @intCast(copy_len);
+            pending.qname_len = @intCast(copy_len);
         }
 
         // Find an unused randomized transaction ID slot scoped by destination (addr, port)
@@ -420,25 +565,12 @@ pub const UdpMultiplexer = struct {
             const key = MuxKey.init(dest_addr, candidate);
 
             shard.lock.lock();
-            if (!shard.map.contains(key)) {
-                pending.* = .{
-                    .id = candidate,
-                    .addr = dest_addr,
-                    .allocator = allocator,
-                    .mux = self,
-                    .resp = null,
-                    .done = .init(false),
-                    .eventfd = eventfd,
-                    .ref_count = .init(2),
-                    .has_question = has_question,
-                    .qtype = qtype,
-                    .qname_buf = qname_buf,
-                    .qname_len = qname_len,
-                };
-                shard.map.put(self.allocator, key, pending) catch |err| {
-                    shard.lock.unlock();
-                    return err;
-                };
+            const gop = shard.map.getOrPut(self.allocator, key) catch |err| {
+                shard.lock.unlock();
+                return err;
+            };
+            if (!gop.found_existing) {
+                gop.value_ptr.* = pending;
                 self.last_assigned_id.store(candidate, .release);
                 shard.lock.unlock();
                 eventfd_owned = true;
@@ -493,32 +625,36 @@ pub const UdpMultiplexer = struct {
         };
 
         // Send datagram to destination address
+        const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
         const sa_res = utils.toSockaddr(dest_addr);
-        const send_rc = os_compat.posix.system.sendto(
-            self.fd,
-            wire_query.ptr,
-            wire_query.len,
-            0,
-            &sa_res.sa.any,
-            sa_res.len,
-        );
-        if (os_compat.posix.errno(send_rc) != .SUCCESS) return null;
+        while (true) {
+            const send_rc = os_compat.posix.system.sendto(
+                self.fd,
+                wire_query.ptr,
+                wire_query.len,
+                0,
+                &sa_res.sa.any,
+                sa_res.len,
+            );
+            const send_err = os_compat.posix.errno(send_rc);
+            if (send_err == .SUCCESS) break;
+            if (send_err == .INTR) continue;
+            if (send_err == .AGAIN) {
+                const eff_dl = if (cancel) |c| c.effectiveDeadline(deadline_ms) else deadline_ms;
+                const rem = eff_dl - timer.nowMs();
+                if (rem <= 0) return null;
+                const slice_ms: i32 = if (cancel != null) @intCast(@min(rem, 150)) else @intCast(@min(rem, std.math.maxInt(i32)));
+                switch (pollWaitWithCancel(self.fd, os_compat.posix.POLL.OUT, slice_ms, cancel)) {
+                    .ready, .timeout => continue,
+                    .cancelled, .err => return null,
+                }
+            }
+            return null;
+        }
 
         // Await response or overall deadline
-        const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
         while (true) {
-            const now = timer.nowMs();
-            const rem = deadline_ms - now;
-            if (rem <= 0) break;
-
-            var pfd = [_]os_compat.posix.pollfd{
-                .{ .fd = eventfd, .events = os_compat.posix.POLL.IN, .revents = 0 },
-            };
-            const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
-                if (err == error.Interrupted) continue;
-                return err;
-            };
-            if (poll_res > 0 and pending.done.load(.acquire)) {
+            if (pending.done.load(.acquire)) {
                 guard.disarm();
                 const resp = pending.resp;
                 pending.resp = null;
@@ -527,10 +663,71 @@ pub const UdpMultiplexer = struct {
                         r[0] = query[0];
                         r[1] = query[1];
                     }
+                    if (allocator.ptr != self.allocator.ptr or allocator.vtable != self.allocator.vtable) {
+                        defer self.allocator.free(r);
+                        return try allocator.dupe(u8, r);
+                    }
                 }
                 return resp;
             }
-            if (poll_res == 0) break;
+            if (cancel) |c| {
+                if (c.isCancelled()) break;
+            }
+            const eff_dl = if (cancel) |c| c.effectiveDeadline(deadline_ms) else deadline_ms;
+            const now = timer.nowMs();
+            const rem = eff_dl - now;
+            if (rem <= 0) break;
+
+            const wait_ms: i32 = if (cancel != null)
+                @intCast(@min(rem, 150))
+            else
+                @intCast(@min(rem, std.math.maxInt(i32)));
+
+            if (cancel) |c| {
+                if (c.cancel_fd >= 0) {
+                    var pfds = [_]os_compat.posix.pollfd{
+                        .{ .fd = eventfd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                        .{ .fd = c.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                    };
+                    const poll_res = os_compat.posix.poll(&pfds, wait_ms) catch |err| {
+                        if (err == error.Interrupted) continue;
+                        return err;
+                    };
+                    if (c.isCancelled()) break;
+                    if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                        break;
+                    }
+                    if (poll_res == 0) {
+                        if (timer.nowMs() >= eff_dl) break;
+                        continue;
+                    }
+                    if (pfds[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                        break;
+                    }
+                    if (!pending.done.load(.acquire) and (pfds[0].revents & os_compat.posix.POLL.IN != 0)) {
+                        _ = drainEventFd(eventfd);
+                    }
+                    continue;
+                }
+            }
+
+            var pfd = [_]os_compat.posix.pollfd{
+                .{ .fd = eventfd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+            };
+            const poll_res = os_compat.posix.poll(&pfd, wait_ms) catch |err| {
+                if (err == error.Interrupted) continue;
+                return err;
+            };
+            if (poll_res == 0) {
+                if (timer.nowMs() >= eff_dl) break;
+                continue;
+            }
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                break;
+            }
+            if (!pending.done.load(.acquire) and (pfd[0].revents & os_compat.posix.POLL.IN != 0)) {
+                _ = drainEventFd(eventfd);
+            }
         }
 
         return null;
@@ -819,4 +1016,84 @@ test "udp_mux: eventfd pooling reuses fds and generates randomized TXIDs" {
         }
     }
     try std.testing.expect(!all_plus_one);
+}
+
+test "udp_mux: drops QR=0 and QCLASS mismatch packets and aborts on CancelSignal" {
+    const allocator = std.testing.allocator;
+
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
+
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    const server_port = std.mem.bigToNative(u16, bound_sa.port);
+    const target_addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = server_port } };
+
+    const mux = try UdpMultiplexer.init(allocator, false, 65536, null);
+    defer mux.deinit();
+
+    const BadThenGood = struct {
+        fn run(fd: os_compat.posix.system.fd_t) void {
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            const qlen: usize = @intCast(n);
+
+            // 1. Send QR=0 reflection (should be dropped)
+            var qr0: [512]u8 = undefined;
+            @memcpy(qr0[0..qlen], qbuf[0..qlen]);
+            qr0[2] = 0x01; // QR=0
+            _ = os_compat.posix.system.sendto(fd, &qr0, qlen, 0, &csa.any, clen);
+
+            // 2. Send mismatched QCLASS (CH=3 instead of IN=1) with QR=1 (should be dropped)
+            var bad_cls: [512]u8 = undefined;
+            @memcpy(bad_cls[0..qlen], qbuf[0..qlen]);
+            bad_cls[2] = 0x81;
+            bad_cls[3] = 0x80;
+            bad_cls[qlen - 1] = 3;
+            _ = os_compat.posix.system.sendto(fd, &bad_cls, qlen, 0, &csa.any, clen);
+
+            // 3. Send valid QR=1, matching QCLASS=1 response
+            var good: [512]u8 = undefined;
+            @memcpy(good[0..qlen], qbuf[0..qlen]);
+            good[2] = 0x81;
+            good[3] = 0x80;
+            _ = os_compat.posix.system.sendto(fd, &good, qlen, 0, &csa.any, clen);
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, BadThenGood.run, .{server_fd});
+    defer t.join();
+
+    var q_buf: [128]u8 = undefined;
+    const query = dns.builder.buildQuery("example.com", 1, 0x1234, &q_buf).?;
+    const resp = try mux.sendQuery(target_addr, query, 500, allocator);
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expect((resp.?[2] & 0x80) != 0);
+    try std.testing.expectEqual(@as(u8, 1), resp.?[resp.?.len - 1]);
+
+    // Pre-cancelled signal aborts immediately
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    const t0 = timer.nowMs();
+    const cres = try mux.sendQueryCancel(target_addr, query, 2000, allocator, .{
+        .cancelled = &cancelled,
+        .deadline_ms = &dl,
+    });
+    try std.testing.expect(cres == null);
+    try std.testing.expect(timer.nowMs() - t0 < 100);
 }

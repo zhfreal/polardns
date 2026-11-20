@@ -11,9 +11,19 @@ pub const TimerCallback = *const fn (ctx: ?*anyopaque) void;
 
 /// Monotonic clock helper returning current time in milliseconds.
 pub fn nowMs() i64 {
-    var ts: os_compat.posix.timespec = undefined;
-    _ = os_compat.posix.system.clock_gettime(os_compat.posix.CLOCK.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+    var ts: os_compat.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = os_compat.posix.system.clock_gettime(os_compat.posix.CLOCK.MONOTONIC, &ts);
+    if (os_compat.posix.errno(rc) != .SUCCESS) return 0;
+    const sec_ms: i64 = @as(i64, @intCast(ts.sec)) *| @as(i64, 1000);
+    const nsec_ms: i64 = @intCast(@divTrunc(ts.nsec, 1_000_000));
+    return sec_ms +| nsec_ms;
+}
+
+/// Saturating deadline calculation adding an unsigned millisecond duration to a signed monotonic base.
+fn addDuration(base_ms: i64, duration_ms: u64) i64 {
+    const max_i64: u64 = @intCast(std.math.maxInt(i64));
+    const clamped: i64 = @intCast(@min(duration_ms, max_i64));
+    return base_ms +| clamped;
 }
 
 pub const SpinLock = struct {
@@ -23,7 +33,19 @@ pub const SpinLock = struct {
 
     pub fn lock(self: *SpinLock) void {
         var spin: usize = 0;
-        while (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        while (true) {
+            while (self.state.load(.monotonic)) {
+                spin +%= 1;
+                if (spin < SPIN_LIMIT) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {};
+                    spin = 0;
+                }
+            }
+            if (self.state.cmpxchgWeak(false, true, .acquire, .monotonic) == null) {
+                return;
+            }
             spin +%= 1;
             if (spin < SPIN_LIMIT) {
                 std.atomic.spinLoopHint();
@@ -88,13 +110,13 @@ pub const TimerHeap = struct {
 
     /// Schedule a one-shot timer to fire after `duration_ms`.
     pub fn addTimer(self: *TimerHeap, duration_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
-        const deadline = nowMs() + @as(i64, @intCast(duration_ms));
+        const deadline = addDuration(nowMs(), duration_ms);
         return self.addAbsolute(deadline, 0, callback, ctx);
     }
 
     /// Schedule a recurring timer that fires every `interval_ms`.
     pub fn addPeriodic(self: *TimerHeap, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !TimerId {
-        const deadline = nowMs() + @as(i64, @intCast(interval_ms));
+        const deadline = addDuration(nowMs(), interval_ms);
         return self.addAbsolute(deadline, interval_ms, callback, ctx);
     }
 
@@ -110,6 +132,7 @@ pub const TimerHeap = struct {
 
     /// Add a timer with a specific ID.
     pub fn addWithId(self: *TimerHeap, id: TimerId, deadline_ms: i64, interval_ms: u64, callback: TimerCallback, ctx: ?*anyopaque) !void {
+        if (self.id_to_index.contains(id)) return error.DuplicateTimerId;
         const entry = TimerEntry{
             .id = id,
             .deadline_ms = deadline_ms,
@@ -134,18 +157,21 @@ pub const TimerHeap = struct {
         if (idx == last_idx) {
             _ = self.id_to_index.remove(id);
             _ = self.heap.pop();
+            self.shrinkIfSparse();
             return true;
         }
 
-        self.swapNodes(idx, last_idx);
+        const last = self.heap.pop().?;
+        self.heap.items[idx] = last;
+        if (self.id_to_index.getPtr(last.id)) |p| p.* = idx;
         _ = self.id_to_index.remove(id);
-        _ = self.heap.pop();
 
         if (idx < self.heap.items.len) {
             self.siftDown(idx);
             self.siftUp(idx);
         }
 
+        self.shrinkIfSparse();
         return true;
     }
 
@@ -170,7 +196,7 @@ pub const TimerHeap = struct {
                 break;
             }
 
-            const top = self.popMin();
+            const top = self.heap.items[0];
             out_batch[n] = .{
                 .id = top.id,
                 .callback = top.callback,
@@ -178,10 +204,12 @@ pub const TimerHeap = struct {
             };
             n += 1;
 
-            // Reschedule if periodic
+            // Reschedule periodic timers in-place without fallible reinsertion
             if (top.interval_ms > 0) {
-                const next_deadline = current_time_ms + @as(i64, @intCast(top.interval_ms));
-                self.addWithId(top.id, next_deadline, top.interval_ms, top.callback, top.ctx) catch {};
+                self.heap.items[0].deadline_ms = addDuration(current_time_ms, top.interval_ms);
+                self.siftDown(0);
+            } else {
+                _ = self.popMin();
             }
         }
         return n;
@@ -215,61 +243,97 @@ pub const TimerHeap = struct {
         if (last_idx == 0) {
             _ = self.id_to_index.remove(top.id);
             _ = self.heap.pop();
+            self.shrinkIfSparse();
             return top;
         }
 
-        self.swapNodes(0, last_idx);
+        const last = self.heap.pop().?;
+        self.heap.items[0] = last;
+        if (self.id_to_index.getPtr(last.id)) |p| p.* = 0;
         _ = self.id_to_index.remove(top.id);
-        _ = self.heap.pop();
         self.siftDown(0);
+        self.shrinkIfSparse();
         return top;
+    }
+
+    fn shrinkIfSparse(self: *TimerHeap) void {
+        const len = self.heap.items.len;
+        if (len == 0) {
+            if (self.heap.capacity > 64) {
+                self.heap.deinit(self.allocator);
+                self.heap = .empty;
+            }
+            if (self.id_to_index.capacity() > 64) {
+                self.id_to_index.clearAndFree();
+            }
+            return;
+        }
+        if (self.heap.capacity > 256 and len * 4 <= self.heap.capacity) {
+            self.heap.shrinkToLen(self.allocator) catch {};
+        }
+        if (self.id_to_index.capacity() > 256 and self.id_to_index.count() * 4 <= self.id_to_index.capacity()) {
+            var compact = std.AutoHashMap(TimerId, usize).init(self.allocator);
+            const target_cap: u32 = @max(@as(u32, 16), @as(u32, @intCast(len * 2)));
+            if (compact.ensureTotalCapacity(target_cap)) |_| {
+                for (self.heap.items, 0..) |entry, idx| {
+                    compact.putAssumeCapacity(entry.id, idx);
+                }
+                self.id_to_index.deinit();
+                self.id_to_index = compact;
+            } else |_| {
+                compact.deinit();
+            }
+        }
     }
 
     fn siftUp(self: *TimerHeap, start_idx: usize) void {
         var idx = start_idx;
+        const moving = self.heap.items[idx];
         while (idx > 0) {
             const parent = (idx - 1) / 2;
-            if (self.heap.items[idx].deadline_ms < self.heap.items[parent].deadline_ms) {
-                self.swapNodes(idx, parent);
+            const parent_entry = self.heap.items[parent];
+            if (moving.deadline_ms < parent_entry.deadline_ms) {
+                self.heap.items[idx] = parent_entry;
+                if (self.id_to_index.getPtr(parent_entry.id)) |p| p.* = idx;
                 idx = parent;
             } else {
                 break;
             }
+        }
+        if (idx != start_idx) {
+            self.heap.items[idx] = moving;
+            if (self.id_to_index.getPtr(moving.id)) |p| p.* = idx;
         }
     }
 
     fn siftDown(self: *TimerHeap, start_idx: usize) void {
         var idx = start_idx;
         const len = self.heap.items.len;
+        if (idx >= len) return;
+        const moving = self.heap.items[idx];
 
         while (true) {
-            var smallest = idx;
             const left = 2 * idx + 1;
-            const right = 2 * idx + 2;
-
-            if (left < len and self.heap.items[left].deadline_ms < self.heap.items[smallest].deadline_ms) {
-                smallest = left;
-            }
-            if (right < len and self.heap.items[right].deadline_ms < self.heap.items[smallest].deadline_ms) {
+            if (left >= len) break;
+            var smallest = left;
+            const right = left + 1;
+            if (right < len and self.heap.items[right].deadline_ms < self.heap.items[left].deadline_ms) {
                 smallest = right;
             }
 
-            if (smallest != idx) {
-                self.swapNodes(idx, smallest);
+            const child_entry = self.heap.items[smallest];
+            if (child_entry.deadline_ms < moving.deadline_ms) {
+                self.heap.items[idx] = child_entry;
+                if (self.id_to_index.getPtr(child_entry.id)) |p| p.* = idx;
                 idx = smallest;
             } else {
                 break;
             }
         }
-    }
-
-    fn swapNodes(self: *TimerHeap, i: usize, j: usize) void {
-        const temp = self.heap.items[i];
-        self.heap.items[i] = self.heap.items[j];
-        self.heap.items[j] = temp;
-
-        self.id_to_index.put(self.heap.items[i].id, i) catch {};
-        self.id_to_index.put(self.heap.items[j].id, j) catch {};
+        if (idx != start_idx) {
+            self.heap.items[idx] = moving;
+            if (self.id_to_index.getPtr(moving.id)) |p| p.* = idx;
+        }
     }
 };
 
@@ -430,7 +494,7 @@ test "timer: periodic timer" {
     var ctx = TestContext{};
     const now = nowMs();
 
-    const t_periodic = try timer_heap.addPeriodic(100, TestContext.onTimeout, &ctx);
+    const t_periodic = try timer_heap.addAbsolute(now + 100, 100, TestContext.onTimeout, &ctx);
     try std.testing.expectEqual(@as(usize, 1), timer_heap.count());
 
     // Fire at now + 100
@@ -510,4 +574,29 @@ test "timer: SpinLock contention mutual exclusion" {
     t1.join();
     t2.join();
     try std.testing.expectEqual(@as(usize, 2000), shared.counter);
+}
+
+test "timer: TimerHeap hole-sifting and empty/sparse shrinking" {
+    const allocator = std.testing.allocator;
+    var heap = TimerHeap.init(allocator);
+    defer heap.deinit();
+
+    var ids: [300]TimerId = undefined;
+    for (&ids, 0..) |*slot, i| {
+        slot.* = try heap.addTimer(300 - i, struct {
+            fn cb(_: ?*anyopaque) void {}
+        }.cb, null);
+    }
+    try std.testing.expectEqual(@as(usize, 300), heap.count());
+    try std.testing.expect(heap.heap.capacity >= 300);
+
+    // Cancel half from middle/tail and verify id_to_index stays consistent while popping all
+    for (0..150) |i| {
+        try std.testing.expect(heap.cancel(ids[i * 2]));
+    }
+    const fired = heap.fireExpired(nowMs() + 1000);
+    try std.testing.expectEqual(@as(usize, 150), fired);
+    try std.testing.expectEqual(@as(usize, 0), heap.count());
+    try std.testing.expectEqual(@as(usize, 0), heap.heap.capacity);
+    try std.testing.expect(heap.id_to_index.capacity() <= 64);
 }

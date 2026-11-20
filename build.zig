@@ -5,10 +5,14 @@ pub const TargetPreset = enum {
     @"linux-amd64",
     @"linux-amd64v3",
     @"linux-arm64",
+    @"linux-amd64-musl",
+    @"linux-amd64v3-musl",
+    @"linux-arm64-musl",
     @"windows-amd64",
     @"windows-amd64v3",
     @"windows-arm64",
     @"darwin-amd64",
+    @"darwin-amd64v3",
     @"darwin-arm64",
 };
 
@@ -31,6 +35,22 @@ fn resolvePresetTarget(b: *std.Build, preset: TargetPreset) std.Build.ResolvedTa
             .os_tag = .linux,
             .abi = .gnu,
         }),
+        .@"linux-amd64-musl" => b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .musl,
+        }),
+        .@"linux-amd64v3-musl" => b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .linux,
+            .abi = .musl,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
+        }),
+        .@"linux-arm64-musl" => b.resolveTargetQuery(.{
+            .cpu_arch = .aarch64,
+            .os_tag = .linux,
+            .abi = .musl,
+        }),
         .@"windows-amd64" => b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
             .os_tag = .windows,
@@ -51,6 +71,11 @@ fn resolvePresetTarget(b: *std.Build, preset: TargetPreset) std.Build.ResolvedTa
             .cpu_arch = .x86_64,
             .os_tag = .macos,
         }),
+        .@"darwin-amd64v3" => b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .macos,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
+        }),
         .@"darwin-arm64" => b.resolveTargetQuery(.{
             .cpu_arch = .aarch64,
             .os_tag = .macos,
@@ -62,7 +87,7 @@ pub fn build(b: *std.Build) void {
     const target_preset = b.option(
         TargetPreset,
         "target-preset",
-        "Cross-compilation target preset (linux-amd64, linux-amd64v3, linux-arm64, windows-amd64, windows-amd64v3, windows-arm64, darwin-amd64, darwin-arm64)",
+        "Cross-compilation target preset (linux-amd64, linux-amd64v3, linux-arm64, linux-amd64-musl, linux-amd64v3-musl, linux-arm64-musl, windows-amd64, windows-amd64v3, windows-arm64, darwin-amd64, darwin-amd64v3, darwin-arm64)",
     ) orelse .native;
 
     const target = if (target_preset == .native)
@@ -75,11 +100,11 @@ pub fn build(b: *std.Build) void {
     const default_features = !lean;
 
     const enable_tls = b.option(bool, "enable-tls", "Enable TLS support (DoT, DoH, server-tls)") orelse false;
-    const enable_tls12 = b.option(bool, "enable-tls12", "Enable legacy TLS 1.2 support alongside TLS 1.3") orelse enable_tls;
+    const opt_enable_tls12 = b.option(bool, "enable-tls12", "Enable legacy TLS 1.2 support alongside TLS 1.3");
     const enable_quic = b.option(bool, "enable-quic", "Enable QUIC / HTTP/3 support (DoH3, DoQ, server-h3)") orelse false;
-    const enable_server_dot = b.option(bool, "enable-server-dot", "Enable local DNS-over-TLS (DoT) server listener") orelse enable_tls;
-    const enable_server_doh = b.option(bool, "enable-server-doh", "Enable local DNS-over-HTTPS (DoH) server listener") orelse enable_tls;
-    const enable_server_tls = b.option(bool, "enable-server-tls", "Enable local TLS server listeners (DoT + DoH)") orelse (enable_server_dot or enable_server_doh);
+    const opt_enable_server_dot = b.option(bool, "enable-server-dot", "Enable local DNS-over-TLS (DoT) server listener");
+    const opt_enable_server_doh = b.option(bool, "enable-server-doh", "Enable local DNS-over-HTTPS (DoH) server listener");
+    const opt_enable_server_tls = b.option(bool, "enable-server-tls", "Enable local TLS server listeners (DoT + DoH)");
     const enable_server_h3 = b.option(bool, "enable-server-h3", "Enable local QUIC/HTTP3 (DoH3 + DoQ) server listeners") orelse enable_quic;
     const enable_upstream_h3 = b.option(bool, "enable-upstream-h3", "Enable upstream QUIC/HTTP3 (DoH3 + DoQ) clients") orelse enable_quic;
 
@@ -94,19 +119,25 @@ pub fn build(b: *std.Build) void {
 
     const pie_opt = b.option(bool, "pie", "Build Position Independent Executable (PIE)");
     const strip_opt = b.option(bool, "strip", "Strip debug symbols");
+    const openssl_include_dir = b.option([]const u8, "openssl-include-dir", "Optional custom OpenSSL header include directory");
+    const openssl_lib_dir = b.option([]const u8, "openssl-lib-dir", "Optional custom OpenSSL library search directory");
 
     const std_optimize = b.standardOptimizeOption(.{});
-    const optimize = if (lean and b.user_input_options.get("optimize") == null) .small else std_optimize;
+    const has_explicit_opt = b.user_input_options.get("optimize") != null or b.user_input_options.get("release") != null;
+    const optimize = if (lean and !has_explicit_opt) .small else std_optimize;
 
     const pkg_version = "1.23.1";
 
     // Git commit detection
     const commit = getGitCommit(b);
 
-    const any_tls = enable_tls or enable_server_tls or enable_server_dot or enable_server_doh;
-    const any_quic = enable_quic or enable_server_h3 or enable_upstream_h3;
-    const eff_dot = enable_server_dot or enable_server_tls;
-    const eff_doh = enable_server_doh or enable_server_tls;
+    const default_srv_tls = opt_enable_server_tls orelse enable_tls;
+    const eff_dot = opt_enable_server_dot orelse default_srv_tls;
+    const eff_doh = opt_enable_server_doh orelse default_srv_tls;
+    const eff_server_tls = eff_dot or eff_doh;
+    const any_tls = enable_tls or eff_server_tls;
+    const enable_tls12 = opt_enable_tls12 orelse any_tls;
+    const any_quic = enable_server_h3 or enable_upstream_h3;
 
     const BuildOptionsCfg = struct {
         pkg_version: []const u8,
@@ -131,8 +162,8 @@ pub fn build(b: *std.Build) void {
 
         fn createModule(self: @This(), builder: *std.Build, os_tag: std.Target.Os.Tag) *std.Build.Module {
             const tgt_is_linux = os_tag == .linux;
-            const tgt_enable_ipset = self.opt_enable_ipset orelse (self.default_features and tgt_is_linux);
-            const tgt_enable_hot_reload = self.opt_enable_hot_reload orelse (self.default_features and tgt_is_linux);
+            const tgt_enable_ipset = (self.opt_enable_ipset orelse self.default_features) and tgt_is_linux;
+            const tgt_enable_hot_reload = (self.opt_enable_hot_reload orelse self.default_features) and tgt_is_linux;
 
             var features_buf: [16][]const u8 = undefined;
             var features_count: usize = 0;
@@ -206,7 +237,7 @@ pub fn build(b: *std.Build) void {
             const enabled_features = if (features_count == 0)
                 "none"
             else
-                builder.allocator.dupe(u8, std.mem.join(builder.allocator, ",", features_buf[0..features_count]) catch @panic("OOM")) catch @panic("OOM");
+                std.mem.join(builder.allocator, ",", features_buf[0..features_count]) catch @panic("OOM");
 
             const full_version = builder.fmt("{s} (commit {s}, features: {s})", .{
                 self.pkg_version,
@@ -262,24 +293,49 @@ pub fn build(b: *std.Build) void {
     };
     const build_options_mod = opts_cfg.createModule(b, target.result.os.tag);
 
+    const is_small_mode = optimize == .small;
+    const need_openssl = any_tls or any_quic;
+
+    const toml_c_flags: []const []const u8 = if (is_small_mode)
+        &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer" }
+    else switch (optimize) {
+        .debug => &.{ "-std=c99", "-O0", "-g" },
+        .safe => &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
+        .fast => &.{ "-std=c99", "-O3", "-ffunction-sections", "-fdata-sections" },
+        .small => &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer" },
+    };
+
+    const createTomlLib = struct {
+        fn build(
+            builder: *std.Build,
+            tgt: std.Build.ResolvedTarget,
+            opt: std.builtin.OptimizeMode,
+            c_flags: []const []const u8,
+            lib_name: []const u8,
+        ) *std.Build.Step.Compile {
+            const lib = builder.addLibrary(.{
+                .linkage = .static,
+                .name = lib_name,
+                .root_module = builder.createModule(.{
+                    .target = tgt,
+                    .optimize = opt,
+                    .link_libc = true,
+                }),
+            });
+            lib.root_module.addIncludePath(builder.path("c/tomlc99"));
+            lib.root_module.addCSourceFile(.{
+                .file = builder.path("c/tomlc99/toml.c"),
+                .flags = c_flags,
+            });
+            return lib;
+        }
+    }.build;
+
     // C TOML parser static library (only built and linked when enable_toml is true)
-    const toml_lib: ?*std.Build.Step.Compile = if (enable_toml) blk: {
-        const lib = b.addLibrary(.{
-            .linkage = .static,
-            .name = "tomlc99",
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        lib.root_module.addIncludePath(b.path("c/tomlc99"));
-        lib.root_module.addCSourceFile(.{
-            .file = b.path("c/tomlc99/toml.c"),
-            .flags = &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer" },
-        });
-        break :blk lib;
-    } else null;
+    const toml_lib: ?*std.Build.Step.Compile = if (enable_toml)
+        createTomlLib(b, target, optimize, toml_c_flags, "tomlc99")
+    else
+        null;
 
     // Helper to configure a module with PolarDNS common dependencies and size optimizations
     const configureModule = struct {
@@ -288,6 +344,8 @@ pub fn build(b: *std.Build) void {
             opts_mod: *std.Build.Module,
             t_lib: ?*std.Build.Step.Compile,
             with_tls: bool,
+            ssl_inc_dir: ?[]const u8,
+            ssl_lib_dir: ?[]const u8,
             is_small: bool,
             os_tag: std.Target.Os.Tag,
         ) void {
@@ -297,8 +355,14 @@ pub fn build(b: *std.Build) void {
                 mod.linkLibrary(lib);
             }
             if (is_small) {
-                mod.unwind_tables = .none;
-                mod.omit_frame_pointer = true;
+                // Windows PE64/ARM64 SEH requires unwind tables for mingw-w64 CRT inline .seh_* directives.
+                if (os_tag != .windows) {
+                    mod.unwind_tables = .none;
+                }
+                // Darwin ABI (especially ARM64) relies on frame pointers; omit only on non-Darwin targets.
+                if (os_tag != .macos) {
+                    mod.omit_frame_pointer = true;
+                }
             }
             if (os_tag == .windows) {
                 mod.linkSystemLibrary("ws2_32", .{});
@@ -307,22 +371,28 @@ pub fn build(b: *std.Build) void {
                 mod.linkSystemLibrary("crypt32", .{});
             }
             if (with_tls) {
+                if (ssl_inc_dir) |inc_dir| {
+                    mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                }
+                if (ssl_lib_dir) |lib_dir| {
+                    mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                }
                 mod.linkSystemLibrary("ssl", .{});
                 mod.linkSystemLibrary("crypto", .{});
+                if (os_tag == .windows) {
+                    mod.linkSystemLibrary("bcrypt", .{});
+                }
             }
         }
     }.apply;
 
-    const is_small_mode = lean or (optimize == .small);
-    const need_openssl = any_tls or any_quic;
-
-    // build_info module
+    // build_info module (pure metadata; no toml_lib or OpenSSL linking needed)
     const build_info_mod = b.createModule(.{
         .root_source_file = b.path("src/build_info.zig"),
         .target = target,
         .optimize = optimize,
     });
-    configureModule(build_info_mod, build_options_mod, toml_lib, need_openssl, is_small_mode, target.result.os.tag);
+    configureModule(build_info_mod, build_options_mod, null, false, null, null, is_small_mode, target.result.os.tag);
 
     // Check if src/main.zig exists, otherwise fallback to build_info.zig
     const main_path = if (fileExists(b, "src/main.zig"))
@@ -335,7 +405,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configureModule(polardns_mod, build_options_mod, toml_lib, need_openssl, is_small_mode, target.result.os.tag);
+    configureModule(polardns_mod, build_options_mod, toml_lib, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, target.result.os.tag);
     polardns_mod.addImport("build_info", build_info_mod);
 
     // Binary artifact step: 'polardns'
@@ -346,7 +416,7 @@ pub fn build(b: *std.Build) void {
     exe.link_function_sections = true;
     exe.link_data_sections = true;
     exe.link_gc_sections = true;
-    if (is_small_mode) {
+    if (is_small_mode and target.result.os.tag == .linux) {
         exe.lto = .full;
     }
 
@@ -367,38 +437,40 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // Cross-compilation verification step: 'zig build cross'
-    // Builds Linux (amd64, amd64v3, arm64), Windows (amd64, amd64v3, arm64), and Darwin (amd64, arm64)
-    const cross_step = b.step("cross", "Cross-compile PolarDNS for Linux, Windows, and Darwin (amd64, amd64v3, arm64)");
+    // Builds Linux (gnu & musl: amd64, amd64v3, arm64), Windows (amd64, amd64v3, arm64), and Darwin (amd64, amd64v3, arm64)
+    const cross_step = b.step("cross", "Cross-compile PolarDNS for Linux (gnu/musl), Windows, and Darwin (amd64, amd64v3, arm64)");
     const cross_presets = [_]struct { name: []const u8, preset: TargetPreset }{
         .{ .name = "polardns-linux-amd64", .preset = .@"linux-amd64" },
         .{ .name = "polardns-linux-amd64v3", .preset = .@"linux-amd64v3" },
         .{ .name = "polardns-linux-arm64", .preset = .@"linux-arm64" },
+        .{ .name = "polardns-linux-amd64-musl", .preset = .@"linux-amd64-musl" },
+        .{ .name = "polardns-linux-amd64v3-musl", .preset = .@"linux-amd64v3-musl" },
+        .{ .name = "polardns-linux-arm64-musl", .preset = .@"linux-arm64-musl" },
         .{ .name = "polardns-windows-amd64", .preset = .@"windows-amd64" },
         .{ .name = "polardns-windows-amd64v3", .preset = .@"windows-amd64v3" },
         .{ .name = "polardns-windows-arm64", .preset = .@"windows-arm64" },
         .{ .name = "polardns-darwin-amd64", .preset = .@"darwin-amd64" },
+        .{ .name = "polardns-darwin-amd64v3", .preset = .@"darwin-amd64v3" },
         .{ .name = "polardns-darwin-arm64", .preset = .@"darwin-arm64" },
     };
+    const check_cross_tls_step = b.step("check-cross-tls", "Object-compile TLS+QUIC across all 12 cross targets without target libssl/libcrypto");
+    var tls_opts_cfg = opts_cfg;
+    tls_opts_cfg.lean = false;
+    tls_opts_cfg.any_tls = true;
+    tls_opts_cfg.enable_tls12 = true;
+    tls_opts_cfg.any_quic = true;
+    tls_opts_cfg.eff_dot = true;
+    tls_opts_cfg.eff_doh = true;
+    tls_opts_cfg.enable_server_h3 = true;
+    tls_opts_cfg.enable_upstream_h3 = true;
+
     for (cross_presets) |cp| {
         const cp_target = resolvePresetTarget(b, cp.preset);
         const cp_os = cp_target.result.os.tag;
-        const cp_toml: ?*std.Build.Step.Compile = if (enable_toml) blk: {
-            const lib = b.addLibrary(.{
-                .linkage = .static,
-                .name = b.fmt("tomlc99-{s}", .{cp.name}),
-                .root_module = b.createModule(.{
-                    .target = cp_target,
-                    .optimize = optimize,
-                    .link_libc = true,
-                }),
-            });
-            lib.root_module.addIncludePath(b.path("c/tomlc99"));
-            lib.root_module.addCSourceFile(.{
-                .file = b.path("c/tomlc99/toml.c"),
-                .flags = &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer" },
-            });
-            break :blk lib;
-        } else null;
+        const cp_toml: ?*std.Build.Step.Compile = if (enable_toml)
+            createTomlLib(b, cp_target, optimize, toml_c_flags, b.fmt("tomlc99-{s}", .{cp.name}))
+        else
+            null;
 
         const cp_opts_mod = opts_cfg.createModule(b, cp_os);
 
@@ -407,14 +479,14 @@ pub fn build(b: *std.Build) void {
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_info_mod, cp_opts_mod, cp_toml, need_openssl, is_small_mode, cp_os);
+        configureModule(cp_info_mod, cp_opts_mod, null, false, null, null, is_small_mode, cp_os);
 
         const cp_mod = b.createModule(.{
             .root_source_file = main_path,
             .target = cp_target,
             .optimize = optimize,
         });
-        configureModule(cp_mod, cp_opts_mod, cp_toml, need_openssl, is_small_mode, cp_os);
+        configureModule(cp_mod, cp_opts_mod, cp_toml, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, cp_os);
         cp_mod.addImport("build_info", cp_info_mod);
 
         const cp_exe = b.addExecutable(.{
@@ -424,12 +496,40 @@ pub fn build(b: *std.Build) void {
         cp_exe.link_function_sections = true;
         cp_exe.link_data_sections = true;
         cp_exe.link_gc_sections = true;
-        if (is_small_mode) {
+        if (is_small_mode and cp_os == .linux) {
             cp_exe.lto = .full;
+        }
+        if (pie_opt) |p| cp_exe.pie = p;
+        if (strip_opt) |s| {
+            cp_exe.root_module.strip = s;
+        } else if (is_small_mode) {
             cp_exe.root_module.strip = true;
         }
         const install_cp = b.addInstallArtifact(cp_exe, .{});
         cross_step.dependOn(&install_cp.step);
+
+        // Object-compile TLS+QUIC enabled modules across all 12 targets without linking libssl/libcrypto
+        const cp_tls_opts_mod = tls_opts_cfg.createModule(b, cp_os);
+        const cp_tls_info_mod = b.createModule(.{
+            .root_source_file = b.path("src/build_info.zig"),
+            .target = cp_target,
+            .optimize = optimize,
+        });
+        configureModule(cp_tls_info_mod, cp_tls_opts_mod, null, false, null, null, is_small_mode, cp_os);
+
+        const cp_tls_mod = b.createModule(.{
+            .root_source_file = main_path,
+            .target = cp_target,
+            .optimize = optimize,
+        });
+        configureModule(cp_tls_mod, cp_tls_opts_mod, null, false, openssl_include_dir, null, is_small_mode, cp_os);
+        cp_tls_mod.addImport("build_info", cp_tls_info_mod);
+
+        const cp_tls_obj = b.addObject(.{
+            .name = b.fmt("{s}-tls-check", .{cp.name}),
+            .root_module = cp_tls_mod,
+        });
+        check_cross_tls_step.dependOn(&cp_tls_obj.step);
     }
 
     // Test step: 'zig build test'
@@ -464,7 +564,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
             });
-            configureModule(test_mod, build_options_mod, toml_lib, need_openssl, is_small_mode, target.result.os.tag);
+            configureModule(test_mod, build_options_mod, toml_lib, need_openssl, openssl_include_dir, openssl_lib_dir, is_small_mode, target.result.os.tag);
             test_mod.addImport("build_info", build_info_mod);
 
             const unit_test = b.addTest(.{
@@ -477,7 +577,7 @@ pub fn build(b: *std.Build) void {
 }
 
 fn fileExists(b: *std.Build, path: []const u8) bool {
-    if (std.Io.Dir.cwd().access(b.graph.io, path, .{})) |_| {
+    if (b.root.access(b.graph.io, path, .{})) |_| {
         return true;
     } else |_| {
         return false;

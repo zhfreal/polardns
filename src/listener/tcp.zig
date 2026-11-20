@@ -21,6 +21,7 @@ const timer = @import("../timer.zig");
 
 pub const DNS_MAX_PACKET_SIZE: usize = 65535;
 pub const INITIAL_CONN_BUF_SIZE: usize = 4096;
+pub const MAX_CONN_WRITE_BUF: usize = 256 * 1024;
 pub const SERVER_TCP_KEEPALIVE_IDLE_SECS: c_int = 60;
 pub const SERVER_TCP_KEEPALIVE_INTVL_SECS: c_int = 10;
 pub const SERVER_TCP_KEEPALIVE_CNT: c_int = 3;
@@ -43,8 +44,11 @@ const TcpConn = struct {
     write_buf: std.ArrayListUnmanaged(u8) = .empty,
     write_off: usize = 0,
     in_flight: bool = false,
+    peer_eof: bool = false,
+    in_epoll: bool = true,
     events: u32 = linux.EPOLL.IN | linux.EPOLL.RDHUP,
     last_activity_ms: i64,
+    frame_started_ms: ?i64 = null,
     write_started_ms: ?i64 = null,
 
     fn deinit(self: *TcpConn, allocator: std.mem.Allocator) void {
@@ -74,6 +78,7 @@ pub const TcpServer = struct {
     running: std.atomic.Value(bool),
     accept_thread: ?std.Thread = null,
     worker_pool: *event_loop.TaskWorkerPool,
+    owns_worker_pool: bool = true,
     handler: TcpQueryHandlerFn,
     handler_ctx: *anyopaque,
     idle_timeout_ms: u32,
@@ -81,10 +86,14 @@ pub const TcpServer = struct {
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     conns: std.AutoHashMapUnmanaged(i32, *TcpConn) = .empty,
     next_conn_id: u64 = 1,
+    next_sweep_ms: ?i64 = null,
     completed_lock: timer.SpinLock = .{},
     completed_jobs: std.ArrayListUnmanaged(*TcpQueryJob) = .empty,
+    scratch_batch: std.ArrayListUnmanaged(*TcpQueryJob) = .empty,
     submitted_jobs: usize = 0,
-    resp_pool: udp.RespBufPool = .{},
+    pending_worker_jobs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    resp_pool_ptr: *udp.RespBufPool,
+    owned_resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -94,6 +103,20 @@ pub const TcpServer = struct {
         reuse_port: bool,
         idle_timeout_ms: u32,
         max_client_connections: usize,
+        handler: TcpQueryHandlerFn,
+        handler_ctx: *anyopaque,
+    ) !*TcpServer {
+        return initWithPools(allocator, addr, iface, reuse_port, idle_timeout_ms, max_client_connections, null, handler, handler_ctx);
+    }
+
+    pub fn initWithPools(
+        allocator: std.mem.Allocator,
+        addr: SocketAddr,
+        iface: ?[]const u8,
+        reuse_port: bool,
+        idle_timeout_ms: u32,
+        max_client_connections: usize,
+        shared_pools: ?udp.SharedPools,
         handler: TcpQueryHandlerFn,
         handler_ctx: *anyopaque,
     ) !*TcpServer {
@@ -124,7 +147,9 @@ pub const TcpServer = struct {
         errdefer _ = linux.close(epoll_fd);
 
         const io_addr = udp.toIoIpAddress(addr);
-        utils.configureListenerSocket(fd, io_addr, iface, false, iface != null) catch {};
+        utils.configureListenerSocket(fd, io_addr, iface, false, iface != null) catch {
+            if (iface != null) return error.AddressNotAvailable;
+        };
         utils.setReusePort(fd, reuse_port) catch {};
 
         var sa_storage: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
@@ -159,8 +184,12 @@ pub const TcpServer = struct {
             return error.EpollCtlFailed;
         }
 
-        const worker_pool = try event_loop.TaskWorkerPool.init(allocator, 0);
-        errdefer worker_pool.deinit();
+        const owns_worker_pool = (shared_pools == null);
+        const worker_pool = if (shared_pools) |sp|
+            sp.worker_pool
+        else
+            try event_loop.TaskWorkerPool.init(allocator, 0);
+        errdefer if (owns_worker_pool) worker_pool.deinit();
 
         const self = try allocator.create(TcpServer);
         errdefer allocator.destroy(self);
@@ -177,13 +206,16 @@ pub const TcpServer = struct {
             .running = std.atomic.Value(bool).init(true),
             .accept_thread = null,
             .worker_pool = worker_pool,
+            .owns_worker_pool = owns_worker_pool,
             .handler = handler,
             .handler_ctx = handler_ctx,
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else 10000,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .active_connections = std.atomic.Value(usize).init(0),
+            .resp_pool_ptr = undefined,
             .allocator = allocator,
         };
+        self.resp_pool_ptr = if (shared_pools) |sp| sp.resp_pool else &self.owned_resp_pool;
 
         self.accept_thread = try std.Thread.spawn(.{ .stack_size = event_loop.getDefaultStackSize() }, reactorLoop, .{self});
         return self;
@@ -197,9 +229,13 @@ pub const TcpServer = struct {
             t.join();
         }
 
-        // Join bounded workers before freeing jobs/connections or closing server fd
-        self.worker_pool.deinit();
-        self.resp_pool.deinit(self.allocator);
+        // Join bounded workers (or drain in-flight jobs on shared pool) before freeing jobs/connections or closing server fd
+        if (self.owns_worker_pool) {
+            self.worker_pool.deinitWithCleanup(cleanupPendingJob);
+            self.owned_resp_pool.deinit(self.allocator);
+        } else {
+            self.drainSharedWorkerJobs();
+        }
 
         self.completed_lock.lock();
         for (self.completed_jobs.items) |job| {
@@ -207,6 +243,7 @@ pub const TcpServer = struct {
         }
         self.completed_jobs.deinit(self.allocator);
         self.completed_lock.unlock();
+        self.scratch_batch.deinit(self.allocator);
 
         var it = self.conns.valueIterator();
         while (it.next()) |conn_ptr| {
@@ -226,44 +263,88 @@ pub const TcpServer = struct {
         self.allocator.destroy(self);
     }
 
+    fn drainSharedWorkerJobs(self: *TcpServer) void {
+        var pfd = [1]linux.pollfd{.{ .fd = self.notify_fd, .events = linux.POLL.IN, .revents = 0 }};
+        while (self.pending_worker_jobs.load(.acquire) > 0) {
+            _ = linux.poll(&pfd, 1, 5);
+            if ((pfd[0].revents & linux.POLL.IN) != 0) {
+                var drain: u64 = 0;
+                if (comptime os_compat.is_linux) {
+                    _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+                } else {
+                    while (true) {
+                        const rc = linux.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+                        const err = linux.errno(rc);
+                        if (err == .INTR) continue;
+                        if (err == .AGAIN or err != .SUCCESS or rc == 0) break;
+                    }
+                }
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
     fn closeConn(self: *TcpServer, fd: i32) void {
         if (self.conns.fetchRemove(fd)) |kv| {
-            _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
+            if (kv.value.in_epoll) {
+                _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
+            }
             kv.value.deinit(self.allocator);
             _ = self.active_connections.fetchSub(1, .release);
         }
     }
 
     fn updateConnEvents(self: *TcpServer, conn: *TcpConn, desired_events: u32) void {
-        if (conn.events == desired_events) return;
+        if (conn.events == desired_events and conn.in_epoll == (desired_events != 0)) return;
+        if (desired_events == 0) {
+            if (conn.in_epoll) {
+                _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, conn.fd, null);
+                conn.in_epoll = false;
+            }
+            conn.events = 0;
+            return;
+        }
         var ev = linux.epoll_event{
             .events = desired_events,
             .data = .{ .fd = conn.fd },
         };
-        _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, conn.fd, &ev);
-        conn.events = desired_events;
+        const op: u32 = if (conn.in_epoll) linux.EPOLL.CTL_MOD else linux.EPOLL.CTL_ADD;
+        if (linux.errno(linux.epoll_ctl(self.epoll_fd, op, conn.fd, &ev)) == .SUCCESS) {
+            conn.in_epoll = true;
+            conn.events = desired_events;
+        }
     }
 
     fn syncConnEvents(self: *TcpServer, conn: *TcpConn) void {
-        const allow_in = !(conn.in_flight and conn.read_len >= conn.read_buf.len);
-        const need_out = conn.write_off < conn.write_buf.items.len;
-        var desired: u32 = linux.EPOLL.RDHUP;
-        if (allow_in) desired |= linux.EPOLL.IN;
+        const pending_write = conn.write_buf.items.len - conn.write_off;
+        const allow_in = !conn.peer_eof and (pending_write < MAX_CONN_WRITE_BUF) and !(conn.in_flight and conn.read_len >= conn.read_buf.len);
+        const need_out = pending_write > 0;
+        var desired: u32 = 0;
+        if (allow_in) desired |= linux.EPOLL.IN | linux.EPOLL.RDHUP;
         if (need_out) desired |= linux.EPOLL.OUT;
         self.updateConnEvents(conn, desired);
     }
 
     fn reactorLoop(self: *TcpServer) void {
         var events_buf: [64]linux.epoll_event = undefined;
-        var last_sweep_ms = timer.nowMs();
 
         while (self.running.load(.acquire)) {
-            const rc = linux.epoll_wait(self.epoll_fd, &events_buf, events_buf.len, 100);
+            const ep_timeout: i32 = if (self.conns.count() == 0) -1 else blk: {
+                const now = timer.nowMs();
+                const next_ms = self.next_sweep_ms orelse (now + @as(i64, @intCast(self.idle_timeout_ms)));
+                self.next_sweep_ms = next_ms;
+                const rem = next_ms - now;
+                if (rem <= 0) break :blk 0;
+                break :blk @intCast(@min(rem, @as(i64, std.math.maxInt(i32))));
+            };
+            const rc = linux.epoll_wait(self.epoll_fd, &events_buf, events_buf.len, ep_timeout);
             const ep_err = linux.errno(rc);
             if (ep_err == .INTR) continue;
             if (ep_err != .SUCCESS) break;
 
             const count: usize = @intCast(rc);
+            var should_accept = false;
             for (events_buf[0..count]) |ev| {
                 const ev_fd = ev.data.fd;
                 if (ev_fd == self.stop_fd) {
@@ -271,16 +352,22 @@ pub const TcpServer = struct {
                 } else if (ev_fd == self.notify_fd) {
                     self.handleCompletedJobs();
                 } else if (ev_fd == self.fd) {
-                    self.acceptPending();
+                    should_accept = true;
                 } else {
                     self.handleConnEvent(ev_fd, ev.events);
                 }
             }
+            if (should_accept) {
+                self.acceptPending();
+            }
 
-            const now = timer.nowMs();
-            if (now - last_sweep_ms >= 100) {
-                last_sweep_ms = now;
-                self.sweepTimeouts(now);
+            if (self.conns.count() == 0) {
+                self.next_sweep_ms = null;
+            } else {
+                const now = timer.nowMs();
+                if (self.next_sweep_ms == null or now >= self.next_sweep_ms.?) {
+                    self.sweepTimeouts(now);
+                }
             }
         }
     }
@@ -298,11 +385,27 @@ pub const TcpServer = struct {
             );
             const err = linux.errno(client_fd_raw);
             if (err == .AGAIN) break;
-            if (err == .INTR) continue;
-            if (err != .SUCCESS) {
+            if (err == .INTR or err == .CONNABORTED or err == .CONNRESET) continue;
+            if (comptime @hasField(linux.E, "PROTO")) {
+                if (err == .PROTO) continue;
+            }
+            if (comptime @hasField(linux.E, "MFILE")) {
+                if (err == .MFILE) {
+                    event_loop.sleepMs(ACCEPT_ERROR_BACKOFF_MS);
+                    break;
+                }
+            }
+            if (comptime @hasField(linux.E, "NFILE")) {
+                if (err == .NFILE) {
+                    event_loop.sleepMs(ACCEPT_ERROR_BACKOFF_MS);
+                    break;
+                }
+            }
+            if (err == .NOMEM or err == .NOBUFS) {
                 event_loop.sleepMs(ACCEPT_ERROR_BACKOFF_MS);
                 break;
             }
+            if (err != .SUCCESS) break;
             const client_fd: i32 = @intCast(client_fd_raw);
 
             if (self.max_client_connections > 0 and self.active_connections.load(.monotonic) >= self.max_client_connections) {
@@ -329,12 +432,13 @@ pub const TcpServer = struct {
             const conn_id = self.next_conn_id;
             self.next_conn_id +%= 1;
 
+            const now_accept = timer.nowMs();
             conn.* = .{
                 .id = conn_id,
                 .fd = client_fd,
-                .client_addr = udp.parseSockAddrStorage(&client_sa),
+                .client_addr = udp.parseSockAddrStorageLen(&client_sa, sa_len),
                 .read_buf = read_buf,
-                .last_activity_ms = timer.nowMs(),
+                .last_activity_ms = now_accept,
             };
 
             self.conns.put(self.allocator, client_fd, conn) catch {
@@ -348,6 +452,9 @@ pub const TcpServer = struct {
                 continue;
             }
             _ = self.active_connections.fetchAdd(1, .release);
+            if (self.next_sweep_ms == null) {
+                self.next_sweep_ms = now_accept + @as(i64, @intCast(self.idle_timeout_ms));
+            }
         }
     }
 
@@ -355,40 +462,48 @@ pub const TcpServer = struct {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
 
-        if ((events & (linux.EPOLL.ERR | linux.EPOLL.HUP)) != 0) {
+        if ((events & linux.EPOLL.ERR) != 0 and (events & linux.EPOLL.IN) == 0) {
+            self.closeConn(fd);
+            return;
+        }
+        if ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0 and !conn.in_flight and (!conn.peer_eof or (events & linux.EPOLL.OUT) == 0)) {
             self.closeConn(fd);
             return;
         }
 
-        if ((events & linux.EPOLL.IN) != 0) {
-            var eof = false;
-            while (conn.read_len < conn.read_buf.len) {
-                const n = linux.read(fd, conn.read_buf[conn.read_len..].ptr, conn.read_buf.len - conn.read_len);
-                const err = linux.errno(n);
-                if (err == .AGAIN) break;
-                if (err == .INTR) continue;
-                if (err != .SUCCESS) {
+        if (!conn.peer_eof and (events & (linux.EPOLL.IN | linux.EPOLL.RDHUP)) != 0) {
+            while (true) {
+                const buf_len_before = conn.read_buf.len;
+                while (conn.read_len < conn.read_buf.len) {
+                    const n = linux.read(fd, conn.read_buf[conn.read_len..].ptr, conn.read_buf.len - conn.read_len);
+                    const err = linux.errno(n);
+                    if (err == .AGAIN) break;
+                    if (err == .INTR) continue;
+                    if (err != .SUCCESS) {
+                        self.closeConn(fd);
+                        return;
+                    }
+                    const signed_n: isize = @bitCast(n);
+                    if (signed_n == 0) {
+                        conn.peer_eof = true;
+                        break;
+                    }
+                    if (conn.read_len == 0 and conn.frame_started_ms == null) {
+                        conn.frame_started_ms = now;
+                    }
+                    conn.read_len += @intCast(signed_n);
+                    conn.last_activity_ms = now;
+                }
+
+                if (!self.tryDispatchFrame(conn)) {
                     self.closeConn(fd);
                     return;
                 }
-                const signed_n: isize = @bitCast(n);
-                if (signed_n == 0) {
-                    eof = true;
+                if (conn.peer_eof or conn.in_flight or conn.read_buf.len == buf_len_before or conn.read_len < buf_len_before) {
                     break;
                 }
-                conn.read_len += @intCast(signed_n);
-                conn.last_activity_ms = now;
-            }
-
-            if (!self.tryDispatchFrame(conn)) {
-                self.closeConn(fd);
-                return;
             }
             self.syncConnEvents(conn);
-            if (eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
-                self.closeConn(fd);
-                return;
-            }
         }
 
         if ((events & linux.EPOLL.OUT) != 0) {
@@ -396,25 +511,34 @@ pub const TcpServer = struct {
                 self.closeConn(fd);
                 return;
             }
+            if (!self.tryDispatchFrame(conn)) {
+                self.closeConn(fd);
+                return;
+            }
+            self.syncConnEvents(conn);
         }
 
-        if ((events & linux.EPOLL.RDHUP) != 0 and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
+        if (conn.peer_eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
             self.closeConn(fd);
         }
     }
 
     fn tryDispatchFrame(self: *TcpServer, conn: *TcpConn) bool {
         if (conn.in_flight) return true;
+        if (conn.write_buf.items.len - conn.write_off >= MAX_CONN_WRITE_BUF) return true;
         if (conn.read_len < 2) return true;
 
         const query_len = (@as(usize, conn.read_buf[0]) << 8) | @as(usize, conn.read_buf[1]);
         if (query_len < 12 or query_len > DNS_MAX_PACKET_SIZE) {
             return false;
         }
-        if (2 + query_len > conn.read_buf.len) {
-            conn.read_buf = self.allocator.realloc(conn.read_buf, 2 + query_len) catch return false;
+        if (conn.read_len < 2 + query_len) {
+            if (conn.read_len == conn.read_buf.len and conn.read_buf.len < 2 + query_len) {
+                const next_cap = @min(2 + query_len, conn.read_buf.len * 2);
+                conn.read_buf = self.allocator.realloc(conn.read_buf, next_cap) catch return false;
+            }
+            return true;
         }
-        if (conn.read_len < 2 + query_len) return true;
 
         const query_copy = self.allocator.alloc(u8, query_len) catch return false;
         @memcpy(query_copy, conn.read_buf[2 .. 2 + query_len]);
@@ -446,13 +570,17 @@ pub const TcpServer = struct {
         if (conn.read_len > consumed) {
             std.mem.copyForwards(u8, conn.read_buf[0 .. conn.read_len - consumed], conn.read_buf[consumed..conn.read_len]);
             conn.read_len -= consumed;
+            conn.frame_started_ms = timer.nowMs();
         } else {
             conn.read_len = 0;
+            conn.frame_started_ms = null;
             event_loop.shrinkSliceToInitial(self.allocator, &conn.read_buf, INITIAL_CONN_BUF_SIZE);
         }
 
         conn.in_flight = true;
+        _ = self.pending_worker_jobs.fetchAdd(1, .acq_rel);
         self.worker_pool.submit(executeQueryJob, @ptrCast(job)) catch {
+            _ = self.pending_worker_jobs.fetchSub(1, .acq_rel);
             self.completed_lock.lock();
             if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
             self.completed_lock.unlock();
@@ -467,11 +595,13 @@ pub const TcpServer = struct {
     fn executeQueryJob(ctx: *anyopaque) void {
         const job: *TcpQueryJob = @ptrCast(@alignCast(ctx));
         const self = job.server;
-        if (self.resp_pool.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
-            defer self.resp_pool.release(self.allocator, resp_buf);
-            if (self.handler(self.handler_ctx, job.query, job.client_addr, false, resp_buf)) |r_len| {
-                if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
-                    job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+        if (self.running.load(.acquire)) {
+            if (self.resp_pool_ptr.acquire(self.allocator, DNS_MAX_PACKET_SIZE)) |resp_buf| {
+                defer self.resp_pool_ptr.release(self.allocator, resp_buf);
+                if (self.handler(self.handler_ctx, job.query, job.client_addr, false, resp_buf)) |r_len| {
+                    if (r_len > 0 and r_len <= DNS_MAX_PACKET_SIZE) {
+                        job.resp_data = self.allocator.dupe(u8, resp_buf[0..r_len]) catch null;
+                    }
                 }
             }
         }
@@ -482,6 +612,12 @@ pub const TcpServer = struct {
 
         const one: u64 = 1;
         _ = posix.system.write(self.notify_fd, std.mem.asBytes(&one).ptr, 8);
+        _ = self.pending_worker_jobs.fetchSub(1, .acq_rel);
+    }
+
+    fn cleanupPendingJob(ctx: *anyopaque) void {
+        const job: *TcpQueryJob = @ptrCast(@alignCast(ctx));
+        job.server.freeQueryJob(job);
     }
 
     fn freeQueryJob(self: *TcpServer, job: *TcpQueryJob) void {
@@ -504,20 +640,22 @@ pub const TcpServer = struct {
             if (resp_slice.len > 0 and resp_slice.len <= DNS_MAX_PACKET_SIZE) {
                 const r_len_u16: u16 = @intCast(resp_slice.len);
                 const prefix = [2]u8{ @intCast(r_len_u16 >> 8), @intCast(r_len_u16 & 0xFF) };
-                conn.write_buf.appendSlice(self.allocator, &prefix) catch {
+                conn.write_buf.ensureUnusedCapacity(self.allocator, 2 + resp_slice.len) catch {
                     self.closeConn(conn.fd);
                     return;
                 };
-                conn.write_buf.appendSlice(self.allocator, resp_slice) catch {
-                    self.closeConn(conn.fd);
-                    return;
-                };
+                conn.write_buf.appendSliceAssumeCapacity(&prefix);
+                conn.write_buf.appendSliceAssumeCapacity(resp_slice);
                 if (conn.write_started_ms == null) conn.write_started_ms = now;
                 if (!self.flushConnWrites(conn, now)) {
                     self.closeConn(conn.fd);
                     return;
                 }
                 if (!self.tryDispatchFrame(conn)) {
+                    self.closeConn(conn.fd);
+                    return;
+                }
+                if (conn.peer_eof and !conn.in_flight and conn.write_off >= conn.write_buf.items.len) {
                     self.closeConn(conn.fd);
                     return;
                 }
@@ -533,16 +671,25 @@ pub const TcpServer = struct {
 
     fn handleCompletedJobs(self: *TcpServer) void {
         var drain: u64 = 0;
-        _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+        if (comptime @import("builtin").os.tag == .linux) {
+            _ = posix.system.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+        } else {
+            while (true) {
+                const rc = linux.read(self.notify_fd, std.mem.asBytes(&drain).ptr, 8);
+                const err = linux.errno(rc);
+                if (err == .INTR) continue;
+                if (err == .AGAIN or err != .SUCCESS or rc == 0) break;
+            }
+        }
 
-        var batch: std.ArrayListUnmanaged(*TcpQueryJob) = .empty;
-        if (event_loop.swapCompletedBatch(*TcpQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &batch)) {
+        self.scratch_batch.clearRetainingCapacity();
+        if (event_loop.swapCompletedBatch(*TcpQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &self.scratch_batch)) {
             var processed: usize = 0;
             defer {
-                for (batch.items[processed..]) |rem| self.freeQueryJob(rem);
-                batch.deinit(self.allocator);
+                for (self.scratch_batch.items[processed..]) |rem| self.freeQueryJob(rem);
+                event_loop.resetAndShrinkList(*TcpQueryJob, self.allocator, &self.scratch_batch, 64);
             }
-            for (batch.items) |job| {
+            for (self.scratch_batch.items) |job| {
                 processed += 1;
                 self.finishCompletedJob(job);
             }
@@ -565,9 +712,15 @@ pub const TcpServer = struct {
     fn flushConnWrites(self: *TcpServer, conn: *TcpConn, now: i64) bool {
         while (conn.write_off < conn.write_buf.items.len) {
             const rem = conn.write_buf.items[conn.write_off..];
-            const n = linux.write(conn.fd, rem.ptr, rem.len);
+            const n = linux.sendto(conn.fd, rem.ptr, rem.len, linux.MSG.NOSIGNAL, null, 0);
             const err = linux.errno(n);
             if (err == .AGAIN) {
+                if (conn.write_off > 0 and (conn.write_off >= 4096 or conn.write_off * 2 >= conn.write_buf.items.len)) {
+                    const remaining = conn.write_buf.items.len - conn.write_off;
+                    std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
+                    conn.write_buf.items.len = remaining;
+                    conn.write_off = 0;
+                }
                 self.syncConnEvents(conn);
                 return true;
             }
@@ -586,28 +739,56 @@ pub const TcpServer = struct {
     }
 
     fn sweepTimeouts(self: *TcpServer, now: i64) void {
-        var expired: [64]i32 = undefined;
-        var count: usize = 0;
+        const timeout_i64: i64 = @intCast(self.idle_timeout_ms);
+        while (true) {
+            var expired: [64]i32 = undefined;
+            var count: usize = 0;
 
-        var it = self.conns.valueIterator();
-        while (it.next()) |conn_ptr| {
-            const conn = conn_ptr.*;
-            const write_expired = if (conn.write_started_ms) |ws|
-                (now - ws >= @as(i64, @intCast(self.idle_timeout_ms)))
-            else
-                false;
-            const read_idle_expired = (!conn.in_flight and conn.write_started_ms == null and
-                (now - conn.last_activity_ms >= @as(i64, @intCast(self.idle_timeout_ms))));
-            if (write_expired or read_idle_expired) {
-                if (count < expired.len) {
+            var it = self.conns.valueIterator();
+            while (it.next()) |conn_ptr| {
+                const conn = conn_ptr.*;
+                const write_expired = if (conn.write_started_ms) |ws|
+                    (now - ws >= timeout_i64)
+                else
+                    false;
+                const frame_expired = if (conn.frame_started_ms) |fs|
+                    (!conn.in_flight and (now - fs >= timeout_i64))
+                else
+                    false;
+                const read_idle_expired = (!conn.in_flight and conn.write_started_ms == null and
+                    (now - conn.last_activity_ms >= timeout_i64));
+                if (write_expired or read_idle_expired or frame_expired) {
                     expired[count] = conn.fd;
                     count += 1;
+                    if (count == expired.len) break;
+                }
+            }
+            for (expired[0..count]) |fd| {
+                self.closeConn(fd);
+            }
+            if (count < expired.len) break;
+        }
+
+        var earliest: ?i64 = null;
+        var it2 = self.conns.valueIterator();
+        while (it2.next()) |conn_ptr| {
+            const conn = conn_ptr.*;
+            if (conn.write_started_ms) |ws| {
+                const d = ws + timeout_i64;
+                if (earliest == null or d < earliest.?) earliest = d;
+            } else if (!conn.in_flight) {
+                const d_idle = conn.last_activity_ms + timeout_i64;
+                if (earliest == null or d_idle < earliest.?) earliest = d_idle;
+                if (conn.frame_started_ms) |fs| {
+                    const d_frame = fs + timeout_i64;
+                    if (earliest == null or d_frame < earliest.?) earliest = d_frame;
                 }
             }
         }
-        for (expired[0..count]) |fd| {
-            self.closeConn(fd);
-        }
+        self.next_sweep_ms = if (self.conns.count() == 0)
+            null
+        else
+            earliest orelse (now + timeout_i64);
     }
 };
 
@@ -847,4 +1028,64 @@ test "TcpServer closes connection when handler returns null and supports >4KB re
         try std.testing.expectEqual(@as(u8, 0x33), body[0]);
         try std.testing.expect((body[2] & 0x80) != 0);
     }
+}
+
+test "TcpServer initWithPools shared worker pool and client half-close after query" {
+    const allocator = std.testing.allocator;
+    const addr = SocketAddr.parse("127.0.0.1:0", 0).?;
+
+    const shared_wp = try event_loop.TaskWorkerPool.init(allocator, 2);
+    defer shared_wp.deinit();
+    var shared_rp = udp.RespBufPool{};
+    defer shared_rp.deinit(allocator);
+
+    var dummy: u8 = 0;
+    const server = try TcpServer.initWithPools(
+        allocator,
+        addr,
+        null,
+        false,
+        5000,
+        64,
+        .{ .worker_pool = shared_wp, .resp_pool = &shared_rp },
+        mockTcpHandler,
+        &dummy,
+    );
+    defer server.deinit();
+
+    var bound_sa: linux.sockaddr.storage = undefined;
+    var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    _ = linux.getsockname(server.fd, @ptrCast(&bound_sa), &sa_len);
+    const server_addr = udp.parseSockAddrStorage(&bound_sa);
+
+    const cli_fd: i32 = @intCast(linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0));
+    defer _ = linux.close(cli_fd);
+    var target_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
+    const target_len = udp.fillSockAddr(server_addr, &target_sa);
+    try std.testing.expectEqual(posix.E.SUCCESS, linux.errno(linux.connect(cli_fd, @ptrCast(&target_sa), target_len)));
+
+    const raw_dns = [_]u8{ 0x77, 0x88, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
+    const prefix = [2]u8{ 0, raw_dns.len };
+    _ = linux.write(cli_fd, &prefix, 2);
+    _ = linux.write(cli_fd, &raw_dns, raw_dns.len);
+    _ = linux.shutdown(cli_fd, linux.SHUT.WR);
+
+    var resp_prefix: [2]u8 = undefined;
+    var off: usize = 0;
+    while (off < 2) {
+        const n = linux.read(cli_fd, resp_prefix[off..].ptr, 2 - off);
+        try std.testing.expect(n > 0);
+        off += @intCast(n);
+    }
+    const resp_len = (@as(usize, resp_prefix[0]) << 8) | @as(usize, resp_prefix[1]);
+    try std.testing.expectEqual(raw_dns.len, resp_len);
+    var resp_data: [12]u8 = undefined;
+    off = 0;
+    while (off < resp_len) {
+        const n = linux.read(cli_fd, resp_data[off..].ptr, resp_len - off);
+        try std.testing.expect(n > 0);
+        off += @intCast(n);
+    }
+    try std.testing.expectEqual(@as(u8, 0x77), resp_data[0]);
+    try std.testing.expect((resp_data[2] & 0x80) != 0);
 }

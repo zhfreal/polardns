@@ -36,8 +36,9 @@ pub fn secsToDateTime(secs: u64) DateTime {
     const m = if (mp < 10) mp + 3 else mp - 9;
     y = if (m <= 2) y + 1 else y;
 
+    const year_clamped: u16 = @intCast(@min(y, @as(u64, std.math.maxInt(u16))));
     return .{
-        .year = @intCast(y),
+        .year = year_clamped,
         .month = @intCast(m),
         .day = @intCast(d),
         .hour = hour,
@@ -47,19 +48,32 @@ pub fn secsToDateTime(secs: u64) DateTime {
 }
 
 fn getNowSecs() u64 {
-    var ts: os_compat.posix.timespec = undefined;
-    _ = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
-    if (ts.sec < 0) return 0;
+    var ts: os_compat.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    const rc = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
+    if (os_compat.posix.errno(rc) != .SUCCESS or ts.sec < 0) return 0;
     return @intCast(ts.sec);
 }
 
 fn getRandomU64() u64 {
     if (prng_opt == null) {
         var seed: u64 = 0;
-        if (os_compat.posix.system.getrandom(std.mem.asBytes(&seed), @sizeOf(u64), 0) != @sizeOf(u64)) {
-            var ts: os_compat.posix.timespec = undefined;
+        const seed_bytes = std.mem.asBytes(&seed);
+        var filled: usize = 0;
+        var tries: usize = 0;
+        while (filled < seed_bytes.len and tries < 8) : (tries += 1) {
+            const rc = os_compat.posix.system.getrandom(seed_bytes.ptr + filled, seed_bytes.len - filled, 0);
+            const err = os_compat.posix.errno(rc);
+            if (err == .SUCCESS and rc > 0) {
+                filled += @intCast(rc);
+            } else if (err != .INTR) {
+                break;
+            }
+        }
+        if (filled < seed_bytes.len) {
+            var ts: os_compat.posix.timespec = .{ .sec = 0, .nsec = 0 };
             _ = os_compat.posix.system.clock_gettime(.REALTIME, &ts);
-            seed = @as(u64, @bitCast(@as(i64, ts.sec))) ^ (@as(u64, @bitCast(@as(i64, ts.nsec))) << 32) ^ 0x9e3779b97f4a7c15;
+            seed ^= @as(u64, @bitCast(@as(i64, ts.sec))) ^ (@as(u64, @bitCast(@as(i64, ts.nsec))) << 32) ^
+                @as(u64, @intFromPtr(&prng_opt)) ^ 0x9e3779b97f4a7c15;
         }
         prng_opt = std.Random.DefaultPrng.init(seed);
     }
@@ -219,4 +233,11 @@ test "request_id uniqueness" {
         const res = try set.getOrPut(id.bytes);
         try std.testing.expect(!res.found_existing);
     }
+}
+
+test "secsToDateTime clamps extreme timestamps without overflow" {
+    const dt = secsToDateTime(std.math.maxInt(u64) / 2);
+    try std.testing.expect(dt.year <= std.math.maxInt(u16));
+    try std.testing.expect(dt.month >= 1 and dt.month <= 12);
+    try std.testing.expect(dt.day >= 1 and dt.day <= 31);
 }

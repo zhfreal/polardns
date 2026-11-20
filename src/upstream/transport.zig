@@ -13,6 +13,8 @@ const quic_client = @import("quic_client.zig");
 const net = utils.net;
 const linux = os_compat.linux;
 
+pub const CancelSignal = udp_mux.CancelSignal;
+
 pub const DEFAULT_DNS_PORT: u16 = 53;
 pub const DEFAULT_DOT_PORT: u16 = 853;
 pub const DEFAULT_DOQ_PORT: u16 = 853;
@@ -178,6 +180,7 @@ pub fn validateUpstreamResponse(query: []const u8, resp: []const u8) bool {
         var r_buf: [256]u8 = undefined;
         const r_info = dns.parser.parseQuestion(resp, &r_buf) orelse return false;
         if (r_info.qtype != q_info.qtype) return false;
+        if (r_info.qclass != q_info.qclass) return false;
         if (!std.ascii.eqlIgnoreCase(r_info.qname, q_info.qname)) return false;
     }
     return true;
@@ -472,16 +475,36 @@ pub fn resolveViaUdp(
     timeout_ms: u64,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
+    return resolveViaUdpCancel(query, addr, mux, mark, timeout_ms, allocator, null);
+}
+
+pub fn resolveViaUdpCancel(
+    query: []const u8,
+    addr: net.IpAddress,
+    mux: ?*udp_mux.UdpMultiplexer,
+    mark: ?u32,
+    timeout_ms: u64,
+    allocator: std.mem.Allocator,
+    cancel: ?CancelSignal,
+) !?[]u8 {
+    if (cancel) |cs| {
+        if (cs.isCancelled()) return error.Cancelled;
+    }
     if (query.len < 2) return null;
 
     if (mux) |m| {
-        return m.sendQuery(addr, query, timeout_ms, allocator);
+        const res = try m.sendQueryCancel(addr, query, timeout_ms, allocator, cancel);
+        if (res) |r| return r;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        return null;
     }
 
     const is_ipv6 = (addr == .ip6);
     const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
 
-    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM, 0);
+    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM | os_compat.posix.SOCK.CLOEXEC, 0);
     if (os_compat.posix.errno(sock_rc) != .SUCCESS) return null;
     const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
     defer _ = os_compat.posix.system.close(fd);
@@ -492,25 +515,32 @@ pub fn resolveViaUdp(
     const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
     if (os_compat.posix.errno(conn_rc) != .SUCCESS) return null;
 
-    const send_rc = os_compat.posix.system.sendto(fd, query.ptr, query.len, 0, null, 0);
-    if (os_compat.posix.errno(send_rc) != .SUCCESS) return null;
-
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+    while (true) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        const send_rc = os_compat.posix.system.sendto(fd, query.ptr, query.len, 0, null, 0);
+        const s_err = os_compat.posix.errno(send_rc);
+        if (s_err == .SUCCESS) break;
+        if (s_err == .INTR) continue;
+        if (s_err == .AGAIN) {
+            switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.OUT, deadline_ms, cancel)) {
+                .ready => continue,
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
+        }
+        return null;
+    }
     var buf: [udp_mux.MAX_UDP_PAYLOAD_SIZE]u8 = undefined;
 
     while (true) {
-        const rem = deadline_ms - timer.nowMs();
-        if (rem <= 0) return null;
-
-        var pfd = [_]os_compat.posix.pollfd{
-            .{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
-        };
-        const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
-            if (err == error.Interrupted) continue;
-            return null;
-        };
-        if (poll_res == 0) return null;
-        if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) return null;
+        switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.IN, deadline_ms, cancel)) {
+            .ready => {},
+            .cancelled => return error.Cancelled,
+            .timed_out_or_failed => return null,
+        }
 
         const recv_rc = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, null, null);
         const r_err = os_compat.posix.errno(recv_rc);
@@ -523,21 +553,83 @@ pub fn resolveViaUdp(
     }
 }
 
-fn pollFdDeadline(fd: os_compat.posix.system.fd_t, events: i16, deadline_ms: i64) bool {
+const PollOutcome = enum {
+    ready,
+    timed_out_or_failed,
+    cancelled,
+};
+
+fn pollFdDeadlineCancel(
+    fd: os_compat.posix.system.fd_t,
+    events: i16,
+    deadline_ms: i64,
+    cancel: ?CancelSignal,
+) PollOutcome {
     while (true) {
-        const rem = deadline_ms - timer.nowMs();
-        if (rem <= 0) return false;
-        var pfd = [_]os_compat.posix.pollfd{
-            .{ .fd = fd, .events = events, .revents = 0 },
-        };
-        const p_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
-            if (err == error.Interrupted) continue;
-            return false;
-        };
-        if (p_res == 0) return false;
-        if (pfd[0].revents & os_compat.posix.POLL.ERR != 0) return false;
-        if ((events & os_compat.posix.POLL.OUT != 0) and (pfd[0].revents & os_compat.posix.POLL.HUP != 0)) return false;
-        return true;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return .cancelled;
+        }
+        const eff_dl = if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms;
+        const rem = eff_dl - timer.nowMs();
+        if (rem <= 0) return .timed_out_or_failed;
+        const wait_ms: i32 = if (cancel != null)
+            @intCast(@min(rem, 150))
+        else
+            @intCast(@min(rem, std.math.maxInt(i32)));
+
+        var pfd0: os_compat.posix.pollfd = undefined;
+        if (cancel) |cs| {
+            if (cs.cancel_fd >= 0) {
+                var pfds = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = events, .revents = 0 },
+                    .{ .fd = cs.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                };
+                const p_res = os_compat.posix.poll(&pfds, wait_ms) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    return .timed_out_or_failed;
+                };
+                if (cs.isCancelled()) return .cancelled;
+                if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                    return .cancelled;
+                }
+                if (p_res == 0) {
+                    if (timer.nowMs() >= eff_dl) return .timed_out_or_failed;
+                    continue;
+                }
+                pfd0 = pfds[0];
+            } else {
+                var pfd = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = events, .revents = 0 },
+                };
+                const p_res = os_compat.posix.poll(&pfd, wait_ms) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    return .timed_out_or_failed;
+                };
+                if (p_res == 0) {
+                    if (timer.nowMs() >= eff_dl) return .timed_out_or_failed;
+                    continue;
+                }
+                pfd0 = pfd[0];
+            }
+        } else {
+            var pfd = [_]os_compat.posix.pollfd{
+                .{ .fd = fd, .events = events, .revents = 0 },
+            };
+            const p_res = os_compat.posix.poll(&pfd, wait_ms) catch |err| {
+                if (err == error.Interrupted) continue;
+                return .timed_out_or_failed;
+            };
+            if (p_res == 0) return .timed_out_or_failed;
+            pfd0 = pfd[0];
+        }
+
+        if (pfd0.revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.NVAL) != 0) return .timed_out_or_failed;
+        if ((pfd0.revents & os_compat.posix.POLL.HUP != 0) and
+            ((events & os_compat.posix.POLL.OUT != 0) or (pfd0.revents & os_compat.posix.POLL.IN == 0)))
+        {
+            return .timed_out_or_failed;
+        }
+        return .ready;
     }
 }
 
@@ -547,10 +639,13 @@ fn exchangeTcpOnConn(
     deadline_ms: i64,
     query: []const u8,
     allocator: std.mem.Allocator,
+    cancel: ?CancelSignal,
 ) !?[]u8 {
     var total_written: usize = 0;
     while (total_written < write_buf.len) {
-        if (!pollFdDeadline(fd, os_compat.posix.POLL.OUT, deadline_ms)) return null;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
         const rc = os_compat.posix.system.sendto(
             fd,
             write_buf[total_written..].ptr,
@@ -560,7 +655,14 @@ fn exchangeTcpOnConn(
             0,
         );
         const err = os_compat.posix.errno(rc);
-        if (err == .AGAIN or err == .INTR) continue;
+        if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.OUT, deadline_ms, cancel)) {
+                .ready => continue,
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
+        }
         if (err != .SUCCESS or rc <= 0) return null;
         total_written += @intCast(rc);
     }
@@ -568,10 +670,19 @@ fn exchangeTcpOnConn(
     var len_buf: [2]u8 = undefined;
     var len_read: usize = 0;
     while (len_read < 2) {
-        if (!pollFdDeadline(fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
         const rc = os_compat.posix.system.recvfrom(fd, len_buf[len_read..].ptr, 2 - len_read, 0, null, null);
         const err = os_compat.posix.errno(rc);
-        if (err == .AGAIN or err == .INTR) continue;
+        if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.IN, deadline_ms, cancel)) {
+                .ready => continue,
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
+        }
         if (err != .SUCCESS or rc <= 0) return null;
         len_read += @intCast(rc);
     }
@@ -585,10 +696,19 @@ fn exchangeTcpOnConn(
 
     var resp_read: usize = 0;
     while (resp_read < resp_len) {
-        if (!pollFdDeadline(fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
         const rc = os_compat.posix.system.recvfrom(fd, resp_buf[resp_read..].ptr, resp_len - resp_read, 0, null, null);
         const err = os_compat.posix.errno(rc);
-        if (err == .AGAIN or err == .INTR) continue;
+        if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.IN, deadline_ms, cancel)) {
+                .ready => continue,
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
+        }
         if (err != .SUCCESS or rc <= 0) return null;
         resp_read += @intCast(rc);
     }
@@ -607,7 +727,7 @@ pub fn resolveViaTcp(
     timeout_ms: u64,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
-    return resolveViaTcpMeasured(query, addr, pool, mark, timeout_ms, allocator, null);
+    return resolveViaTcpMeasuredCancel(query, addr, pool, mark, timeout_ms, allocator, null, null);
 }
 
 pub fn resolveViaTcpMeasured(
@@ -619,9 +739,25 @@ pub fn resolveViaTcpMeasured(
     allocator: std.mem.Allocator,
     out_exchange_rtt_ms: ?*u32,
 ) !?[]u8 {
+    return resolveViaTcpMeasuredCancel(query, addr, pool, mark, timeout_ms, allocator, out_exchange_rtt_ms, null);
+}
+
+pub fn resolveViaTcpMeasuredCancel(
+    query: []const u8,
+    addr: net.IpAddress,
+    pool: ?*connection_pool.ConnectionPool,
+    mark: ?u32,
+    timeout_ms: u64,
+    allocator: std.mem.Allocator,
+    out_exchange_rtt_ms: ?*u32,
+    cancel: ?CancelSignal,
+) !?[]u8 {
+    if (cancel) |cs| {
+        if (cs.isCancelled()) return error.Cancelled;
+    }
     if (query.len < 2 or query.len > 65535) return null;
 
-    var stack_buf: [514]u8 = undefined;
+    var stack_buf: [1280]u8 = undefined;
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |hb| allocator.free(hb);
 
@@ -637,32 +773,95 @@ pub fn resolveViaTcpMeasured(
     @memcpy(write_buf[2..], query);
 
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+    const keepalive = if (pool) |p| p.enable_keepalive else false;
 
     if (pool) |p| {
-        var attempt: usize = 0;
-        while (attempt < 2) : (attempt += 1) {
-            const rem = deadline_ms - timer.nowMs();
-            if (rem <= 0) return null;
+        const rem0 = (if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms) - timer.nowMs();
+        if (rem0 <= 0) return null;
 
-            const conn = p.lease(addr, mark, @intCast(rem)) catch return null;
-            const ex_start = timer.nowMs();
-            const resp = exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator) catch null;
-            if (resp) |r| {
-                if (out_exchange_rtt_ms) |rtt_ptr| {
-                    rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex_start));
+        switch (p.acquireOrReserve(addr, mark) catch return null) {
+            .reused => |conn| {
+                const ex0 = timer.nowMs();
+                const resp = exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator, cancel) catch |err| {
+                    conn.close();
+                    p.releaseSlot(addr, mark);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                };
+                if (resp) |r| {
+                    if (out_exchange_rtt_ms) |rtt_ptr| {
+                        rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex0));
+                    }
+                    p.release(addr, mark, conn);
+                    return r;
                 }
-                p.release(addr, mark, conn);
-                return r;
-            }
-            p.discard(addr, mark, conn);
+                // Stale pooled connection failed; close and retry once on a fresh connection using our reserved slot
+                conn.close();
+                if (cancel) |cs| {
+                    if (cs.isCancelled()) {
+                        p.releaseSlot(addr, mark);
+                        return error.Cancelled;
+                    }
+                }
+                const rem1 = (if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms) - timer.nowMs();
+                if (rem1 <= 0) {
+                    p.releaseSlot(addr, mark);
+                    return null;
+                }
+                const fresh = connection_pool.connectNonBlockingCancel(addr, mark, @intCast(rem1), keepalive, cancel) catch |err| {
+                    p.releaseSlot(addr, mark);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                };
+                const ex1 = timer.nowMs();
+                const retry_resp = exchangeTcpOnConn(fresh.fd, write_buf, deadline_ms, query, allocator, cancel) catch |err| {
+                    p.discard(addr, mark, fresh);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                };
+                if (retry_resp) |r| {
+                    if (out_exchange_rtt_ms) |rtt_ptr| {
+                        rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex1));
+                    }
+                    p.release(addr, mark, fresh);
+                    return r;
+                }
+                p.discard(addr, mark, fresh);
+                return null;
+            },
+            .limit_reached => return null,
+            .create_slot => {
+                const fresh = connection_pool.connectNonBlockingCancel(addr, mark, @intCast(rem0), keepalive, cancel) catch |err| {
+                    p.releaseSlot(addr, mark);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                };
+                const ex1 = timer.nowMs();
+                const resp = exchangeTcpOnConn(fresh.fd, write_buf, deadline_ms, query, allocator, cancel) catch |err| {
+                    p.discard(addr, mark, fresh);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                };
+                if (resp) |r| {
+                    if (out_exchange_rtt_ms) |rtt_ptr| {
+                        rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex1));
+                    }
+                    p.release(addr, mark, fresh);
+                    return r;
+                }
+                p.discard(addr, mark, fresh);
+                return null;
+            },
         }
-        return null;
     }
 
-    const conn = connection_pool.connectNonBlocking(addr, mark, timeout_ms) catch return null;
+    const conn = connection_pool.connectNonBlockingCancel(addr, mark, timeout_ms, false, cancel) catch |err| {
+        if (err == error.Cancelled) return error.Cancelled;
+        return null;
+    };
     defer conn.close();
     const ex_start = timer.nowMs();
-    const resp = try exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator);
+    const resp = try exchangeTcpOnConn(conn.fd, write_buf, deadline_ms, query, allocator, cancel);
     if (resp != null) {
         if (out_exchange_rtt_ms) |rtt_ptr| {
             rtt_ptr.* = @intCast(@max(1, timer.nowMs() - ex_start));
@@ -778,20 +977,6 @@ fn hostMatchesNoProxy(host: []const u8, no_proxy_list: []const u8) bool {
     return false;
 }
 
-fn selectProxyForTarget(is_https: bool, host: []const u8) ?ProxySpec {
-    if (getEnvNonEmpty("NO_PROXY") orelse getEnvNonEmpty("no_proxy")) |np| {
-        if (hostMatchesNoProxy(host, np)) return null;
-    }
-
-    const raw = if (is_https)
-        (getEnvNonEmpty("HTTPS_PROXY") orelse getEnvNonEmpty("https_proxy") orelse getEnvNonEmpty("ALL_PROXY") orelse getEnvNonEmpty("all_proxy"))
-    else
-        (getEnvNonEmpty("HTTP_PROXY") orelse getEnvNonEmpty("http_proxy") orelse getEnvNonEmpty("ALL_PROXY") orelse getEnvNonEmpty("all_proxy"));
-
-    const s = raw orelse return null;
-    return parseProxySpec(s);
-}
-
 fn parseProxySpec(raw: []const u8) ?ProxySpec {
     var kind: ProxyKind = .http_connect;
     var rest = raw;
@@ -865,13 +1050,22 @@ fn resolveConnectIp(host: []const u8, port: u16) ?net.IpAddress {
 const IoStream = struct {
     fd: os_compat.posix.system.fd_t,
     ssl: ?*tls.c.SSL = null,
+    dead_fatal: bool = false,
 
-    fn writeAll(self: *const IoStream, data: []const u8, deadline_ms: i64) bool {
+    fn writeAll(self: *IoStream, data: []const u8, deadline_ms: i64) bool {
+        return self.writeAllCancel(data, deadline_ms, null) catch false;
+    }
+
+    fn writeAllCancel(self: *IoStream, data: []const u8, deadline_ms: i64, cancel: ?CancelSignal) !bool {
         var off: usize = 0;
         while (off < data.len) {
+            if (cancel) |cs| {
+                if (cs.isCancelled()) return error.Cancelled;
+            }
             if (build_options.enable_tls and self.ssl != null) {
                 const ssl = self.ssl.?;
                 const chunk: c_int = @intCast(@min(data.len - off, 16384));
+                tls.c.ERR_clear_error();
                 const ret = tls.c.SSL_write(ssl, data[off..].ptr, chunk);
                 if (ret > 0) {
                     off += @intCast(ret);
@@ -879,16 +1073,30 @@ const IoStream = struct {
                     const err = tls.c.SSL_get_error(ssl, ret);
                     if (err == tls.c.SSL_ERROR_WANT_WRITE or err == tls.c.SSL_ERROR_WANT_READ) {
                         const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                        if (!pollFdDeadline(self.fd, ev, deadline_ms)) return false;
+                        switch (pollFdDeadlineCancel(self.fd, ev, deadline_ms, cancel)) {
+                            .ready => {},
+                            .cancelled => return error.Cancelled,
+                            .timed_out_or_failed => return false,
+                        }
                     } else {
+                        if (err == tls.c.SSL_ERROR_SSL or err == tls.c.SSL_ERROR_SYSCALL or err == tls.c.SSL_ERROR_ZERO_RETURN) {
+                            self.dead_fatal = true;
+                        }
+                        tls.c.ERR_clear_error();
                         return false;
                     }
                 }
             } else {
-                if (!pollFdDeadline(self.fd, os_compat.posix.POLL.OUT, deadline_ms)) return false;
                 const rc = os_compat.posix.system.sendto(self.fd, data[off..].ptr, data.len - off, linux.MSG.NOSIGNAL, null, 0);
                 const err = os_compat.posix.errno(rc);
-                if (err == .AGAIN or err == .INTR) continue;
+                if (err == .INTR) continue;
+                if (err == .AGAIN) {
+                    switch (pollFdDeadlineCancel(self.fd, os_compat.posix.POLL.OUT, deadline_ms, cancel)) {
+                        .ready => continue,
+                        .cancelled => return error.Cancelled,
+                        .timed_out_or_failed => return false,
+                    }
+                }
                 if (err != .SUCCESS or rc <= 0) return false;
                 off += @intCast(rc);
             }
@@ -896,35 +1104,63 @@ const IoStream = struct {
         return true;
     }
 
-    fn readSome(self: *const IoStream, buf: []u8, deadline_ms: i64) ?usize {
+    fn readSome(self: *IoStream, buf: []u8, deadline_ms: i64) ?usize {
+        return self.readSomeCancel(buf, deadline_ms, null) catch null;
+    }
+
+    fn readSomeCancel(self: *IoStream, buf: []u8, deadline_ms: i64, cancel: ?CancelSignal) !?usize {
         while (true) {
+            if (cancel) |cs| {
+                if (cs.isCancelled()) return error.Cancelled;
+            }
             if (build_options.enable_tls and self.ssl != null) {
                 const ssl = self.ssl.?;
+                tls.c.ERR_clear_error();
                 const r = tls.c.SSL_read(ssl, buf.ptr, @intCast(buf.len));
                 if (r > 0) return @intCast(r);
                 const err = tls.c.SSL_get_error(ssl, r);
-                if (err == tls.c.SSL_ERROR_ZERO_RETURN) return 0;
+                if (err == tls.c.SSL_ERROR_ZERO_RETURN) {
+                    self.dead_fatal = true;
+                    return 0;
+                }
                 if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
                     const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                    if (!pollFdDeadline(self.fd, ev, deadline_ms)) return null;
-                    continue;
+                    switch (pollFdDeadlineCancel(self.fd, ev, deadline_ms, cancel)) {
+                        .ready => continue,
+                        .cancelled => return error.Cancelled,
+                        .timed_out_or_failed => return null,
+                    }
                 }
+                if (err == tls.c.SSL_ERROR_SSL or err == tls.c.SSL_ERROR_SYSCALL) {
+                    self.dead_fatal = true;
+                }
+                tls.c.ERR_clear_error();
                 return null;
             } else {
-                if (!pollFdDeadline(self.fd, os_compat.posix.POLL.IN, deadline_ms)) return null;
                 const rc = os_compat.posix.system.recvfrom(self.fd, buf.ptr, buf.len, 0, null, null);
                 const err = os_compat.posix.errno(rc);
-                if (err == .AGAIN or err == .INTR) continue;
+                if (err == .INTR) continue;
+                if (err == .AGAIN) {
+                    switch (pollFdDeadlineCancel(self.fd, os_compat.posix.POLL.IN, deadline_ms, cancel)) {
+                        .ready => continue,
+                        .cancelled => return error.Cancelled,
+                        .timed_out_or_failed => return null,
+                    }
+                }
                 if (err != .SUCCESS) return null;
                 return @intCast(rc);
             }
         }
     }
 
-    fn readExact(self: *const IoStream, buf: []u8, deadline_ms: i64) bool {
+    fn readExact(self: *IoStream, buf: []u8, deadline_ms: i64) bool {
+        return self.readExactCancel(buf, deadline_ms, null) catch false;
+    }
+
+    fn readExactCancel(self: *IoStream, buf: []u8, deadline_ms: i64, cancel: ?CancelSignal) !bool {
         var off: usize = 0;
         while (off < buf.len) {
-            const n = self.readSome(buf[off..], deadline_ms) orelse return false;
+            const n = (try self.readSomeCancel(buf[off..], deadline_ms, cancel)) orelse return false;
             if (n == 0) return false;
             off += n;
         }
@@ -937,15 +1173,16 @@ const IoStream = struct {
         };
         const res = os_compat.posix.poll(&pfd, 0) catch return true;
         if (res > 0) {
-            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) return true;
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) return true;
             if (pfd[0].revents & os_compat.posix.POLL.IN != 0) {
                 var peek_b: [1]u8 = undefined;
                 const rc = os_compat.posix.system.recv(self.fd, &peek_b, 1, os_compat.posix.MSG.PEEK | os_compat.posix.MSG.DONTWAIT);
                 const err = os_compat.posix.errno(rc);
-                if (err == .AGAIN) return false;
+                if (err == .AGAIN or err == .INTR) return false;
                 if (err != .SUCCESS or rc == 0) return true;
-                // On HTTP/1.1, stray unread bytes on an idle connection indicate desync/pipelined junk
-                if (!is_h2 and rc > 0) return true;
+                // On plaintext HTTP/1.1, stray unread bytes on an idle connection indicate desync/pipelined junk.
+                // Over TLS, rc > 0 may be TLS 1.3 NewSessionTicket or post-handshake control records.
+                if (!is_h2 and self.ssl == null and rc > 0) return true;
             }
         }
         return false;
@@ -961,7 +1198,13 @@ fn isHttpStatus200(status_line: []const u8) bool {
     return after.len == 3 or after[3] == ' ';
 }
 
-fn tunnelHttpConnect(io: *const IoStream, spec: ProxySpec, target_authority: []const u8, deadline_ms: i64) bool {
+fn tunnelHttpConnect(io: *IoStream, spec: ProxySpec, target_host: []const u8, target_port: u16, deadline_ms: i64, cancel: ?CancelSignal) !bool {
+    var target_buf: [320]u8 = undefined;
+    const target_authority = if (std.mem.indexOfScalar(u8, target_host, ':') != null and !std.mem.startsWith(u8, target_host, "["))
+        std.fmt.bufPrint(&target_buf, "[{s}]:{d}", .{ target_host, target_port }) catch return false
+    else
+        std.fmt.bufPrint(&target_buf, "{s}:{d}", .{ target_host, target_port }) catch return false;
+
     var req_buf: [1024]u8 = undefined;
     var len: usize = 0;
     const head = std.fmt.bufPrint(&req_buf, "CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n", .{ target_authority, target_authority }) catch return false;
@@ -980,12 +1223,12 @@ fn tunnelHttpConnect(io: *const IoStream, spec: ProxySpec, target_authority: []c
     @memcpy(req_buf[len .. len + 2], "\r\n");
     len += 2;
 
-    if (!io.writeAll(req_buf[0..len], deadline_ms)) return false;
+    if (!(try io.writeAllCancel(req_buf[0..len], deadline_ms, cancel))) return false;
 
     var resp_buf: [2048]u8 = undefined;
     var rlen: usize = 0;
     while (rlen < resp_buf.len) {
-        const n = io.readSome(resp_buf[rlen..], deadline_ms) orelse return false;
+        const n = (try io.readSomeCancel(resp_buf[rlen..], deadline_ms, cancel)) orelse return false;
         if (n == 0) return false;
         rlen += n;
         if (std.mem.indexOf(u8, resp_buf[0..rlen], "\r\n\r\n")) |_| {
@@ -998,20 +1241,21 @@ fn tunnelHttpConnect(io: *const IoStream, spec: ProxySpec, target_authority: []c
 }
 
 fn tunnelSocks5(
-    io: *const IoStream,
+    io: *IoStream,
     spec: ProxySpec,
     target_host: []const u8,
     target_port: u16,
     resolved_ip: ?net.IpAddress,
     deadline_ms: i64,
-) bool {
+    cancel: ?CancelSignal,
+) !bool {
     const has_auth = (spec.user != null);
     var greet: [4]u8 = .{ 0x05, if (has_auth) 2 else 1, 0x00, 0x02 };
     const greet_len: usize = if (has_auth) 4 else 3;
-    if (!io.writeAll(greet[0..greet_len], deadline_ms)) return false;
+    if (!(try io.writeAllCancel(greet[0..greet_len], deadline_ms, cancel))) return false;
 
     var g_resp: [2]u8 = undefined;
-    if (!io.readExact(&g_resp, deadline_ms)) return false;
+    if (!(try io.readExactCancel(&g_resp, deadline_ms, cancel))) return false;
     if (g_resp[0] != 0x05) return false;
 
     if (g_resp[1] == 0x02) {
@@ -1025,9 +1269,9 @@ fn tunnelSocks5(
         @memcpy(auth_buf[2 .. 2 + u.len], u);
         auth_buf[2 + u.len] = @intCast(p.len);
         @memcpy(auth_buf[3 + u.len .. 3 + u.len + p.len], p);
-        if (!io.writeAll(auth_buf[0 .. 3 + u.len + p.len], deadline_ms)) return false;
+        if (!(try io.writeAllCancel(auth_buf[0 .. 3 + u.len + p.len], deadline_ms, cancel))) return false;
         var auth_resp: [2]u8 = undefined;
-        if (!io.readExact(&auth_resp, deadline_ms)) return false;
+        if (!(try io.readExactCancel(&auth_resp, deadline_ms, cancel))) return false;
         if (auth_resp[1] != 0x00) return false;
     } else if (g_resp[1] != 0x00) {
         return false;
@@ -1076,28 +1320,28 @@ fn tunnelSocks5(
     req_buf[idx] = @truncate(target_port >> 8);
     req_buf[idx + 1] = @truncate(target_port & 0xFF);
     idx += 2;
-    if (!io.writeAll(req_buf[0..idx], deadline_ms)) return false;
+    if (!(try io.writeAllCancel(req_buf[0..idx], deadline_ms, cancel))) return false;
 
     var rep_head: [4]u8 = undefined;
-    if (!io.readExact(&rep_head, deadline_ms)) return false;
+    if (!(try io.readExactCancel(&rep_head, deadline_ms, cancel))) return false;
     if (rep_head[0] != 0x05 or rep_head[1] != 0x00) return false;
 
     var discard: [258]u8 = undefined;
     switch (rep_head[3]) {
-        0x01 => if (!io.readExact(discard[0..6], deadline_ms)) return false,
-        0x04 => if (!io.readExact(discard[0..18], deadline_ms)) return false,
+        0x01 => if (!(try io.readExactCancel(discard[0..6], deadline_ms, cancel))) return false,
+        0x04 => if (!(try io.readExactCancel(discard[0..18], deadline_ms, cancel))) return false,
         0x03 => {
             var dlen: [1]u8 = undefined;
-            if (!io.readExact(&dlen, deadline_ms)) return false;
+            if (!(try io.readExactCancel(&dlen, deadline_ms, cancel))) return false;
             const rem_len = @as(usize, dlen[0]) + 2;
-            if (!io.readExact(discard[0..rem_len], deadline_ms)) return false;
+            if (!(try io.readExactCancel(discard[0..rem_len], deadline_ms, cancel))) return false;
         },
         else => return false,
     }
     return true;
 }
 
-fn sendH2Frame(io: *const IoStream, frame_type: u8, flags: u8, stream_id: u31, payload: []const u8, deadline_ms: i64) bool {
+fn sendH2Frame(io: *IoStream, frame_type: u8, flags: u8, stream_id: u31, payload: []const u8, deadline_ms: i64, cancel: ?CancelSignal) !bool {
     var hdr: [9]u8 = undefined;
     hdr[0] = @truncate(payload.len >> 16);
     hdr[1] = @truncate(payload.len >> 8);
@@ -1109,42 +1353,100 @@ fn sendH2Frame(io: *const IoStream, frame_type: u8, flags: u8, stream_id: u31, p
     hdr[6] = @truncate(sid >> 16);
     hdr[7] = @truncate(sid >> 8);
     hdr[8] = @truncate(sid);
-    if (!io.writeAll(&hdr, deadline_ms)) return false;
+    if (!(try io.writeAllCancel(&hdr, deadline_ms, cancel))) return false;
     if (payload.len > 0) {
-        if (!io.writeAll(payload, deadline_ms)) return false;
+        if (!(try io.writeAllCancel(payload, deadline_ms, cancel))) return false;
     }
     return true;
 }
 
-fn readH2Frame(
-    io: *const IoStream,
+fn readH2FrameSlice(
+    io: *IoStream,
     allocator: std.mem.Allocator,
     deadline_ms: i64,
-    out_buf: *std.ArrayList(u8),
-) !?struct { frame_type: u8, flags: u8, stream_id: u31, payload_len: usize } {
+    cancel: ?CancelSignal,
+    stack_buf: *[4096]u8,
+    heap_buf: *std.ArrayList(u8),
+) !?struct { frame_type: u8, flags: u8, stream_id: u31, payload: []const u8 } {
     var hdr: [9]u8 = undefined;
-    if (!io.readExact(&hdr, deadline_ms)) return null;
+    if (!(try io.readExactCancel(&hdr, deadline_ms, cancel))) return null;
     const plen: usize = (@as(usize, hdr[0]) << 16) | (@as(usize, hdr[1]) << 8) | hdr[2];
     if (plen > 1024 * 1024) return error.FrameTooLarge;
-    out_buf.clearRetainingCapacity();
-    if (plen > 0) {
-        try out_buf.resize(allocator, plen);
-        if (!io.readExact(out_buf.items[0..plen], deadline_ms)) return null;
-    }
+
+    const payload: []const u8 = if (plen == 0)
+        &.{}
+    else if (plen <= stack_buf.len) blk: {
+        if (!(try io.readExactCancel(stack_buf[0..plen], deadline_ms, cancel))) return null;
+        break :blk stack_buf[0..plen];
+    } else blk: {
+        heap_buf.clearRetainingCapacity();
+        try heap_buf.resize(allocator, plen);
+        if (!(try io.readExactCancel(heap_buf.items[0..plen], deadline_ms, cancel))) return null;
+        break :blk heap_buf.items[0..plen];
+    };
+
     const sid: u31 = @intCast(((@as(u32, hdr[5] & 0x7F) << 24) | (@as(u32, hdr[6]) << 16) | (@as(u32, hdr[7]) << 8) | hdr[8]));
     return .{
         .frame_type = hdr[3],
         .flags = hdr[4],
         .stream_id = sid,
-        .payload_len = plen,
+        .payload = payload,
     };
+}
+
+fn hpackSkipString(data: []const u8) !usize {
+    if (data.len == 0) return error.UnexpectedEof;
+    const len_res = try quic_client.decodePrefixInt(data, 7);
+    if (len_res.val > data.len - len_res.len) return error.UnexpectedEof;
+    return len_res.len + len_res.val;
+}
+
+const tls_server_huff = @import("../listener/tls_server.zig");
+
+fn hpackStringMeasure(data: []const u8) !struct { dec_len: usize, wire_len: usize } {
+    if (data.len == 0) return error.UnexpectedEof;
+    const is_huff = (data[0] & 0x80) != 0;
+    const len_res = try quic_client.decodePrefixInt(data, 7);
+    if (len_res.val > data.len - len_res.len) return error.UnexpectedEof;
+    const raw = data[len_res.len .. len_res.len + len_res.val];
+    if (!is_huff) {
+        return .{ .dec_len = raw.len, .wire_len = len_res.len + len_res.val };
+    }
+    var pos: usize = 0;
+    var curr: usize = 0;
+    var bits_in_partial: usize = 0;
+    var partial_all_ones = true;
+    const tree = &tls_server_huff.HUFFMAN_TREE;
+    for (raw) |b| {
+        var bit_idx: u5 = 8;
+        while (bit_idx > 0) {
+            bit_idx -= 1;
+            const bit = (b >> @as(u3, @intCast(bit_idx))) & 1;
+            curr = if (bit == 0) tree[curr].left else tree[curr].right;
+            if (curr == 0) return error.InvalidHuffman;
+            bits_in_partial += 1;
+            if (bit == 0) partial_all_ones = false;
+            if (tree[curr].sym != null) {
+                pos += 1;
+                curr = 0;
+                bits_in_partial = 0;
+                partial_all_ones = true;
+            } else if (bits_in_partial >= 30 and partial_all_ones) {
+                return error.InvalidHuffman;
+            }
+        }
+    }
+    if (curr != 0) {
+        if (!partial_all_ones or bits_in_partial > 7) return error.InvalidHuffman;
+    }
+    return .{ .dec_len = pos, .wire_len = len_res.len + len_res.val };
 }
 
 fn hpackDecodeString(data: []const u8, out: []u8) !struct { str: []const u8, len: usize } {
     if (data.len == 0) return error.UnexpectedEof;
     const is_huff = (data[0] & 0x80) != 0;
     const len_res = try quic_client.decodePrefixInt(data, 7);
-    if (data.len < len_res.len + len_res.val) return error.UnexpectedEof;
+    if (len_res.val > data.len - len_res.len) return error.UnexpectedEof;
     const raw = data[len_res.len .. len_res.len + len_res.val];
     if (is_huff) {
         const dec = try quic_client.decodeHuffmanBuf(raw, out);
@@ -1155,7 +1457,90 @@ fn hpackDecodeString(data: []const u8, out: []u8) !struct { str: []const u8, len
     return .{ .str = out[0..raw.len], .len = len_res.len + len_res.val };
 }
 
-fn verifyH2HeadersBlock(block: []const u8) bool {
+const HpackNameKind = enum(u8) {
+    other,
+    status,
+    content_type,
+};
+
+const HpackValKind = enum(u8) {
+    other,
+    status_200,
+    status_other,
+    ct_valid,
+    ct_invalid,
+};
+
+const HpackDynTable = struct {
+    const MAX_SLOTS: usize = 64;
+    const Entry = struct {
+        name_kind: HpackNameKind = .other,
+        val_kind: HpackValKind = .other,
+        name_len: u16 = 0,
+        entry_size: u16 = 32,
+    };
+
+    entries: [MAX_SLOTS]Entry = undefined,
+    len: usize = 0,
+    cur_bytes: usize = 0,
+    max_bytes: usize = 4096,
+
+    fn setMaxSize(self: *HpackDynTable, new_max: usize) void {
+        self.max_bytes = new_max;
+        self.evictOverflow();
+    }
+
+    fn evictOverflow(self: *HpackDynTable) void {
+        while (self.len > 0 and self.cur_bytes > self.max_bytes) {
+            self.len -= 1;
+            self.cur_bytes -= self.entries[self.len].entry_size;
+        }
+    }
+
+    fn insert(self: *HpackDynTable, name_kind: HpackNameKind, name_len: usize, val_kind: HpackValKind, val_len: usize) void {
+        const entry_size = name_len +| val_len +| 32;
+        if (entry_size > self.max_bytes) {
+            self.len = 0;
+            self.cur_bytes = 0;
+            return;
+        }
+        while (self.len > 0 and self.cur_bytes + entry_size > self.max_bytes) {
+            self.len -= 1;
+            self.cur_bytes -= self.entries[self.len].entry_size;
+        }
+        if (self.len == MAX_SLOTS) {
+            self.len -= 1;
+            self.cur_bytes -= self.entries[self.len].entry_size;
+        }
+        var i = self.len;
+        while (i > 0) : (i -= 1) {
+            self.entries[i] = self.entries[i - 1];
+        }
+        self.entries[0] = .{
+            .name_kind = name_kind,
+            .val_kind = val_kind,
+            .name_len = @intCast(@min(name_len, std.math.maxInt(u16))),
+            .entry_size = @intCast(entry_size),
+        };
+        self.len += 1;
+        self.cur_bytes += entry_size;
+    }
+
+    fn get(self: *const HpackDynTable, dyn_idx: usize) ?Entry {
+        if (dyn_idx >= self.len) return null;
+        return self.entries[dyn_idx];
+    }
+};
+
+fn staticHpackNameLen(idx: usize) usize {
+    return switch (idx) {
+        8...14 => 7, // ":status"
+        31 => 12, // "content-type"
+        else => 0,
+    };
+}
+
+fn verifyH2HeadersBlockWithDyn(block: []const u8, dyn: *HpackDynTable) bool {
     var idx: usize = 0;
     var saw_status = false;
     var status_200 = false;
@@ -1170,48 +1555,113 @@ fn verifyH2HeadersBlock(block: []const u8) bool {
             // Indexed Header Field
             const res = quic_client.decodePrefixInt(block[idx..], 7) catch return false;
             idx += res.len;
+            if (res.val == 0) return false;
             if (res.val == 8) {
                 saw_status = true;
                 status_200 = true;
             } else if (res.val >= 9 and res.val <= 14) {
                 saw_status = true;
                 status_200 = false;
+            } else if (res.val == 31) {
+                ct_valid = quic_client.isValidDnsContentType("");
+            } else if (res.val >= 62) {
+                const dyn_entry = dyn.get(@intCast(res.val - 62)) orelse return false;
+                switch (dyn_entry.val_kind) {
+                    .status_200 => {
+                        saw_status = true;
+                        status_200 = true;
+                    },
+                    .status_other => {
+                        saw_status = true;
+                        status_200 = false;
+                    },
+                    .ct_valid => ct_valid = true,
+                    .ct_invalid => ct_valid = false,
+                    .other => {},
+                }
             }
         } else if ((b & 0xC0) == 0x40 or (b & 0xF0) == 0x00 or (b & 0xF0) == 0x10) {
-            const pbits: u4 = if ((b & 0xC0) == 0x40) 6 else 4;
+            const is_inc = (b & 0xC0) == 0x40;
+            const pbits: u4 = if (is_inc) 6 else 4;
             const nres = quic_client.decodePrefixInt(block[idx..], pbits) catch return false;
             idx += nres.len;
 
-            var name_str: []const u8 = "";
+            var name_kind: HpackNameKind = .other;
+            var name_dec_len: usize = 0;
+
             if (nres.val == 0) {
-                const ns = hpackDecodeString(block[idx..], &name_buf) catch return false;
-                idx += ns.len;
-                name_str = ns.str;
+                if (hpackDecodeString(block[idx..], &name_buf)) |ns| {
+                    idx += ns.len;
+                    name_dec_len = ns.str.len;
+                    if (std.ascii.eqlIgnoreCase(ns.str, ":status")) {
+                        name_kind = .status;
+                    } else if (std.ascii.eqlIgnoreCase(ns.str, "content-type")) {
+                        name_kind = .content_type;
+                    }
+                } else |err| {
+                    if (err == error.BufferTooSmall) {
+                        const m = hpackStringMeasure(block[idx..]) catch return false;
+                        idx += m.wire_len;
+                        name_dec_len = m.dec_len;
+                    } else {
+                        return false;
+                    }
+                }
             } else if (nres.val >= 8 and nres.val <= 14) {
-                name_str = ":status";
+                name_kind = .status;
+                name_dec_len = 7;
             } else if (nres.val == 31) {
-                name_str = "content-type";
+                name_kind = .content_type;
+                name_dec_len = 12;
+            } else if (nres.val < 62) {
+                name_dec_len = staticHpackNameLen(@intCast(nres.val));
+            } else {
+                const dyn_entry = dyn.get(@intCast(nres.val - 62)) orelse return false;
+                name_kind = dyn_entry.name_kind;
+                name_dec_len = dyn_entry.name_len;
             }
 
-            const vs = hpackDecodeString(block[idx..], &val_buf) catch return false;
-            idx += vs.len;
+            if (name_kind != .other) {
+                const vs = hpackDecodeString(block[idx..], &val_buf) catch return false;
+                idx += vs.len;
 
-            if (std.ascii.eqlIgnoreCase(name_str, ":status")) {
-                saw_status = true;
-                status_200 = std.mem.eql(u8, vs.str, "200");
-            } else if (std.ascii.eqlIgnoreCase(name_str, "content-type")) {
-                ct_valid = quic_client.isValidDnsContentType(vs.str);
+                var val_kind: HpackValKind = .other;
+                if (name_kind == .status) {
+                    saw_status = true;
+                    status_200 = std.mem.eql(u8, vs.str, "200");
+                    val_kind = if (status_200) .status_200 else .status_other;
+                } else {
+                    ct_valid = quic_client.isValidDnsContentType(vs.str);
+                    val_kind = if (ct_valid) .ct_valid else .ct_invalid;
+                }
+                if (is_inc) {
+                    dyn.insert(name_kind, name_dec_len, val_kind, vs.str.len);
+                }
+            } else if (is_inc) {
+                const m = hpackStringMeasure(block[idx..]) catch return false;
+                idx += m.wire_len;
+                dyn.insert(.other, name_dec_len, .other, m.dec_len);
+            } else {
+                const skipped = hpackSkipString(block[idx..]) catch return false;
+                idx += skipped;
             }
         } else if ((b & 0xE0) == 0x20) {
             // Dynamic Table Size Update
             const sres = quic_client.decodePrefixInt(block[idx..], 5) catch return false;
             idx += sres.len;
+            if (sres.val > 4096) return false;
+            dyn.setMaxSize(@intCast(sres.val));
         } else {
             return false;
         }
     }
 
     return saw_status and status_200 and ct_valid;
+}
+
+fn verifyH2HeadersBlock(block: []const u8) bool {
+    var dyn: HpackDynTable = .{};
+    return verifyH2HeadersBlockWithDyn(block, &dyn);
 }
 
 fn encodeH2RequestHeaders(
@@ -1222,6 +1672,7 @@ fn encodeH2RequestHeaders(
     body_len: usize,
     user_agent: ?[]const u8,
 ) ![]const u8 {
+    if (buf.len < 3) return error.BufferTooSmall;
     var pos: usize = 0;
     // :method POST (static 3 -> 0x83)
     buf[pos] = 0x83;
@@ -1242,6 +1693,7 @@ fn encodeH2RequestHeaders(
         pos += path.len;
     }
     // :authority (name idx 1)
+    if (pos >= buf.len) return error.BufferTooSmall;
     buf[pos] = 0x01;
     pos += 1;
     pos += try quic_client.encodePrefixInt(authority.len, 7, 0x00, buf[pos..]);
@@ -1295,12 +1747,21 @@ const DohConn = struct {
     last_used_ms: i64 = 0,
     keep_alive_ok: bool = true,
     dead: bool = false,
+    hpack_dyn: HpackDynTable = .{},
+    last_cached_session: ?*tls.c.SSL_SESSION = null,
 
     fn close(self: *DohConn) void {
         if (build_options.enable_tls) {
+            if (self.last_cached_session) |sess| {
+                tls.c.SSL_SESSION_free(sess);
+                self.last_cached_session = null;
+            }
             if (self.io.ssl) |ssl| {
-                _ = tls.c.SSL_shutdown(ssl);
+                if (!self.io.dead_fatal) {
+                    _ = tls.c.SSL_shutdown(ssl);
+                }
                 tls.c.SSL_free(ssl);
+                tls.c.ERR_clear_error();
                 self.io.ssl = null;
             }
         }
@@ -1315,10 +1776,11 @@ const DohConn = struct {
         query: []const u8,
         opts: UpstreamOptions,
         deadline_ms: i64,
+        cancel: ?CancelSignal,
     ) !?[]u8 {
         if (!self.h2_initialized) {
             const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-            if (!self.io.writeAll(preface, deadline_ms)) {
+            if (!(try self.io.writeAllCancel(preface, deadline_ms, cancel))) {
                 self.dead = true;
                 return null;
             }
@@ -1328,7 +1790,7 @@ const DohConn = struct {
                 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF,
             };
-            if (!sendH2Frame(&self.io, 0x04, 0x00, 0, &settings, deadline_ms)) {
+            if (!(try sendH2Frame(&self.io, 0x04, 0x00, 0, &settings, deadline_ms, cancel))) {
                 self.dead = true;
                 return null;
             }
@@ -1344,46 +1806,72 @@ const DohConn = struct {
 
         var hdr_buf: [2048]u8 = undefined;
         const hpack_headers = encodeH2RequestHeaders(&hdr_buf, url.is_https, url.authority(), url.path, query.len, opts.user_agent) catch return null;
-        if (!sendH2Frame(&self.io, 0x01, 0x04, stream_id, hpack_headers, deadline_ms)) {
+        if (!(try sendH2Frame(&self.io, 0x01, 0x04, stream_id, hpack_headers, deadline_ms, cancel))) {
             self.dead = true;
             return null;
         }
-        if (!sendH2Frame(&self.io, 0x00, 0x01, stream_id, query, deadline_ms)) {
-            self.dead = true;
-            return null;
+        var data_off: usize = 0;
+        while (true) {
+            const chunk_len = @min(query.len - data_off, 16384);
+            const is_last = (data_off + chunk_len >= query.len);
+            const data_flags: u8 = if (is_last) 0x01 else 0x00;
+            if (!(try sendH2Frame(&self.io, 0x00, data_flags, stream_id, query[data_off .. data_off + chunk_len], deadline_ms, cancel))) {
+                self.dead = true;
+                return null;
+            }
+            data_off += chunk_len;
+            if (is_last) break;
         }
 
-        var frame_buf: std.ArrayList(u8) = .empty;
-        defer frame_buf.deinit(allocator);
-        var header_accum: std.ArrayList(u8) = .empty;
-        defer header_accum.deinit(allocator);
-        var body_accum: std.ArrayList(u8) = .empty;
-        defer body_accum.deinit(allocator);
+        var frame_stack: [4096]u8 = undefined;
+        var frame_heap: std.ArrayList(u8) = .empty;
+        defer frame_heap.deinit(allocator);
+
+        var hdr_stack: [1024]u8 = undefined;
+        var hdr_stack_len: usize = 0;
+        var hdr_heap: std.ArrayList(u8) = .empty;
+        defer hdr_heap.deinit(allocator);
+        var hdr_using_heap = false;
+
+        var body_stack: [4096]u8 = undefined;
+        var body_stack_len: usize = 0;
+        var body_heap: std.ArrayList(u8) = .empty;
+        defer body_heap.deinit(allocator);
+        var body_using_heap = false;
 
         var waiting_continuation = false;
+        var ignore_continuation = false;
+        var end_stream_received = false;
         var headers_ok = false;
         var headers_checked = false;
         var stream_consumed: u32 = 0;
 
         while (true) {
-            const frame = (readH2Frame(&self.io, allocator, deadline_ms, &frame_buf) catch {
+            const frame = (readH2FrameSlice(&self.io, allocator, deadline_ms, cancel, &frame_stack, &frame_heap) catch |err| {
                 self.dead = true;
+                if (err == error.Cancelled) return error.Cancelled;
                 return null;
             }) orelse {
                 self.dead = true;
                 return null;
             };
-            const payload = frame_buf.items[0..frame.payload_len];
+            const payload = frame.payload;
 
             switch (frame.frame_type) {
                 0x04 => { // SETTINGS
                     if ((frame.flags & 0x01) == 0) {
-                        _ = sendH2Frame(&self.io, 0x04, 0x01, 0, &.{}, deadline_ms);
+                        if (!(try sendH2Frame(&self.io, 0x04, 0x01, 0, &.{}, deadline_ms, cancel))) {
+                            self.dead = true;
+                            return null;
+                        }
                     }
                 },
                 0x06 => { // PING
                     if ((frame.flags & 0x01) == 0 and payload.len == 8) {
-                        _ = sendH2Frame(&self.io, 0x06, 0x01, 0, payload, deadline_ms);
+                        if (!(try sendH2Frame(&self.io, 0x06, 0x01, 0, payload, deadline_ms, cancel))) {
+                            self.dead = true;
+                            return null;
+                        }
                     }
                 },
                 0x07 => { // GOAWAY
@@ -1402,6 +1890,20 @@ const DohConn = struct {
                 },
                 0x01 => { // HEADERS
                     if (frame.stream_id != stream_id) continue;
+                    const end_headers = (frame.flags & 0x04) != 0;
+                    const end_stream = (frame.flags & 0x01) != 0;
+                    if (end_stream) end_stream_received = true;
+
+                    if (headers_checked) {
+                        if (!end_headers) {
+                            waiting_continuation = true;
+                            ignore_continuation = true;
+                        } else if (end_stream_received) {
+                            break;
+                        }
+                        continue;
+                    }
+
                     var slice = payload;
                     var pad_len: usize = 0;
                     if ((frame.flags & 0x08) != 0) {
@@ -1415,38 +1917,76 @@ const DohConn = struct {
                     }
                     if (pad_len > slice.len) return null;
                     slice = slice[0 .. slice.len - pad_len];
-                    if (header_accum.items.len + slice.len > 16384) return null;
-                    try header_accum.appendSlice(allocator, slice);
-                    if ((frame.flags & 0x04) != 0) {
-                        headers_ok = verifyH2HeadersBlock(header_accum.items);
+
+                    const cur_hdr_len = if (hdr_using_heap) hdr_heap.items.len else hdr_stack_len;
+                    if (cur_hdr_len + slice.len > 16384) return null;
+                    if (!hdr_using_heap and hdr_stack_len + slice.len <= hdr_stack.len) {
+                        @memcpy(hdr_stack[hdr_stack_len .. hdr_stack_len + slice.len], slice);
+                        hdr_stack_len += slice.len;
+                    } else {
+                        if (!hdr_using_heap) {
+                            try hdr_heap.appendSlice(allocator, hdr_stack[0..hdr_stack_len]);
+                            hdr_using_heap = true;
+                        }
+                        try hdr_heap.appendSlice(allocator, slice);
+                    }
+
+                    if (end_headers) {
+                        const hdr_block = if (hdr_using_heap) hdr_heap.items else hdr_stack[0..hdr_stack_len];
+                        headers_ok = verifyH2HeadersBlockWithDyn(hdr_block, &self.hpack_dyn);
                         headers_checked = true;
-                        header_accum.clearRetainingCapacity();
+                        hdr_stack_len = 0;
+                        hdr_heap.clearRetainingCapacity();
+                        hdr_using_heap = false;
                         if (!headers_ok) return null;
+                        if (end_stream_received) break;
                     } else {
                         waiting_continuation = true;
                     }
-                    if ((frame.flags & 0x01) != 0) break;
                 },
                 0x09 => { // CONTINUATION
                     if (frame.stream_id != stream_id or !waiting_continuation) continue;
-                    if (header_accum.items.len + payload.len > 16384) return null;
-                    try header_accum.appendSlice(allocator, payload);
-                    if ((frame.flags & 0x04) != 0) {
+                    const end_headers = (frame.flags & 0x04) != 0;
+                    if (ignore_continuation) {
+                        if (end_headers) {
+                            waiting_continuation = false;
+                            ignore_continuation = false;
+                            if (end_stream_received) break;
+                        }
+                        continue;
+                    }
+                    const cur_hdr_len = if (hdr_using_heap) hdr_heap.items.len else hdr_stack_len;
+                    if (cur_hdr_len + payload.len > 16384) return null;
+                    if (!hdr_using_heap and hdr_stack_len + payload.len <= hdr_stack.len) {
+                        @memcpy(hdr_stack[hdr_stack_len .. hdr_stack_len + payload.len], payload);
+                        hdr_stack_len += payload.len;
+                    } else {
+                        if (!hdr_using_heap) {
+                            try hdr_heap.appendSlice(allocator, hdr_stack[0..hdr_stack_len]);
+                            hdr_using_heap = true;
+                        }
+                        try hdr_heap.appendSlice(allocator, payload);
+                    }
+                    if (end_headers) {
                         waiting_continuation = false;
-                        headers_ok = verifyH2HeadersBlock(header_accum.items);
+                        const hdr_block = if (hdr_using_heap) hdr_heap.items else hdr_stack[0..hdr_stack_len];
+                        headers_ok = verifyH2HeadersBlockWithDyn(hdr_block, &self.hpack_dyn);
                         headers_checked = true;
-                        header_accum.clearRetainingCapacity();
+                        hdr_stack_len = 0;
+                        hdr_heap.clearRetainingCapacity();
+                        hdr_using_heap = false;
                         if (!headers_ok) return null;
+                        if (end_stream_received) break;
                     }
                 },
                 0x00 => { // DATA
-                    if (frame.payload_len > 0) {
-                        const inc: u32 = @intCast(@min(frame.payload_len, std.math.maxInt(u31)));
+                    if (payload.len > 0) {
+                        const inc: u32 = @intCast(@min(payload.len, std.math.maxInt(u31)));
                         self.h2_conn_consumed +|= inc;
                         if (self.h2_conn_consumed >= 32768) {
                             var wu: [4]u8 = undefined;
                             std.mem.writeInt(u32, &wu, self.h2_conn_consumed & 0x7FFF_FFFF, .big);
-                            if (!sendH2Frame(&self.io, 0x08, 0x00, 0, &wu, deadline_ms)) {
+                            if (!(try sendH2Frame(&self.io, 0x08, 0x00, 0, &wu, deadline_ms, cancel))) {
                                 self.dead = true;
                                 return null;
                             }
@@ -1462,19 +2002,29 @@ const DohConn = struct {
                         if (1 + pad_len > slice.len) return null;
                         slice = slice[1 .. slice.len - pad_len];
                     }
-                    if (body_accum.items.len + slice.len > MAX_DOH_RESPONSE_SIZE) {
+                    const cur_body_len = if (body_using_heap) body_heap.items.len else body_stack_len;
+                    if (cur_body_len + slice.len > MAX_DOH_RESPONSE_SIZE) {
                         self.dead = true;
                         return null;
                     }
-                    try body_accum.appendSlice(allocator, slice);
+                    if (!body_using_heap and body_stack_len + slice.len <= body_stack.len) {
+                        @memcpy(body_stack[body_stack_len .. body_stack_len + slice.len], slice);
+                        body_stack_len += slice.len;
+                    } else {
+                        if (!body_using_heap) {
+                            try body_heap.appendSlice(allocator, body_stack[0..body_stack_len]);
+                            body_using_heap = true;
+                        }
+                        try body_heap.appendSlice(allocator, slice);
+                    }
 
-                    if ((frame.flags & 0x01) == 0 and frame.payload_len > 0) {
-                        const s_inc: u32 = @intCast(@min(frame.payload_len, std.math.maxInt(u31)));
+                    if ((frame.flags & 0x01) == 0 and payload.len > 0) {
+                        const s_inc: u32 = @intCast(@min(payload.len, std.math.maxInt(u31)));
                         stream_consumed +|= s_inc;
                         if (stream_consumed >= 32768) {
                             var swu: [4]u8 = undefined;
                             std.mem.writeInt(u32, &swu, stream_consumed & 0x7FFF_FFFF, .big);
-                            if (!sendH2Frame(&self.io, 0x08, 0x00, stream_id, &swu, deadline_ms)) {
+                            if (!(try sendH2Frame(&self.io, 0x08, 0x00, stream_id, &swu, deadline_ms, cancel))) {
                                 self.dead = true;
                                 return null;
                             }
@@ -1489,8 +2039,13 @@ const DohConn = struct {
         }
 
         if (!headers_checked or !headers_ok) return null;
-        if (!validateUpstreamResponse(query, body_accum.items)) return null;
-        return try body_accum.toOwnedSlice(allocator);
+        if (body_using_heap) {
+            if (!validateUpstreamResponse(query, body_heap.items)) return null;
+            return try body_heap.toOwnedSlice(allocator);
+        }
+        const body_slice = body_stack[0..body_stack_len];
+        if (!validateUpstreamResponse(query, body_slice)) return null;
+        return try allocator.dupe(u8, body_slice);
     }
 
     fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -1510,6 +2065,7 @@ const DohConn = struct {
         query: []const u8,
         opts: UpstreamOptions,
         deadline_ms: i64,
+        cancel: ?CancelSignal,
     ) !?[]u8 {
         var hdr_buf: [2048]u8 = undefined;
         const ua = opts.user_agent orelse "PolarDNS/1.0";
@@ -1534,18 +2090,21 @@ const DohConn = struct {
             break :blk hr;
         };
 
-        if (!self.io.writeAll(full_req, deadline_ms)) {
+        if (!(try self.io.writeAllCancel(full_req, deadline_ms, cancel))) {
             self.dead = true;
             return null;
         }
 
-        var raw: std.ArrayList(u8) = .empty;
-        defer raw.deinit(allocator);
+        var hdr_stack: [8192]u8 = undefined;
+        var hdr_stack_len: usize = 0;
+        var raw_heap: std.ArrayList(u8) = .empty;
+        defer raw_heap.deinit(allocator);
+        var using_heap = false;
         var chunk: [4096]u8 = undefined;
 
         var hdr_end_pos: ?usize = null;
         while (hdr_end_pos == null) {
-            const n = self.io.readSome(&chunk, deadline_ms) orelse {
+            const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                 self.dead = true;
                 return null;
             };
@@ -1553,19 +2112,31 @@ const DohConn = struct {
                 self.dead = true;
                 return null;
             }
-            if (raw.items.len + n > 16384 + MAX_DOH_RESPONSE_SIZE) {
+            const cur_len = if (using_heap) raw_heap.items.len else hdr_stack_len;
+            if (cur_len + n > 16384 + MAX_DOH_RESPONSE_SIZE) {
                 self.dead = true;
                 return null;
             }
-            try raw.appendSlice(allocator, chunk[0..n]);
-            if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |p| {
+            if (!using_heap and hdr_stack_len + n <= hdr_stack.len) {
+                @memcpy(hdr_stack[hdr_stack_len .. hdr_stack_len + n], chunk[0..n]);
+                hdr_stack_len += n;
+            } else {
+                if (!using_heap) {
+                    try raw_heap.appendSlice(allocator, hdr_stack[0..hdr_stack_len]);
+                    using_heap = true;
+                }
+                try raw_heap.appendSlice(allocator, chunk[0..n]);
+            }
+            const cur_slice = if (using_heap) raw_heap.items else hdr_stack[0..hdr_stack_len];
+            if (std.mem.indexOf(u8, cur_slice, "\r\n\r\n")) |p| {
                 hdr_end_pos = p;
                 break;
             }
         }
 
+        const cur_all = if (using_heap) raw_heap.items else hdr_stack[0..hdr_stack_len];
         const hend = hdr_end_pos.?;
-        const hdr_bytes = raw.items[0..hend];
+        const hdr_bytes = cur_all[0..hend];
         const body_start = hend + 4;
 
         // Parse status line
@@ -1578,6 +2149,7 @@ const DohConn = struct {
         var is_chunked = false;
         var ct_valid = true;
         var connection_close = false;
+        var connection_keep_alive = false;
 
         var h_it = std.mem.splitSequence(u8, hdr_bytes[line_end..], "\r\n");
         while (h_it.next()) |line| {
@@ -1601,40 +2173,33 @@ const DohConn = struct {
                 if (containsIgnoreCase(hval, "close")) {
                     connection_close = true;
                 }
+                if (containsIgnoreCase(hval, "keep-alive")) {
+                    connection_keep_alive = true;
+                }
             }
         }
-        if (connection_close) self.keep_alive_ok = false;
+        if (connection_close or (std.mem.startsWith(u8, status_line, "HTTP/1.0") and !connection_keep_alive)) {
+            self.keep_alive_ok = false;
+        }
         if (!ct_valid) return null;
 
-        if (content_length) |cl| {
-            if (cl < 12 or cl > MAX_DOH_RESPONSE_SIZE) return null;
-            while (raw.items.len - body_start < cl) {
-                const n = self.io.readSome(&chunk, deadline_ms) orelse {
-                    self.dead = true;
-                    return null;
-                };
-                if (n == 0) {
-                    self.dead = true;
-                    return null;
-                }
-                if (raw.items.len - body_start + n > MAX_DOH_RESPONSE_SIZE + 4096) {
-                    self.dead = true;
-                    return null;
-                }
-                try raw.appendSlice(allocator, chunk[0..n]);
-            }
-            const body = raw.items[body_start .. body_start + cl];
-            if (!validateUpstreamResponse(query, body)) return null;
-            return try allocator.dupe(u8, body);
+        if (is_chunked and content_length != null) {
+            self.keep_alive_ok = false;
         }
 
         if (is_chunked) {
-            var pos = body_start;
+            var pos: usize = 0;
+            if (!using_heap) {
+                try raw_heap.appendSlice(allocator, cur_all[body_start..]);
+            } else {
+                pos = body_start;
+            }
+            const chunk_base = if (using_heap) body_start else 0;
             var decoded: std.ArrayList(u8) = .empty;
             defer decoded.deinit(allocator);
             while (true) {
-                while (std.mem.indexOf(u8, raw.items[pos..], "\r\n") == null) {
-                    const n = self.io.readSome(&chunk, deadline_ms) orelse {
+                while (std.mem.indexOf(u8, raw_heap.items[pos..], "\r\n") == null) {
+                    const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                         self.dead = true;
                         return null;
                     };
@@ -1642,14 +2207,14 @@ const DohConn = struct {
                         self.dead = true;
                         return null;
                     }
-                    if (raw.items.len + n > MAX_DOH_RESPONSE_SIZE + 8192) {
+                    if ((raw_heap.items.len - chunk_base) + n > MAX_DOH_RESPONSE_SIZE + 8192) {
                         self.dead = true;
                         return null;
                     }
-                    try raw.appendSlice(allocator, chunk[0..n]);
+                    try raw_heap.appendSlice(allocator, chunk[0..n]);
                 }
-                const crlf_rel = std.mem.indexOf(u8, raw.items[pos..], "\r\n").?;
-                var size_slice = raw.items[pos .. pos + crlf_rel];
+                const crlf_rel = std.mem.indexOf(u8, raw_heap.items[pos..], "\r\n").?;
+                var size_slice = raw_heap.items[pos .. pos + crlf_rel];
                 if (std.mem.indexOfScalar(u8, size_slice, ';')) |semi| {
                     size_slice = size_slice[0..semi];
                 }
@@ -1662,7 +2227,7 @@ const DohConn = struct {
                     // Drain optional trailers and final terminating \r\n to keep HTTP/1.1 keep-alive framing clean.
                     var end_found = false;
                     while (true) {
-                        const tail = raw.items[pos..];
+                        const tail = raw_heap.items[pos..];
                         if (std.mem.startsWith(u8, tail, "\r\n")) {
                             pos += 2;
                             end_found = true;
@@ -1673,22 +2238,25 @@ const DohConn = struct {
                             end_found = true;
                             break;
                         }
-                        const n = self.io.readSome(&chunk, deadline_ms) orelse break;
+                        const n = (self.io.readSomeCancel(&chunk, deadline_ms, cancel) catch |err| {
+                            if (err == error.Cancelled) return error.Cancelled;
+                            break;
+                        }) orelse break;
                         if (n == 0) break;
-                        if (raw.items.len + n > MAX_DOH_RESPONSE_SIZE + 8192) break;
-                        try raw.appendSlice(allocator, chunk[0..n]);
+                        if ((raw_heap.items.len - chunk_base) + n > MAX_DOH_RESPONSE_SIZE + 8192) break;
+                        try raw_heap.appendSlice(allocator, chunk[0..n]);
                     }
-                    if (!end_found) {
+                    if (!end_found or pos < raw_heap.items.len) {
                         self.keep_alive_ok = false;
                     }
                     break;
                 }
-                if (decoded.items.len + chunk_len > MAX_DOH_RESPONSE_SIZE) {
+                if (chunk_len > MAX_DOH_RESPONSE_SIZE or chunk_len > MAX_DOH_RESPONSE_SIZE - decoded.items.len) {
                     self.dead = true;
                     return null;
                 }
-                while (raw.items.len - pos < chunk_len + 2) {
-                    const n = self.io.readSome(&chunk, deadline_ms) orelse {
+                while (raw_heap.items.len - pos < chunk_len + 2) {
+                    const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                         self.dead = true;
                         return null;
                     };
@@ -1696,55 +2264,104 @@ const DohConn = struct {
                         self.dead = true;
                         return null;
                     }
-                    if (raw.items.len + n > MAX_DOH_RESPONSE_SIZE + 8192) {
+                    if ((raw_heap.items.len - chunk_base) + n > MAX_DOH_RESPONSE_SIZE + 8192) {
                         self.dead = true;
                         return null;
                     }
-                    try raw.appendSlice(allocator, chunk[0..n]);
+                    try raw_heap.appendSlice(allocator, chunk[0..n]);
                 }
-                try decoded.appendSlice(allocator, raw.items[pos .. pos + chunk_len]);
+                if (raw_heap.items[pos + chunk_len] != '\r' or raw_heap.items[pos + chunk_len + 1] != '\n') {
+                    self.dead = true;
+                    return null;
+                }
+                try decoded.appendSlice(allocator, raw_heap.items[pos .. pos + chunk_len]);
                 pos += chunk_len + 2;
             }
             if (!validateUpstreamResponse(query, decoded.items)) return null;
             return try decoded.toOwnedSlice(allocator);
         }
 
+        if (content_length) |cl| {
+            if (cl < 12 or cl > MAX_DOH_RESPONSE_SIZE) return null;
+            const available = cur_all[body_start..];
+            if (available.len > cl) {
+                self.keep_alive_ok = false;
+            }
+            const resp_buf = try allocator.alloc(u8, cl);
+            var resp_ok = false;
+            defer if (!resp_ok) allocator.free(resp_buf);
+
+            const take = @min(cl, available.len);
+            if (take > 0) {
+                @memcpy(resp_buf[0..take], available[0..take]);
+            }
+            if (take < cl) {
+                if (!(try self.io.readExactCancel(resp_buf[take..cl], deadline_ms, cancel))) {
+                    self.dead = true;
+                    return null;
+                }
+            }
+            if (!validateUpstreamResponse(query, resp_buf)) return null;
+            resp_ok = true;
+            return resp_buf;
+        }
+
         // Read until EOF (non-keepalive HTTP/1.1 or HTTP/1.0 response without Content-Length)
         self.keep_alive_ok = false;
+        const eof_base = if (using_heap) body_start else 0;
+        if (!using_heap) {
+            try raw_heap.appendSlice(allocator, cur_all[body_start..]);
+        }
         while (true) {
-            const n = self.io.readSome(&chunk, deadline_ms) orelse {
+            const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                 self.dead = true;
                 return null;
             };
             if (n == 0) break;
-            if ((raw.items.len - body_start) + n > MAX_DOH_RESPONSE_SIZE) {
+            if ((raw_heap.items.len - eof_base) + n > MAX_DOH_RESPONSE_SIZE) {
                 self.dead = true;
                 return null;
             }
-            try raw.appendSlice(allocator, chunk[0..n]);
+            try raw_heap.appendSlice(allocator, chunk[0..n]);
         }
-        const body = raw.items[body_start..];
+        const body = raw_heap.items[eof_base..];
         if (!validateUpstreamResponse(query, body)) return null;
         return try allocator.dupe(u8, body);
     }
 };
 
 const SingleDohPool = struct {
+    lock: timer.SpinLock = .{},
     conns: std.ArrayList(DohConn) = .empty,
     active_leases: usize = 0,
+    cached_session: ?*tls.c.SSL_SESSION = null,
+    last_used_ms: i64 = 0,
 
     fn deinit(self: *SingleDohPool, allocator: std.mem.Allocator) void {
-        for (self.conns.items) |*conn| {
+        self.lock.lock();
+        var conns = self.conns;
+        self.conns = .empty;
+        const sess = self.cached_session;
+        self.cached_session = null;
+        self.lock.unlock();
+
+        for (conns.items) |*conn| {
             conn.close();
         }
-        self.conns.deinit(allocator);
+        conns.deinit(allocator);
+
+        if (build_options.enable_tls) {
+            if (sess) |s| {
+                tls.c.SSL_SESSION_free(s);
+            }
+        }
     }
 };
 
 /// Thread-safe client pool for DNS-over-HTTPS (DoH, RFC 8484) supporting HTTP/1.1, HTTP/2,
 /// isolated OpenSSL TLS verification, SO_MARK, bootstrap IPs, and HTTP CONNECT / SOCKS5 proxies.
 pub const DohClientPool = struct {
-    pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8) ?net.IpAddress;
+    pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8, timeout_ms: u64) ?net.IpAddress;
 
     lock: timer.SpinLock = .{},
     allocator: std.mem.Allocator,
@@ -1754,17 +2371,60 @@ pub const DohClientPool = struct {
     ssl_ctxs: std.StringHashMapUnmanaged(*tls.c.SSL_CTX) = .empty,
     host_resolver_ctx: ?*anyopaque = null,
     host_resolver_fn: ?HostResolverFn = null,
+    no_proxy_buf: ?[]u8 = null,
+    http_proxy_buf: ?[]u8 = null,
+    https_proxy_buf: ?[]u8 = null,
+    http_proxy_spec: ?ProxySpec = null,
+    https_proxy_spec: ?ProxySpec = null,
+    closing: bool = false,
+    active_pruners: usize = 0,
+
+    fn loadProxyConfig(self: *DohClientPool) void {
+        if (getEnvNonEmpty("NO_PROXY") orelse getEnvNonEmpty("no_proxy")) |np| {
+            self.no_proxy_buf = self.allocator.dupe(u8, np) catch null;
+        }
+        const all_raw = getEnvNonEmpty("ALL_PROXY") orelse getEnvNonEmpty("all_proxy");
+        if (getEnvNonEmpty("HTTPS_PROXY") orelse getEnvNonEmpty("https_proxy") orelse all_raw) |raw| {
+            if (self.allocator.dupe(u8, raw)) |buf| {
+                if (parseProxySpec(buf)) |spec| {
+                    self.https_proxy_buf = buf;
+                    self.https_proxy_spec = spec;
+                } else {
+                    self.allocator.free(buf);
+                }
+            } else |_| {}
+        }
+        if (getEnvNonEmpty("HTTP_PROXY") orelse getEnvNonEmpty("http_proxy") orelse all_raw) |raw| {
+            if (self.allocator.dupe(u8, raw)) |buf| {
+                if (parseProxySpec(buf)) |spec| {
+                    self.http_proxy_buf = buf;
+                    self.http_proxy_spec = spec;
+                } else {
+                    self.allocator.free(buf);
+                }
+            } else |_| {}
+        }
+    }
+
+    fn selectCachedProxy(self: *const DohClientPool, is_https: bool, host: []const u8) ?ProxySpec {
+        if (self.no_proxy_buf) |np| {
+            if (hostMatchesNoProxy(host, np)) return null;
+        }
+        return if (is_https) self.https_proxy_spec else self.http_proxy_spec;
+    }
 
     pub fn init(allocator: std.mem.Allocator) DohClientPool {
-        return .{ .allocator = allocator };
+        return initWithOptions(allocator, DEFAULT_MAX_DOH_CONNS_PER_HOST, DEFAULT_DOH_IDLE_TIMEOUT_MS);
     }
 
     pub fn initWithOptions(allocator: std.mem.Allocator, max_conns: usize, idle_timeout_ms: u64) DohClientPool {
-        return .{
+        var pool = DohClientPool{
             .allocator = allocator,
             .max_conns_per_upstream = if (max_conns > 0) max_conns else DEFAULT_MAX_DOH_CONNS_PER_HOST,
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else DEFAULT_DOH_IDLE_TIMEOUT_MS,
         };
+        pool.loadProxyConfig();
+        return pool;
     }
 
     pub fn setHostResolver(self: *DohClientPool, ctx: ?*anyopaque, resolver_fn: ?HostResolverFn) void {
@@ -1776,6 +2436,12 @@ pub const DohClientPool = struct {
 
     pub fn deinit(self: *DohClientPool) void {
         self.lock.lock();
+        self.closing = true;
+        while (self.active_pruners > 0) {
+            self.lock.unlock();
+            std.Thread.yield() catch {};
+            self.lock.lock();
+        }
         var pools = self.pools;
         var ssl_ctxs = self.ssl_ctxs;
         self.pools = .empty;
@@ -1798,6 +2464,15 @@ pub const DohClientPool = struct {
             }
         }
         ssl_ctxs.deinit(self.allocator);
+
+        if (self.no_proxy_buf) |b| self.allocator.free(b);
+        if (self.http_proxy_buf) |b| self.allocator.free(b);
+        if (self.https_proxy_buf) |b| self.allocator.free(b);
+        self.no_proxy_buf = null;
+        self.http_proxy_buf = null;
+        self.https_proxy_buf = null;
+        self.http_proxy_spec = null;
+        self.https_proxy_spec = null;
     }
 
     pub fn pruneIdle(self: *DohClientPool) usize {
@@ -1805,21 +2480,90 @@ pub const DohClientPool = struct {
             pool: *SingleDohPool,
             conn: DohConn,
         };
+        const EvictedPool = struct {
+            key: []const u8,
+            pool: *SingleDohPool,
+        };
         var candidates: std.ArrayList(Candidate) = .empty;
         defer candidates.deinit(self.allocator);
+
+        const idle_limit_ms: i64 = @intCast(self.idle_timeout_ms);
+        const liveness_check_ms: i64 = @min(@as(i64, 5000), @max(@as(i64, 1000), @divTrunc(idle_limit_ms, 2)));
+        const empty_pool_ttl_ms: i64 = @max(idle_limit_ms * 6, 60_000);
+        const scan_now = timer.nowMs();
+
+        var evicted_pools: std.ArrayList(EvictedPool) = .empty;
+        defer {
+            for (evicted_pools.items) |ep| {
+                self.allocator.free(ep.key);
+                ep.pool.deinit(self.allocator);
+                self.allocator.destroy(ep.pool);
+            }
+            evicted_pools.deinit(self.allocator);
+        }
+
+        var pruner_active = false;
+        defer if (pruner_active) {
+            self.lock.lock();
+            if (self.active_pruners > 0) self.active_pruners -= 1;
+            self.lock.unlock();
+        };
 
         {
             self.lock.lock();
             defer self.lock.unlock();
+            if (self.closing) return 0;
+            self.active_pruners += 1;
+            pruner_active = true;
+
             var it = self.pools.iterator();
             while (it.next()) |entry| {
                 const p = entry.value_ptr.*;
-                while (p.conns.pop()) |c| {
-                    candidates.append(self.allocator, .{ .pool = p, .conn = c }) catch {
-                        p.conns.append(self.allocator, c) catch {};
-                        break;
-                    };
+                p.lock.lock();
+                var idx: usize = 0;
+                var removed_any = false;
+                while (idx < p.conns.items.len) {
+                    const age = scan_now - p.conns.items[idx].last_used_ms;
+                    if (age > idle_limit_ms or age >= liveness_check_ms) {
+                        const conn = p.conns.swapRemove(idx);
+                        removed_any = true;
+                        candidates.append(self.allocator, .{ .pool = p, .conn = conn }) catch {
+                            p.conns.append(self.allocator, conn) catch {};
+                            break;
+                        };
+                    } else {
+                        idx += 1;
+                    }
                 }
+                if (removed_any) {
+                    p.conns.shrinkAndFree(self.allocator, p.conns.items.len);
+                }
+                p.lock.unlock();
+            }
+
+            if (candidates.items.len == 0) {
+                if (self.active_pruners == 1) {
+                    var pit = self.pools.iterator();
+                    while (pit.next()) |entry| {
+                        const p = entry.value_ptr.*;
+                        p.lock.lock();
+                        const is_empty = (p.conns.items.len == 0 and p.active_leases == 0 and
+                            (scan_now - p.last_used_ms >= empty_pool_ttl_ms));
+                        p.lock.unlock();
+                        if (is_empty) {
+                            evicted_pools.append(self.allocator, .{
+                                .key = entry.key_ptr.*,
+                                .pool = p,
+                            }) catch break;
+                        }
+                    }
+                    for (evicted_pools.items) |ep| {
+                        _ = self.pools.remove(ep.key);
+                    }
+                }
+                self.active_pruners -= 1;
+                pruner_active = false;
+                return 0;
             }
         }
 
@@ -1829,7 +2573,7 @@ pub const DohClientPool = struct {
         defer survivors.deinit(self.allocator);
 
         for (candidates.items) |*item| {
-            const expired = (now - item.conn.last_used_ms > @as(i64, @intCast(self.idle_timeout_ms)));
+            const expired = (now - item.conn.last_used_ms > idle_limit_ms);
             if (expired or item.conn.dead or item.conn.io.isDead(item.conn.is_h2)) {
                 item.conn.close();
                 pruned += 1;
@@ -1841,36 +2585,30 @@ pub const DohClientPool = struct {
             }
         }
 
-        var excess: std.ArrayList(DohConn) = .empty;
-        defer excess.deinit(self.allocator);
+        for (survivors.items) |*item| {
+            var keep = false;
+            item.pool.lock.lock();
+            if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
+                item.pool.conns.append(self.allocator, item.conn) catch {
+                    keep = false;
+                };
+                keep = true;
+            }
+            item.pool.lock.unlock();
 
-        {
-            self.lock.lock();
-            defer self.lock.unlock();
-            for (survivors.items) |item| {
-                if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
-                    item.pool.conns.append(self.allocator, item.conn) catch {
-                        var c_mut = item.conn;
-                        excess.append(self.allocator, c_mut) catch c_mut.close();
-                    };
-                } else {
-                    var c_mut = item.conn;
-                    excess.append(self.allocator, c_mut) catch c_mut.close();
-                }
+            if (!keep) {
+                item.conn.close();
+                pruned += 1;
             }
         }
 
-        for (excess.items) |*c| {
-            c.close();
-            pruned += 1;
-        }
         return pruned;
     }
 
     fn getOrCreateSslCtx(self: *DohClientPool, cert_verify: bool, ca_certs: ?[]const u8) !*tls.c.SSL_CTX {
         if (!build_options.enable_tls) return error.TlsDisabled;
 
-        var key_buf: [1100]u8 = undefined;
+        var key_buf: [2200]u8 = undefined;
         const ctx_key = if (!cert_verify)
             "noverify"
         else if (ca_certs) |ca|
@@ -1942,13 +2680,14 @@ pub const DohClientPool = struct {
         const https_u8: u8 = if (url.is_https) 1 else 0;
         const verify_u8: u8 = if (opts.cert_verify) 1 else 0;
         const ca_str = if (opts.cert_verify) (opts.ca_certs orelse "sys") else "none";
+        const bootstrap_str = opts.bootstrap orelse "";
         if (opts.mark) |m| {
-            return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|m={d}|v={d}|ca={s}", .{
-                https_u8, url.host, url.port, ip_str, proxy_str, m, verify_u8, ca_str,
+            return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|m={d}|v={d}|ca={s}|b={s}", .{
+                https_u8, url.host, url.port, ip_str, proxy_str, m, verify_u8, ca_str, bootstrap_str,
             });
         }
-        return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|v={d}|ca={s}", .{
-            https_u8, url.host, url.port, ip_str, proxy_str, verify_u8, ca_str,
+        return std.fmt.bufPrint(buf, "{d}|{s}|{d}|{s}|p={s}|v={d}|ca={s}|b={s}", .{
+            https_u8, url.host, url.port, ip_str, proxy_str, verify_u8, ca_str, bootstrap_str,
         });
     }
 
@@ -1958,7 +2697,10 @@ pub const DohClientPool = struct {
         limit_reached: void,
     };
 
-    fn getOrCreatePoolLocked(self: *DohClientPool, key: []const u8) !*SingleDohPool {
+    fn getOrCreatePool(self: *DohClientPool, key: []const u8) !*SingleDohPool {
+        self.lock.lock();
+        defer self.lock.unlock();
+
         if (self.pools.get(key)) |p| return p;
         const key_dupe = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_dupe);
@@ -1970,20 +2712,13 @@ pub const DohClientPool = struct {
     }
 
     fn acquireOrReserve(self: *DohClientPool, key: []const u8) !AcquireRes {
+        const p = try self.getOrCreatePool(key);
         var holding_slot = false;
         while (true) {
             const popped: ?DohConn = blk: {
-                self.lock.lock();
-                defer self.lock.unlock();
+                p.lock.lock();
+                defer p.lock.unlock();
 
-                const p = self.getOrCreatePoolLocked(key) catch |err| {
-                    if (holding_slot) {
-                        if (self.pools.get(key)) |ep| {
-                            if (ep.active_leases > 0) ep.active_leases -= 1;
-                        }
-                    }
-                    return err;
-                };
                 if (p.conns.items.len > 0) {
                     if (!holding_slot) {
                         if (p.active_leases >= self.max_conns_per_upstream) return .limit_reached;
@@ -2011,9 +2746,14 @@ pub const DohClientPool = struct {
     }
 
     fn releaseSlot(self: *DohClientPool, key: []const u8) void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (self.pools.get(key)) |p| {
+        const pool_opt = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk self.pools.get(key);
+        };
+        if (pool_opt) |p| {
+            p.lock.lock();
+            defer p.lock.unlock();
             if (p.active_leases > 0) p.active_leases -= 1;
         }
     }
@@ -2024,13 +2764,14 @@ pub const DohClientPool = struct {
         const unusable = c.dead or !c.keep_alive_ok or c.io.isDead(c.is_h2);
         var should_close = unusable;
 
-        {
+        const pool_opt = blk: {
             self.lock.lock();
             defer self.lock.unlock();
-            const p = self.getOrCreatePoolLocked(key) catch {
-                should_close = true;
-                return;
-            };
+            break :blk self.pools.get(key);
+        };
+        if (pool_opt) |p| {
+            p.lock.lock();
+            defer p.lock.unlock();
             if (p.active_leases > 0) p.active_leases -= 1;
 
             if (!unusable) {
@@ -2043,13 +2784,15 @@ pub const DohClientPool = struct {
                     should_close = true;
                 }
             }
+        } else {
+            should_close = true;
         }
         if (should_close) {
             c.close();
         }
     }
 
-    fn resolveHostViaPool(self: *DohClientPool, host: []const u8, port: u16, bootstrap: ?[]const u8) ?net.IpAddress {
+    fn resolveHostViaPool(self: *DohClientPool, host: []const u8, port: u16, bootstrap: ?[]const u8, timeout_ms: u64) ?net.IpAddress {
         if (resolveConnectIp(host, port)) |ip| return ip;
         const r_ctx, const r_fn = blk: {
             self.lock.lock();
@@ -2057,9 +2800,41 @@ pub const DohClientPool = struct {
             break :blk .{ self.host_resolver_ctx, self.host_resolver_fn };
         };
         if (r_fn) |f| {
-            return f(r_ctx, host, port, bootstrap);
+            return f(r_ctx, host, port, bootstrap, timeout_ms);
         }
         return null;
+    }
+
+    fn getCachedSession(self: *DohClientPool, key: []const u8) ?*tls.c.SSL_SESSION {
+        if (!build_options.enable_tls) return null;
+        self.lock.lock();
+        const p = self.pools.get(key) orelse {
+            self.lock.unlock();
+            return null;
+        };
+        self.lock.unlock();
+
+        p.lock.lock();
+        defer p.lock.unlock();
+        return p.cached_session;
+    }
+
+    fn cacheSession(self: *DohClientPool, key: []const u8, ssl: *tls.c.SSL) void {
+        if (!build_options.enable_tls) return;
+        const sess = tls.c.SSL_get1_session(ssl) orelse return;
+        self.lock.lock();
+        const p = self.pools.get(key) orelse {
+            self.lock.unlock();
+            tls.c.SSL_SESSION_free(sess);
+            return;
+        };
+        self.lock.unlock();
+
+        p.lock.lock();
+        const old = p.cached_session;
+        p.cached_session = sess;
+        p.lock.unlock();
+        if (old) |o| tls.c.SSL_SESSION_free(o);
     }
 
     fn connectFresh(
@@ -2069,33 +2844,41 @@ pub const DohClientPool = struct {
         proxy_opt: ?ProxySpec,
         opts: UpstreamOptions,
         deadline_ms: i64,
+        key: []const u8,
+        cancel: ?CancelSignal,
     ) !?DohConn {
+        if (cancel) |c| {
+            if (c.isCancelled()) return null;
+        }
         if (url.is_https and !build_options.enable_tls) {
             return error.TlsDisabled;
         }
 
         var target_ip_opt: ?net.IpAddress = resolved_ip;
-        if (target_ip_opt == null and (proxy_opt == null or proxy_opt.?.kind != .socks5h)) {
-            target_ip_opt = self.resolveHostViaPool(url.host, url.port, opts.bootstrap);
+        if (target_ip_opt == null and (proxy_opt == null or proxy_opt.?.kind == .socks5)) {
+            const rem_host = deadline_ms - timer.nowMs();
+            if (rem_host <= 0) return null;
+            target_ip_opt = self.resolveHostViaPool(url.host, url.port, opts.bootstrap, @intCast(rem_host));
         }
 
-        const connect_addr: net.IpAddress = if (proxy_opt) |proxy|
-            self.resolveHostViaPool(proxy.host, proxy.port, opts.bootstrap) orelse return null
-        else
-            target_ip_opt orelse return null;
+        const connect_addr: net.IpAddress = if (proxy_opt) |proxy| blk: {
+            const rem_proxy = deadline_ms - timer.nowMs();
+            if (rem_proxy <= 0) return null;
+            break :blk self.resolveHostViaPool(proxy.host, proxy.port, opts.bootstrap, @intCast(rem_proxy)) orelse return null;
+        } else target_ip_opt orelse return null;
 
         const rem = deadline_ms - timer.nowMs();
         if (rem <= 0) return null;
 
-        var tcp_conn = connection_pool.connectNonBlocking(connect_addr, opts.mark, @intCast(rem)) catch return null;
+        var tcp_conn = connection_pool.connectNonBlockingCancel(connect_addr, opts.mark, @intCast(rem), true, cancel) catch return null;
         var conn_handed_off = false;
         defer if (!conn_handed_off) tcp_conn.close();
 
         var io = IoStream{ .fd = tcp_conn.fd };
         if (proxy_opt) |proxy| {
             const tun_ok = switch (proxy.kind) {
-                .http_connect => tunnelHttpConnect(&io, proxy, url.authority(), deadline_ms),
-                .socks5, .socks5h => tunnelSocks5(&io, proxy, url.host, url.port, target_ip_opt, deadline_ms),
+                .http_connect => tunnelHttpConnect(&io, proxy, url.host, url.port, deadline_ms, cancel) catch false,
+                .socks5, .socks5h => tunnelSocks5(&io, proxy, url.host, url.port, target_ip_opt, deadline_ms, cancel) catch false,
             };
             if (!tun_ok) return null;
         }
@@ -2107,21 +2890,36 @@ pub const DohClientPool = struct {
             var ssl_handed_off = false;
             defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
 
-            if (tls.c.SSL_set_fd(ssl, tcp_conn.fd) != 1) return null;
+            const native_fd = os_compat.nativeSocketForSsl(tcp_conn.fd);
+            if (native_fd < 0 or tls.c.SSL_set_fd(ssl, native_fd) != 1) return null;
             const verify_addr = target_ip_opt orelse connect_addr;
             if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) return null;
 
+            if (self.getCachedSession(key)) |cached| {
+                _ = tls.c.SSL_set_session(ssl, cached);
+            }
+
             while (true) {
+                if (cancel) |c| {
+                    if (c.isCancelled()) return null;
+                }
+                tls.c.ERR_clear_error();
                 const ret = tls.c.SSL_connect(ssl);
                 if (ret == 1) break;
                 const err = tls.c.SSL_get_error(ssl, ret);
                 if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
                     const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                    if (!pollFdDeadline(tcp_conn.fd, ev, deadline_ms)) return null;
+                    switch (pollFdDeadlineCancel(tcp_conn.fd, ev, deadline_ms, cancel)) {
+                        .ready => continue,
+                        .cancelled, .timed_out_or_failed => return null,
+                    }
                 } else {
+                    tls.c.ERR_clear_error();
                     return null;
                 }
             }
+
+            self.cacheSession(key, ssl);
 
             var alpn_ptr: ?[*]const u8 = null;
             var alpn_len: c_uint = 0;
@@ -2165,15 +2963,33 @@ pub const DohClientPool = struct {
         timeout_ms: u64,
         out_exchange_rtt_ms: ?*u32,
     ) !?[]u8 {
+        return self.resolveWithIpMeasuredCancel(allocator, url_str, resolved_ip, query_bytes, opts, timeout_ms, out_exchange_rtt_ms, null);
+    }
+
+    pub fn resolveWithIpMeasuredCancel(
+        self: *DohClientPool,
+        allocator: std.mem.Allocator,
+        url_str: []const u8,
+        resolved_ip: ?net.IpAddress,
+        query_bytes: []const u8,
+        opts: UpstreamOptions,
+        timeout_ms: u64,
+        out_exchange_rtt_ms: ?*u32,
+        cancel: ?CancelSignal,
+    ) !?[]u8 {
+        if (cancel) |c| {
+            if (c.isCancelled()) return null;
+        }
         if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
         const parsed = parseDohUrl(url_str) catch return null;
         if (parsed.is_https and !build_options.enable_tls) {
             return error.TlsDisabled;
         }
 
-        const proxy_opt = selectProxyForTarget(parsed.is_https, parsed.host);
-        const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-        var key_buf: [1600]u8 = undefined;
+        const proxy_opt = self.selectCachedProxy(parsed.is_https, parsed.host);
+        const base_dl = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        const deadline_ms = if (cancel) |c| c.effectiveDeadline(base_dl) else base_dl;
+        var key_buf: [2200]u8 = undefined;
         const pool_key = try formatPoolKey(&key_buf, &parsed, resolved_ip, opts, proxy_opt);
 
         switch (try self.acquireOrReserve(pool_key)) {
@@ -2181,9 +2997,9 @@ pub const DohClientPool = struct {
                 var conn = conn_val;
                 const ex0 = timer.nowMs();
                 const res = if (conn.is_h2)
-                    conn.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
+                    conn.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
-                    conn.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
+                    conn.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
                 if (res catch null) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex0));
                     self.returnOrClose(pool_key, conn);
@@ -2195,7 +3011,7 @@ pub const DohClientPool = struct {
                     self.releaseSlot(pool_key);
                     return null;
                 }
-                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms) catch |err| {
+                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms, pool_key, cancel) catch |err| {
                     self.releaseSlot(pool_key);
                     return err;
                 }) orelse {
@@ -2204,9 +3020,9 @@ pub const DohClientPool = struct {
                 };
                 const ex1 = timer.nowMs();
                 const retry_res = if (fresh.is_h2)
-                    fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
+                    fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
-                    fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
+                    fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
                 if (retry_res catch null) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnOrClose(pool_key, fresh);
@@ -2218,7 +3034,7 @@ pub const DohClientPool = struct {
             },
             .limit_reached => return error.ConnectionLimitReached,
             .create_slot => {
-                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms) catch |err| {
+                var fresh = (self.connectFresh(&parsed, resolved_ip, proxy_opt, opts, deadline_ms, pool_key, cancel) catch |err| {
                     self.releaseSlot(pool_key);
                     return err;
                 }) orelse {
@@ -2227,9 +3043,9 @@ pub const DohClientPool = struct {
                 };
                 const ex1 = timer.nowMs();
                 const res = if (fresh.is_h2)
-                    fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms)
+                    fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
-                    fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms);
+                    fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
                 if (res catch null) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnOrClose(pool_key, fresh);
@@ -2252,6 +3068,18 @@ pub const DohClientPool = struct {
     ) !?[]u8 {
         return self.resolveWithIp(allocator, url, null, query_bytes, opts, timeout_ms);
     }
+
+    pub fn resolveCancel(
+        self: *DohClientPool,
+        allocator: std.mem.Allocator,
+        url: []const u8,
+        query_bytes: []const u8,
+        opts: UpstreamOptions,
+        timeout_ms: u64,
+        cancel: ?CancelSignal,
+    ) !?[]u8 {
+        return self.resolveWithIpMeasuredCancel(allocator, url, null, query_bytes, opts, timeout_ms, null, cancel);
+    }
 };
 
 /// Send DNS-over-HTTPS (DoH) query using HTTP POST with application/dns-message (RFC 8484).
@@ -2262,9 +3090,20 @@ pub fn resolveViaDoh(
     timeout_ms: u64,
     allocator: std.mem.Allocator,
 ) !?[]u8 {
+    return resolveViaDohCancel(query, url, opts, timeout_ms, allocator, null);
+}
+
+pub fn resolveViaDohCancel(
+    query: []const u8,
+    url: []const u8,
+    opts: UpstreamOptions,
+    timeout_ms: u64,
+    allocator: std.mem.Allocator,
+    cancel: ?CancelSignal,
+) !?[]u8 {
     var pool = DohClientPool.init(allocator);
     defer pool.deinit();
-    return pool.resolve(allocator, url, query, opts, timeout_ms);
+    return pool.resolveCancel(allocator, url, query, opts, timeout_ms, cancel);
 }
 
 // --------------------------------------------------------------------------------
@@ -2740,4 +3579,35 @@ test "transport: isHttpStatus200 strict status line and scope_id keys" {
     const k1 = try DohClientPool.formatPoolKey(&kb1, &parsed, a1, .{}, null);
     const k2 = try DohClientPool.formatPoolKey(&kb2, &parsed, a2, .{}, null);
     try std.testing.expect(!std.mem.eql(u8, k1, k2));
+}
+
+test "transport: HpackDynTable insert, lookup, and size eviction" {
+    var table = HpackDynTable{};
+    table.insert(.status, 7, .status_200, 3);
+    try std.testing.expectEqual(@as(usize, 1), table.len);
+    const ent = table.get(0).?;
+    try std.testing.expectEqual(HpackNameKind.status, ent.name_kind);
+    try std.testing.expectEqual(HpackValKind.status_200, ent.val_kind);
+
+    // Dynamic table max size eviction
+    table.setMaxSize(50);
+    // Overfilling table evicts older entries (entry_size = 10 + 10 + 32 = 52 > 50 -> evicted immediately)
+    table.insert(.other, 10, .other, 10);
+    try std.testing.expectEqual(@as(usize, 0), table.len);
+}
+
+test "transport: CancelSignal immediate abort" {
+    const cancel_atomic = std.atomic.Value(bool).init(true);
+    const dl_atomic = std.atomic.Value(i64).init(1000);
+    const cancel_sig = CancelSignal{
+        .cancelled = &cancel_atomic,
+        .deadline_ms = &dl_atomic,
+    };
+    try std.testing.expect(cancel_sig.isCancelled());
+
+    var pool = DohClientPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const query = [_]u8{ 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1 };
+    const res = try pool.resolveCancel(std.testing.allocator, "https://127.0.0.1:9999/dns-query", &query, .{}, 50, cancel_sig);
+    try std.testing.expect(res == null);
 }

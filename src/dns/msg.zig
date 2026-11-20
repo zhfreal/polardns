@@ -67,9 +67,10 @@ pub const DnsView = struct {
         if (bytes.len < HEADER_SIZE) return null;
         const is_qr = (bytes[2] & 0x80) != 0;
         const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
+        const rcode: u4 = @intCast(bytes[3] & 0x0F);
         const cached_ext: ?bool = if (ar_count == 0)
             false
-        else if (is_qr)
+        else if (is_qr and (rcode == RCODE_NOERROR or rcode == RCODE_NXDOMAIN))
             parser.hasOptExtendedRcodeError(bytes)
         else
             null;
@@ -237,7 +238,7 @@ test "dns_view flags and response classification" {
         0x00, 0x01, // QDCOUNT=1
         0x00, 0x02, // ANCOUNT=2
         0x00, 0x01, // NSCOUNT=1
-        0x00, 0x01, // ARCOUNT=1
+        0x00, 0x00, // ARCOUNT=0
     };
     var view = DnsView.parse(&resp_header).?;
     try std.testing.expectEqual(true, view.isQr());

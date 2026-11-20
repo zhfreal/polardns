@@ -1,5 +1,10 @@
 const std = @import("std");
 const os_compat = @import("../os_compat.zig");
+const parser = @import("../dns/parser.zig");
+
+const STACK_PATH_CAP: usize = @min(std.fs.max_path_bytes, 4096);
+pub const DNS_NAME_MAXLEN: usize = 253;
+pub const DNS_NAME_LABEL_MAXLEN: usize = 63;
 
 pub const RwLock = struct {
     inner: std.Io.RwLock = .init,
@@ -26,11 +31,59 @@ pub const IpAddr = union(enum) {
     v6: [16]u8,
 };
 
+pub fn IpList(comptime T: type) type {
+    return union(enum) {
+        single: T,
+        multi: std.ArrayList(T),
+
+        pub fn initSingle(val: T) @This() {
+            return .{ .single = val };
+        }
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                .single => {},
+                .multi => |*list| list.deinit(allocator),
+            }
+        }
+
+        pub fn slice(self: *const @This()) []const T {
+            return switch (self.*) {
+                .single => |*val| blk: {
+                    const ptr: [*]const T = @ptrCast(val);
+                    break :blk ptr[0..1];
+                },
+                .multi => |*list| list.items,
+            };
+        }
+
+        pub fn appendUnique(self: *@This(), allocator: std.mem.Allocator, val: T) !void {
+            switch (self.*) {
+                .single => |existing| {
+                    if (std.mem.eql(u8, &existing, &val)) return;
+                    var list: std.ArrayList(T) = .empty;
+                    errdefer list.deinit(allocator);
+                    try list.ensureTotalCapacity(allocator, 2);
+                    list.appendAssumeCapacity(existing);
+                    list.appendAssumeCapacity(val);
+                    self.* = .{ .multi = list };
+                },
+                .multi => |*list| {
+                    for (list.items) |existing| {
+                        if (std.mem.eql(u8, &existing, &val)) return;
+                    }
+                    try list.append(allocator, val);
+                },
+            }
+        }
+    };
+}
+
 pub const Hosts = struct {
     allocator: std.mem.Allocator,
     lock: RwLock = .{},
-    v4: std.StringHashMap(std.ArrayList([4]u8)),
-    v6: std.StringHashMap(std.ArrayList([16]u8)),
+    v4: std.StringHashMap(IpList([4]u8)),
+    v6: std.StringHashMap(IpList([16]u8)),
     ptr4: std.AutoHashMap([4]u8, []const u8),
     ptr6: std.AutoHashMap([16]u8, []const u8),
     enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -40,8 +93,8 @@ pub const Hosts = struct {
     pub fn init(allocator: std.mem.Allocator) Hosts {
         return .{
             .allocator = allocator,
-            .v4 = std.StringHashMap(std.ArrayList([4]u8)).init(allocator),
-            .v6 = std.StringHashMap(std.ArrayList([16]u8)).init(allocator),
+            .v4 = std.StringHashMap(IpList([4]u8)).init(allocator),
+            .v6 = std.StringHashMap(IpList([16]u8)).init(allocator),
             .ptr4 = std.AutoHashMap([4]u8, []const u8).init(allocator),
             .ptr6 = std.AutoHashMap([16]u8, []const u8).init(allocator),
         };
@@ -80,8 +133,15 @@ pub const Hosts = struct {
 
     pub fn normalizeDomain(domain: []const u8, out_buf: []u8) ?[]const u8 {
         var trimmed = std.mem.trim(u8, domain, " \t\r\n");
-        trimmed = std.mem.trimEnd(u8, trimmed, ".");
-        if (trimmed.len == 0 or trimmed.len > out_buf.len) return null;
+        if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '.') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+        if (trimmed.len == 0 or trimmed.len > DNS_NAME_MAXLEN or trimmed.len > out_buf.len) return null;
+
+        var it = std.mem.splitScalar(u8, trimmed, '.');
+        while (it.next()) |label| {
+            if (label.len == 0 or label.len > DNS_NAME_LABEL_MAXLEN) return null;
+        }
 
         for (trimmed, 0..) |c, i| {
             out_buf[i] = std.ascii.toLower(c);
@@ -90,11 +150,14 @@ pub const Hosts = struct {
     }
 
     pub fn addRecord(self: *Hosts, domain_raw: []const u8, ip: IpAddr) !void {
-        var buf: [256]u8 = undefined;
-        const norm = normalizeDomain(domain_raw, &buf) orelse return;
-
         self.lock.lock();
         defer self.lock.unlock();
+        try self.addRecordLocked(domain_raw, ip);
+    }
+
+    fn addRecordLocked(self: *Hosts, domain_raw: []const u8, ip: IpAddr) !void {
+        var buf: [256]u8 = undefined;
+        const norm = normalizeDomain(domain_raw, &buf) orelse return;
 
         switch (ip) {
             .v4 => |ipv4| {
@@ -103,26 +166,20 @@ pub const Hosts = struct {
                     errdefer _ = self.v4.remove(norm);
                     const owned_key = try self.allocator.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
-                    gop.value_ptr.* = std.ArrayList([4]u8).empty;
+                    gop.value_ptr.* = IpList([4]u8).initSingle(ipv4);
+                } else {
+                    try gop.value_ptr.appendUnique(self.allocator, ipv4);
                 }
-
-                // Check duplicate
-                var exists = false;
-                for (gop.value_ptr.items) |existing_ip| {
-                    if (std.mem.eql(u8, &existing_ip, &ipv4)) {
-                        exists = true;
-                        break;
-                    }
-                }
-                if (!exists) {
-                    try gop.value_ptr.append(self.allocator, ipv4);
-                }
+                self.enabled.store(true, .release);
 
                 // Reverse PTR
                 if (!self.ptr4.contains(ipv4)) {
-                    const owned_domain = try self.allocator.dupe(u8, norm);
-                    errdefer self.allocator.free(owned_domain);
-                    try self.ptr4.put(ipv4, owned_domain);
+                    var wire_chk: [255]u8 = undefined;
+                    if (encodeWireName(norm, &wire_chk) != null) {
+                        const owned_domain = try self.allocator.dupe(u8, norm);
+                        errdefer self.allocator.free(owned_domain);
+                        try self.ptr4.put(ipv4, owned_domain);
+                    }
                 }
             },
             .v6 => |ipv6| {
@@ -131,98 +188,121 @@ pub const Hosts = struct {
                     errdefer _ = self.v6.remove(norm);
                     const owned_key = try self.allocator.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
-                    gop.value_ptr.* = std.ArrayList([16]u8).empty;
+                    gop.value_ptr.* = IpList([16]u8).initSingle(ipv6);
+                } else if (!self.no_ipv6) {
+                    try gop.value_ptr.appendUnique(self.allocator, ipv6);
                 }
+                self.enabled.store(true, .release);
 
-                var exists = false;
-                for (gop.value_ptr.items) |existing_ip| {
-                    if (std.mem.eql(u8, &existing_ip, &ipv6)) {
-                        exists = true;
-                        break;
-                    }
-                }
-                if (!exists) {
-                    try gop.value_ptr.append(self.allocator, ipv6);
-                }
+                if (self.no_ipv6) return;
 
                 // Reverse PTR
                 if (!self.ptr6.contains(ipv6)) {
-                    const owned_domain = try self.allocator.dupe(u8, norm);
-                    errdefer self.allocator.free(owned_domain);
-                    try self.ptr6.put(ipv6, owned_domain);
+                    var wire_chk: [255]u8 = undefined;
+                    if (encodeWireName(norm, &wire_chk) != null) {
+                        const owned_domain = try self.allocator.dupe(u8, norm);
+                        errdefer self.allocator.free(owned_domain);
+                        try self.ptr6.put(ipv6, owned_domain);
+                    }
                 }
             },
         }
-
-        self.enabled.store(true, .release);
     }
 
     pub fn loadFromFile(self: *Hosts, path: []const u8) !void {
-        var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        const max_file_bytes: usize = 64 * 1024 * 1024; // 64 MiB max file size
+        const max_line_bytes: usize = 64 * 1024; // 64 KiB max line length
+
+        var path_z: [STACK_PATH_CAP:0]u8 = undefined;
         if (path.len >= path_z.len) return error.NameTooLong;
         @memcpy(path_z[0..path.len], path);
         path_z[path.len] = 0;
 
-        const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
+        const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         const signed_res: isize = @bitCast(res);
         if (signed_res < 0) return error.FileNotFound;
         const fd: i32 = @intCast(signed_res);
         defer _ = os_compat.linux.close(fd);
 
-        const max_line_bytes: usize = 256 * 1024;
-        var leftover = std.ArrayListUnmanaged(u8).empty;
-        defer leftover.deinit(self.allocator);
+        var line_buf = std.ArrayListUnmanaged(u8).empty;
+        defer line_buf.deinit(self.allocator);
+
+        self.lock.lock();
+        defer self.lock.unlock();
 
         var chunk: [4096]u8 = undefined;
-        while (true) {
-            const rc = os_compat.linux.read(fd, &chunk, chunk.len);
+        var total_read: usize = 0;
+        var line_overflow = false;
+        var saw_eof = false;
+
+        while (total_read < max_file_bytes) {
+            const to_read = @min(chunk.len, max_file_bytes - total_read);
+            const rc = os_compat.linux.read(fd, &chunk, to_read);
             const n_signed: isize = @bitCast(rc);
             if (n_signed < 0) {
                 if (os_compat.linux.errno(rc) == .INTR) continue;
                 return error.ReadFailed;
             }
-            if (n_signed == 0) break;
+            if (n_signed == 0) {
+                saw_eof = true;
+                break;
+            }
+
             const n: usize = @intCast(n_signed);
-            var data: []const u8 = chunk[0..n];
+            total_read += n;
+            const data = chunk[0..n];
 
-            if (leftover.items.len > 0) {
-                if (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
-                    if (leftover.items.len + nl > max_line_bytes) return error.LineTooLong;
-                    try leftover.appendSlice(self.allocator, data[0..nl]);
-                    try self.parseLine(leftover.items);
-                    leftover.clearRetainingCapacity();
-                    data = data[nl + 1 ..];
+            var start: usize = 0;
+            while (start < data.len) {
+                if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |nl| {
+                    const seg = data[start..nl];
+                    if (!line_overflow) {
+                        if (line_buf.items.len == 0) {
+                            try self.parseLineLocked(seg);
+                        } else if (line_buf.items.len + seg.len <= max_line_bytes) {
+                            try line_buf.appendSlice(self.allocator, seg);
+                            try self.parseLineLocked(line_buf.items);
+                        }
+                    }
+                    line_buf.clearRetainingCapacity();
+                    line_overflow = false;
+                    start = nl + 1;
                 } else {
-                    if (leftover.items.len + data.len > max_line_bytes) return error.LineTooLong;
-                    try leftover.appendSlice(self.allocator, data);
-                    continue;
+                    const rem = data[start..];
+                    if (!line_overflow) {
+                        if (line_buf.items.len + rem.len <= max_line_bytes) {
+                            try line_buf.appendSlice(self.allocator, rem);
+                        } else {
+                            line_buf.clearRetainingCapacity();
+                            line_overflow = true;
+                        }
+                    }
+                    break;
                 }
-            }
-
-            while (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
-                try self.parseLine(data[0..nl]);
-                data = data[nl + 1 ..];
-            }
-            if (data.len > 0) {
-                if (data.len > max_line_bytes) return error.LineTooLong;
-                try leftover.appendSlice(self.allocator, data);
             }
         }
 
-        if (leftover.items.len > 0) {
-            try self.parseLine(leftover.items);
+        // Only parse an unterminated trailing line if EOF was actually reached (not truncated at max_file_bytes).
+        if (line_buf.items.len > 0 and !line_overflow and saw_eof) {
+            try self.parseLineLocked(line_buf.items);
         }
     }
 
     pub fn parseContent(self: *Hosts, content: []const u8) !void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
         var line_it = std.mem.splitScalar(u8, content, '\n');
         while (line_it.next()) |raw_line| {
-            try self.parseLine(raw_line);
+            try self.parseLineLocked(raw_line);
         }
     }
 
-    fn parseLine(self: *Hosts, raw_line: []const u8) !void {
+    fn parseLineLocked(self: *Hosts, raw_line: []const u8) !void {
         var line = raw_line;
+        if (std.mem.startsWith(u8, line, "\xEF\xBB\xBF")) {
+            line = line[3..];
+        }
         if (std.mem.indexOfScalar(u8, line, '#')) |idx| {
             line = line[0..idx];
         }
@@ -235,28 +315,34 @@ pub const Hosts = struct {
         const ip = parseIp(ip_str) orelse return;
 
         while (tok_it.next()) |domain| {
-            try self.addRecord(domain, ip);
+            try self.addRecordLocked(domain, ip);
         }
     }
 
-
     pub fn initFromArgs(self: *Hosts, args: []const []const u8) !void {
+        self.lock.lock();
+        defer self.lock.unlock();
+
         for (args) |arg| {
             const eq_idx = std.mem.indexOfScalar(u8, arg, '=') orelse continue;
             const names_part = arg[0..eq_idx];
             const ips_part = arg[eq_idx + 1 ..];
 
-            var ip_list: [16]IpAddr = undefined;
-            var ip_count: usize = 0;
+            var stack_ips: [16]IpAddr = undefined;
+            var stack_count: usize = 0;
+            var extra_ips = std.ArrayListUnmanaged(IpAddr).empty;
+            defer extra_ips.deinit(self.allocator);
 
             var ip_it = std.mem.splitScalar(u8, ips_part, ',');
             while (ip_it.next()) |raw_ip| {
                 const ip_trim = std.mem.trim(u8, raw_ip, " \t\r\n");
                 if (ip_trim.len == 0) continue;
                 if (parseIp(ip_trim)) |parsed_ip| {
-                    if (ip_count < ip_list.len) {
-                        ip_list[ip_count] = parsed_ip;
-                        ip_count += 1;
+                    if (stack_count < stack_ips.len) {
+                        stack_ips[stack_count] = parsed_ip;
+                        stack_count += 1;
+                    } else {
+                        try extra_ips.append(self.allocator, parsed_ip);
                     }
                 }
             }
@@ -265,55 +351,70 @@ pub const Hosts = struct {
             while (name_it.next()) |raw_name| {
                 const name_trim = std.mem.trim(u8, raw_name, " \t\r\n");
                 if (name_trim.len == 0) continue;
-                for (ip_list[0..ip_count]) |ip| {
-                    try self.addRecord(name_trim, ip);
+                for (stack_ips[0..stack_count]) |ip| {
+                    try self.addRecordLocked(name_trim, ip);
+                }
+                for (extra_ips.items) |ip| {
+                    try self.addRecordLocked(name_trim, ip);
                 }
             }
         }
     }
 
-    pub fn buildResponse(self: *Hosts, query: []const u8, domain_raw: []const u8, qtype: u16, out_allocator: std.mem.Allocator) !?[]u8 {
-        if (!self.enabled.load(.monotonic)) return null;
-        if (query.len < 12) return null;
-
-        var buf: [256]u8 = undefined;
-        const norm = normalizeDomain(domain_raw, &buf) orelse return null;
-
-        const q_end = getQuestionEnd(query) orelse return null;
-        const q_bytes = query[12..q_end];
+    /// Zero-alloc lookup path using a caller-supplied pre-normalized lowercase domain (without trailing dot).
+    pub fn buildResponseNormalized(self: *Hosts, query: []const u8, norm: []const u8, qtype: u16, out_allocator: std.mem.Allocator) !?[]u8 {
+        if (!self.enabled.load(.acquire)) return null;
+        if (qtype != 1 and qtype != 28 and qtype != 12) return null;
+        if (query.len < 12 or norm.len == 0 or norm.len > DNS_NAME_MAXLEN) return null;
 
         self.lock.lockShared();
         defer self.lock.unlockShared();
 
         if (qtype == 1) { // A
-            if (self.v4.get(norm)) |ips| {
-                if (ips.items.len > 0) {
-                    return try synthesizeResponseA(out_allocator, query[0..12], q_bytes, ips.items, self.ttl);
+            if (self.v4.getPtr(norm)) |ips| {
+                const items = ips.slice();
+                if (items.len > 0) {
+                    const qctx = getQuestionCtx(query) orelse return null;
+                    return try synthesizeResponseA(out_allocator, query[0..12], query[12..qctx.q_end], items, self.ttl, qctx.include_opt);
                 }
+            }
+            if (self.v6.contains(norm)) {
+                const qctx = getQuestionCtx(query) orelse return null;
+                return try synthesizeEmptyReplyWithOpt(out_allocator, query[0..12], query[12..qctx.q_end], qctx.include_opt);
             }
         } else if (qtype == 28) { // AAAA
             if (self.no_ipv6) {
                 // If domain exists in either v4 or v6, return empty NODATA reply
                 if (self.v4.contains(norm) or self.v6.contains(norm)) {
-                    return try synthesizeEmptyReply(out_allocator, query[0..12], q_bytes);
+                    const qctx = getQuestionCtx(query) orelse return null;
+                    return try synthesizeEmptyReplyWithOpt(out_allocator, query[0..12], query[12..qctx.q_end], qctx.include_opt);
                 }
                 return null;
             }
 
-            if (self.v6.get(norm)) |ips| {
-                if (ips.items.len > 0) {
-                    return try synthesizeResponseAAAA(out_allocator, query[0..12], q_bytes, ips.items, self.ttl);
+            if (self.v6.getPtr(norm)) |ips| {
+                const items = ips.slice();
+                if (items.len > 0) {
+                    const qctx = getQuestionCtx(query) orelse return null;
+                    return try synthesizeResponseAAAA(out_allocator, query[0..12], query[12..qctx.q_end], items, self.ttl, qctx.include_opt);
                 }
+            }
+            if (self.v4.contains(norm)) {
+                const qctx = getQuestionCtx(query) orelse return null;
+                return try synthesizeEmptyReplyWithOpt(out_allocator, query[0..12], query[12..qctx.q_end], qctx.include_opt);
             }
         } else if (qtype == 12) { // PTR
             if (parseReverseIpv4(norm)) |ipv4| {
                 if (self.ptr4.get(ipv4)) |target_domain| {
-                    return try synthesizeResponsePTR(out_allocator, query[0..12], q_bytes, target_domain, self.ttl);
+                    const qctx = getQuestionCtx(query) orelse return null;
+                    return try synthesizeResponsePTR(out_allocator, query[0..12], query[12..qctx.q_end], target_domain, self.ttl, qctx.include_opt);
                 }
-            } else if (!self.no_ipv6 and parseReverseIpv6(norm) != null) {
-                const ipv6 = parseReverseIpv6(norm).?;
-                if (self.ptr6.get(ipv6)) |target_domain| {
-                    return try synthesizeResponsePTR(out_allocator, query[0..12], q_bytes, target_domain, self.ttl);
+            } else if (!self.no_ipv6) {
+                if (parseReverseIpv6(norm)) |ipv6| {
+                    if (self.ptr6.get(ipv6)) |target_domain| {
+                        const qctx = getQuestionCtx(query) orelse return null;
+                        return try synthesizeResponsePTR(out_allocator, query[0..12], query[12..qctx.q_end], target_domain, self.ttl, qctx.include_opt);
+                    }
                 }
             }
         }
@@ -321,8 +422,18 @@ pub const Hosts = struct {
         return null;
     }
 
+    pub fn buildResponse(self: *Hosts, query: []const u8, domain_raw: []const u8, qtype: u16, out_allocator: std.mem.Allocator) !?[]u8 {
+        if (!self.enabled.load(.acquire)) return null;
+        if (qtype != 1 and qtype != 28 and qtype != 12) return null;
+        if (query.len < 12) return null;
+
+        var buf: [256]u8 = undefined;
+        const norm = normalizeDomain(domain_raw, &buf) orelse return null;
+        return self.buildResponseNormalized(query, norm, qtype, out_allocator);
+    }
+
     pub fn getIps(self: *Hosts, domain_raw: []const u8, qtype: u16, out: []IpAddr) usize {
-        if (!self.enabled.load(.monotonic)) return 0;
+        if (!self.enabled.load(.acquire)) return 0;
 
         var buf: [256]u8 = undefined;
         const norm = normalizeDomain(domain_raw, &buf) orelse return 0;
@@ -332,8 +443,8 @@ pub const Hosts = struct {
 
         var count: usize = 0;
         if (qtype == 1) {
-            if (self.v4.get(norm)) |ips| {
-                for (ips.items) |ip| {
+            if (self.v4.getPtr(norm)) |ips| {
+                for (ips.slice()) |ip| {
                     if (count < out.len) {
                         out[count] = .{ .v4 = ip };
                         count += 1;
@@ -341,8 +452,8 @@ pub const Hosts = struct {
                 }
             }
         } else if (qtype == 28 and !self.no_ipv6) {
-            if (self.v6.get(norm)) |ips| {
-                for (ips.items) |ip| {
+            if (self.v6.getPtr(norm)) |ips| {
+                for (ips.slice()) |ip| {
                     if (count < out.len) {
                         out[count] = .{ .v6 = ip };
                         count += 1;
@@ -387,9 +498,30 @@ pub fn parseIp(str: []const u8) ?IpAddr {
     return null;
 }
 
+inline fn queryHasOpt(query: []const u8, q_end: usize) bool {
+    if (comptime @hasDecl(parser, "hasEdnsOptAt")) {
+        return parser.hasEdnsOptAt(query, q_end);
+    }
+    return parser.parseOpt(query) != null;
+}
+
+const QuestionCtx = struct {
+    q_end: usize,
+    include_opt: bool,
+};
+
+fn getQuestionCtx(query: []const u8) ?QuestionCtx {
+    const q_info = getQuestionInfo(query) orelse return null;
+    if (q_info.first_qclass != 1) return null;
+    return .{
+        .q_end = q_info.q_end,
+        .include_opt = queryHasOpt(query, q_info.q_end),
+    };
+}
+
 pub fn parseReverseIpv4(domain: []const u8) ?[4]u8 {
     const suffix = "in-addr.arpa";
-    if (!std.mem.endsWith(u8, domain, suffix)) return null;
+    if (!std.ascii.endsWithIgnoreCase(domain, suffix)) return null;
     const prefix_len = domain.len - suffix.len;
     if (prefix_len == 0 or domain[prefix_len - 1] != '.') return null;
     const ip_part = domain[0 .. prefix_len - 1];
@@ -398,7 +530,10 @@ pub fn parseReverseIpv4(domain: []const u8) ?[4]u8 {
     var idx: usize = 0;
     var it = std.mem.splitScalar(u8, ip_part, '.');
     while (it.next()) |part| {
-        if (idx >= 4) return null;
+        if (idx >= 4 or part.len == 0 or part.len > 3) return null;
+        for (part) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+        }
         const val = std.fmt.parseInt(u8, part, 10) catch return null;
         octets[idx] = val;
         idx += 1;
@@ -410,7 +545,7 @@ pub fn parseReverseIpv4(domain: []const u8) ?[4]u8 {
 
 pub fn parseReverseIpv6(domain: []const u8) ?[16]u8 {
     const suffix = "ip6.arpa";
-    if (!std.mem.endsWith(u8, domain, suffix)) return null;
+    if (!std.ascii.endsWithIgnoreCase(domain, suffix)) return null;
     const prefix_len = domain.len - suffix.len;
     if (prefix_len == 0 or domain[prefix_len - 1] != '.') return null;
     const nibble_part = domain[0 .. prefix_len - 1];
@@ -419,7 +554,7 @@ pub fn parseReverseIpv6(domain: []const u8) ?[16]u8 {
     var idx: usize = 0;
     var it = std.mem.splitScalar(u8, nibble_part, '.');
     while (it.next()) |part| {
-        if (idx >= 32 or part.len != 1) return null;
+        if (idx >= 32 or part.len != 1 or !std.ascii.isHex(part[0])) return null;
         const n = std.fmt.parseInt(u8, part, 16) catch return null;
         nibbles[idx] = n;
         idx += 1;
@@ -441,48 +576,63 @@ fn skipDnsName(packet: []const u8, start: usize) ?usize {
     var idx: usize = start;
     var hops: usize = 0;
     while (idx < packet.len and hops < 128) : (hops += 1) {
-        const len = packet[idx];
-        if (len == 0) {
+        const b = packet[idx];
+        if (b == 0) {
             return idx + 1;
         }
-        if ((len & 0xc0) == 0xc0) {
-            if (idx + 2 > packet.len) return null;
-            return idx + 2;
-        }
-        if ((len & 0xc0) != 0) return null; // Reserved label bits
-        if (idx + 1 + len > packet.len) return null;
-        idx += 1 + len;
+        // Reject compression pointers (0xC0) and reserved label bits (0x40/0x80)
+        if ((b & 0xC0) != 0) return null;
+        if (idx + 1 + b > packet.len) return null;
+        idx += 1 + b;
     }
     return null;
 }
 
-fn getQuestionEnd(packet: []const u8) ?usize {
+fn getQuestionInfo(packet: []const u8) ?struct { q_end: usize, first_qclass: u16 } {
     if (packet.len < 12) return null;
     const qdcount = std.mem.readInt(u16, packet[4..6], .big);
     if (qdcount == 0) return null;
     var idx: usize = 12;
+    var first_qclass: u16 = 0;
     var q: u16 = 0;
     while (q < qdcount) : (q += 1) {
         const name_end = skipDnsName(packet, idx) orelse return null;
         if (name_end + 4 > packet.len) return null;
+        if (q == 0) {
+            first_qclass = std.mem.readInt(u16, packet[name_end + 2 ..][0..2], .big);
+        }
         idx = name_end + 4;
     }
-    return idx;
+    return .{ .q_end = idx, .first_qclass = first_qclass };
+}
+
+fn getQuestionEnd(packet: []const u8) ?usize {
+    const info = getQuestionInfo(packet) orelse return null;
+    return info.q_end;
 }
 
 pub fn encodeWireName(domain: []const u8, out: []u8) ?usize {
+    const max_len = @min(out.len, 255);
+    if (max_len == 0) return null;
+
+    const trimmed = if (domain.len > 0 and domain[domain.len - 1] == '.')
+        domain[0 .. domain.len - 1]
+    else
+        domain;
+
     var out_idx: usize = 0;
-    var it = std.mem.splitScalar(u8, domain, '.');
-    while (it.next()) |label| {
-        if (label.len == 0) continue;
-        if (label.len > 63) return null;
-        if (out_idx + 1 + label.len >= out.len) return null;
-        out[out_idx] = @intCast(label.len);
-        out_idx += 1;
-        @memcpy(out[out_idx .. out_idx + label.len], label);
-        out_idx += label.len;
+    if (trimmed.len > 0) {
+        var it = std.mem.splitScalar(u8, trimmed, '.');
+        while (it.next()) |label| {
+            if (label.len == 0 or label.len > 63) return null;
+            if (out_idx + 1 + label.len >= max_len) return null;
+            out[out_idx] = @intCast(label.len);
+            out_idx += 1;
+            @memcpy(out[out_idx .. out_idx + label.len], label);
+            out_idx += label.len;
+        }
     }
-    if (out_idx >= out.len) return null;
+    if (out_idx >= max_len) return null;
     out[out_idx] = 0;
     return out_idx + 1;
 }
@@ -491,8 +641,8 @@ fn initResponseHeader(out: []u8, query_header: []const u8, q_bytes: []const u8, 
     @memcpy(out[0..2], query_header[0..2]); // TXID
     // QR=1, AA=0, TC=0, preserve OPCODE + RD
     out[2] = (query_header[2] & 0x79) | 0x80;
-    // RA=1, clear AD, preserve Z/CD, RCODE=0 (NOERROR)
-    out[3] = (query_header[3] & 0x50) | 0x80;
+    // RA=1, clear AD/Z, preserve CD, RCODE=0 (NOERROR)
+    out[3] = (query_header[3] & 0x10) | 0x80;
 
     @memcpy(out[4..6], query_header[4..6]); // QDCOUNT
     std.mem.writeInt(u16, out[6..8][0..2], ancount, .big); // ANCOUNT
@@ -502,16 +652,31 @@ fn initResponseHeader(out: []u8, query_header: []const u8, q_bytes: []const u8, 
     @memcpy(out[12 .. 12 + q_bytes.len], q_bytes);
 }
 
-fn synthesizeResponseA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [4]u8, ttl: u32) ![]u8 {
-    // 12 header + q_bytes.len + ips.len * (2 name_ptr + 2 type + 2 class + 4 ttl + 2 rdlen + 4 ip)
+const EDNS_OPT_LEN: usize = 11;
+
+fn appendEdnsOptRecord(out: []u8, pos: usize) void {
+    if (pos + EDNS_OPT_LEN > out.len) return;
+    out[pos] = 0x00; // Root name (.)
+    std.mem.writeInt(u16, out[pos + 1 ..][0..2], 41, .big); // TYPE_OPT
+    std.mem.writeInt(u16, out[pos + 3 ..][0..2], 1232, .big); // UDP payload size
+    std.mem.writeInt(u32, out[pos + 5 ..][0..4], 0, .big); // Extended RCODE / Version / Flags = 0
+    std.mem.writeInt(u16, out[pos + 9 ..][0..2], 0, .big); // RDLEN = 0
+    std.mem.writeInt(u16, out[10..12], 1, .big); // ARCOUNT = 1
+}
+
+fn synthesizeResponseA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [4]u8, ttl: u32, include_opt: bool) ![]u8 {
+    // 12 header + q_bytes.len + capped_ips.len * (2 name_ptr + 2 type + 2 class + 4 ttl + 2 rdlen + 4 ip)
+    const count = @min(ips.len, std.math.maxInt(u16));
+    const capped_ips = ips[0..count];
     const ans_record_len: usize = 16;
-    const total_len = 12 + q_bytes.len + ips.len * ans_record_len;
+    const opt_len: usize = if (include_opt) EDNS_OPT_LEN else 0;
+    const total_len = 12 + q_bytes.len + capped_ips.len * ans_record_len + opt_len;
     const out = try allocator.alloc(u8, total_len);
 
-    initResponseHeader(out, query_header, q_bytes, @intCast(ips.len));
+    initResponseHeader(out, query_header, q_bytes, @intCast(capped_ips.len));
 
     var cur = 12 + q_bytes.len;
-    for (ips) |ip| {
+    for (capped_ips) |ip| {
         out[cur + 0] = 0xc0; // Name pointer to question qname at offset 12
         out[cur + 1] = 0x0c;
         std.mem.writeInt(u16, out[cur + 2 .. cur + 4][0..2], 1, .big); // TYPE A
@@ -522,18 +687,22 @@ fn synthesizeResponseA(allocator: std.mem.Allocator, query_header: []const u8, q
         cur += ans_record_len;
     }
 
+    if (include_opt) appendEdnsOptRecord(out, cur);
     return out;
 }
 
-fn synthesizeResponseAAAA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [16]u8, ttl: u32) ![]u8 {
+fn synthesizeResponseAAAA(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, ips: []const [16]u8, ttl: u32, include_opt: bool) ![]u8 {
+    const count = @min(ips.len, std.math.maxInt(u16));
+    const capped_ips = ips[0..count];
     const ans_record_len: usize = 28;
-    const total_len = 12 + q_bytes.len + ips.len * ans_record_len;
+    const opt_len: usize = if (include_opt) EDNS_OPT_LEN else 0;
+    const total_len = 12 + q_bytes.len + capped_ips.len * ans_record_len + opt_len;
     const out = try allocator.alloc(u8, total_len);
 
-    initResponseHeader(out, query_header, q_bytes, @intCast(ips.len));
+    initResponseHeader(out, query_header, q_bytes, @intCast(capped_ips.len));
 
     var cur = 12 + q_bytes.len;
-    for (ips) |ip| {
+    for (capped_ips) |ip| {
         out[cur + 0] = 0xc0;
         out[cur + 1] = 0x0c;
         std.mem.writeInt(u16, out[cur + 2 .. cur + 4][0..2], 28, .big); // TYPE AAAA
@@ -544,15 +713,17 @@ fn synthesizeResponseAAAA(allocator: std.mem.Allocator, query_header: []const u8
         cur += ans_record_len;
     }
 
+    if (include_opt) appendEdnsOptRecord(out, cur);
     return out;
 }
 
-fn synthesizeResponsePTR(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, target_domain: []const u8, ttl: u32) ![]u8 {
+fn synthesizeResponsePTR(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, target_domain: []const u8, ttl: u32, include_opt: bool) ![]u8 {
     var wire_domain_buf: [256]u8 = undefined;
     const wire_len = encodeWireName(target_domain, &wire_domain_buf) orelse return error.InvalidTargetDomain;
 
     const ans_record_len = 12 + wire_len;
-    const total_len = 12 + q_bytes.len + ans_record_len;
+    const opt_len: usize = if (include_opt) EDNS_OPT_LEN else 0;
+    const total_len = 12 + q_bytes.len + ans_record_len + opt_len;
     const out = try allocator.alloc(u8, total_len);
 
     initResponseHeader(out, query_header, q_bytes, 1);
@@ -566,15 +737,22 @@ fn synthesizeResponsePTR(allocator: std.mem.Allocator, query_header: []const u8,
     std.mem.writeInt(u16, out[cur + 10 .. cur + 12][0..2], @intCast(wire_len), .big);
     @memcpy(out[cur + 12 .. cur + 12 + wire_len], wire_domain_buf[0..wire_len]);
 
+    if (include_opt) appendEdnsOptRecord(out, cur + ans_record_len);
+    return out;
+}
+
+fn synthesizeEmptyReplyWithOpt(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8, include_opt: bool) ![]u8 {
+    const opt_len: usize = if (include_opt) EDNS_OPT_LEN else 0;
+    const total_len = 12 + q_bytes.len + opt_len;
+    const out = try allocator.alloc(u8, total_len);
+
+    initResponseHeader(out, query_header, q_bytes, 0);
+    if (include_opt) appendEdnsOptRecord(out, 12 + q_bytes.len);
     return out;
 }
 
 pub fn synthesizeEmptyReply(allocator: std.mem.Allocator, query_header: []const u8, q_bytes: []const u8) ![]u8 {
-    const total_len = 12 + q_bytes.len;
-    const out = try allocator.alloc(u8, total_len);
-
-    initResponseHeader(out, query_header, q_bytes, 0);
-    return out;
+    return synthesizeEmptyReplyWithOpt(allocator, query_header, q_bytes, false);
 }
 
 test "hosts parse content and synthesize A and AAAA" {
@@ -651,17 +829,21 @@ test "hosts file loading and case insensitivity" {
     var hosts = Hosts.init(allocator);
     defer hosts.deinit();
 
-    const tmp_path = "/tmp/test_hosts_file.txt";
-    const path_z = "/tmp/test_hosts_file.txt\x00";
+    const tmp_path = if (os_compat.is_windows) "test_polardns_hosts_file.txt" else "/tmp/test_polardns_hosts_file.txt";
+    const path_z = if (os_compat.is_windows) "test_polardns_hosts_file.txt\x00" else "/tmp/test_polardns_hosts_file.txt\x00";
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-    const fd: i32 = @intCast(fd_res);
-    try std.testing.expect(fd >= 0);
-
-    const content = "192.168.2.1 CaSe-TeSt.OrG.\n";
-    _ = os_compat.linux.write(fd, content.ptr, content.len);
-    _ = os_compat.linux.close(fd);
+    const fd_signed: isize = @bitCast(fd_res);
+    try std.testing.expect(fd_signed >= 0);
+    const fd: i32 = @intCast(fd_signed);
+    {
+        defer _ = os_compat.linux.close(fd);
+        const content = "192.168.2.1 CaSe-TeSt.OrG.\n";
+        const w_res = os_compat.linux.write(fd, content.ptr, content.len);
+        const w_signed: isize = @bitCast(w_res);
+        try std.testing.expectEqual(@as(isize, @intCast(content.len)), w_signed);
+    }
 
     try hosts.loadFromFile(tmp_path);
 
@@ -714,30 +896,35 @@ test "hosts streaming loadFromFile across 4KB chunk boundary" {
     var hosts = Hosts.init(allocator);
     defer hosts.deinit();
 
-    const tmp_path = "/tmp/test_hosts_streaming_4k.txt";
-    const path_z = "/tmp/test_hosts_streaming_4k.txt\x00";
+    const tmp_path = if (os_compat.is_windows) "test_polardns_hosts_streaming_4k.txt" else "/tmp/test_polardns_hosts_streaming_4k.txt";
+    const path_z = if (os_compat.is_windows) "test_polardns_hosts_streaming_4k.txt\x00" else "/tmp/test_polardns_hosts_streaming_4k.txt\x00";
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-    const fd: i32 = @intCast(fd_res);
-    try std.testing.expect(fd >= 0);
+    const fd_signed: isize = @bitCast(fd_res);
+    try std.testing.expect(fd_signed >= 0);
+    const fd: i32 = @intCast(fd_signed);
 
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
-    for (0..220) |i| {
-        const line = try std.fmt.allocPrint(allocator, "10.0.{d}.{d} host-{d}.example.com\n", .{ i / 250, (i % 250) + 1, i });
-        defer allocator.free(line);
-        try buf.appendSlice(allocator, line);
-    }
-    // Last line without trailing newline
-    try buf.appendSlice(allocator, "192.0.2.99 tail.example.org");
+    {
+        defer _ = os_compat.linux.close(fd);
+        for (0..220) |i| {
+            const line = try std.fmt.allocPrint(allocator, "10.0.{d}.{d} host-{d}.example.com\n", .{ i / 250, (i % 250) + 1, i });
+            defer allocator.free(line);
+            try buf.appendSlice(allocator, line);
+        }
+        // Last line without trailing newline
+        try buf.appendSlice(allocator, "192.0.2.99 tail.example.org");
 
-    var written: usize = 0;
-    while (written < buf.items.len) {
-        const w = os_compat.linux.write(fd, buf.items[written..].ptr, buf.items.len - written);
-        written += @intCast(w);
+        var written: usize = 0;
+        while (written < buf.items.len) {
+            const w_res = os_compat.linux.write(fd, buf.items[written..].ptr, buf.items.len - written);
+            const w_signed: isize = @bitCast(w_res);
+            try std.testing.expect(w_signed > 0);
+            written += @intCast(w_signed);
+        }
     }
-    _ = os_compat.linux.close(fd);
 
     try hosts.loadFromFile(tmp_path);
 
@@ -746,4 +933,60 @@ test "hosts streaming loadFromFile across 4KB chunk boundary" {
     try std.testing.expectEqual(@as(usize, 1), hosts.getIps("host-219.example.com", 1, &ips));
     try std.testing.expectEqual(@as(usize, 1), hosts.getIps("tail.example.org", 1, &ips));
     try std.testing.expectEqual([4]u8{ 192, 0, 2, 99 }, ips[0].v4);
+}
+
+test "hosts buildResponseNormalized and no_ipv6 ptr6 memory optimization" {
+    const allocator = std.testing.allocator;
+    var hosts = Hosts.init(allocator);
+    defer hosts.deinit();
+    hosts.no_ipv6 = true;
+
+    try hosts.addRecord("dual.example.com", .{ .v4 = .{ 10, 1, 2, 3 } });
+    try hosts.addRecord("v6only.example.com", .{ .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } });
+    try hosts.addRecord("v6only.example.com", .{ .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 } });
+
+    // Under no_ipv6, ptr6 is skipped and v6only stores only a single NODATA sentinel entry
+    try std.testing.expectEqual(@as(usize, 0), hosts.ptr6.count());
+    try std.testing.expectEqual(@as(usize, 1), hosts.v6.getPtr("v6only.example.com").?.slice().len);
+
+    // Pre-normalized A query matches
+    const q_a = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04dual\x07example\x03com\x00\x00\x01\x00\x01";
+    const resp_a = (try hosts.buildResponseNormalized(q_a, "dual.example.com", 1, allocator)).?;
+    defer allocator.free(resp_a);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp_a[6..8], .big));
+
+    // Pre-normalized A query on IPv6-only entry still synthesizes NODATA (ANCOUNT=0)
+    const q_v6_a = "\x12\x35\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06v6only\x07example\x03com\x00\x00\x01\x00\x01";
+    const resp_nodata = (try hosts.buildResponseNormalized(q_v6_a, "v6only.example.com", 1, allocator)).?;
+    defer allocator.free(resp_nodata);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, resp_nodata[6..8], .big));
+
+    // Pre-normalized PTR query matches
+    const q_ptr = "\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x013\x012\x011\x0210\x07in-addr\x04arpa\x00\x00\x0c\x00\x01";
+    const resp_ptr = (try hosts.buildResponseNormalized(q_ptr, "3.2.1.10.in-addr.arpa", 12, allocator)).?;
+    defer allocator.free(resp_ptr);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp_ptr[6..8], .big));
+}
+
+test "hosts initFromArgs supports more than 16 IPs and strict reverse PTR validation" {
+    const allocator = std.testing.allocator;
+    var hosts = Hosts.init(allocator);
+    defer hosts.deinit();
+
+    const args = [_][]const u8{
+        "many.example.com=10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6,10.0.0.7,10.0.0.8,10.0.0.9,10.0.0.10,10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14,10.0.0.15,10.0.0.16,10.0.0.17,10.0.0.18",
+    };
+    try hosts.initFromArgs(&args);
+
+    var out: [20]IpAddr = undefined;
+    try std.testing.expectEqual(@as(usize, 18), hosts.getIps("many.example.com", 1, &out));
+
+    // Reject underscore/plus in reverse PTR octets and invalid domain labels
+    try std.testing.expect(parseReverseIpv4("+1.0.0.127.in-addr.arpa") == null);
+    try std.testing.expect(parseReverseIpv4("1_0.0.0.127.in-addr.arpa") == null);
+    try std.testing.expect(parseReverseIpv4("1.0.0.127.in-addr.arpa") != null);
+
+    var norm_buf: [256]u8 = undefined;
+    try std.testing.expect(Hosts.normalizeDomain(".", &norm_buf) == null);
+    try std.testing.expect(Hosts.normalizeDomain("a..b.com", &norm_buf) == null);
 }

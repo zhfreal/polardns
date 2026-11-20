@@ -17,7 +17,6 @@ pub const UdpServer = udp.UdpServer;
 pub const QueryHandlerFn = udp.QueryHandlerFn;
 
 pub const TcpServer = tcp.TcpServer;
-pub const TcpClient = tcp.TcpClient;
 
 pub const UnixStreamServer = unix.UnixStreamServer;
 pub const UnixDatagramServer = unix.UnixDatagramServer;

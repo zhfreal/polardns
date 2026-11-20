@@ -41,11 +41,14 @@ pub const RCODE_REFUSED = msg.RCODE_REFUSED;
 // Re-export parser methods
 pub const parseQuestion = parser.parseQuestion;
 pub const decompressQname = parser.decompressQname;
+pub const DecompressResult = parser.DecompressResult;
 pub const skipName = parser.skipName;
 pub const findQuestionEnd = parser.findQuestionEnd;
 pub const forEachIp = parser.forEachIp;
 pub const getMinTtl = parser.getMinTtl;
 pub const getEdnsMaxPayload = parser.getEdnsMaxPayload;
+pub const hasEdnsOpt = parser.hasEdnsOpt;
+pub const hasEdnsOptAt = parser.hasEdnsOptAt;
 pub const parseOpt = parser.parseOpt;
 pub const parseEcs = parser.parseEcs;
 

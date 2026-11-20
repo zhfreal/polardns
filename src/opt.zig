@@ -387,15 +387,8 @@ pub const Opt = struct {
     }
 
     fn resolveCliPath(allocator: std.mem.Allocator, path: []const u8, workspace: []const u8) ![]const u8 {
-        if (path.len == 0 or path[0] == '/' or std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "inline:")) return path;
-        var clean_path = path;
-        while (std.mem.startsWith(u8, clean_path, "./")) {
-            clean_path = clean_path[2..];
-        }
-        const resolved = if (std.mem.eql(u8, workspace, "/"))
-            try std.fmt.allocPrint(allocator, "/{s}", .{clean_path})
-        else
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ workspace, clean_path });
+        if (path.len == 0 or config.isAbsolutePath(path) or std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "inline:")) return path;
+        const resolved = try config.joinBasePath(allocator, workspace, path);
         allocator.free(path);
         return resolved;
     }
@@ -449,15 +442,20 @@ pub const Opt = struct {
             if (std.mem.indexOfAny(u8, entry, "=:")) |sep| {
                 const gname = entry[0..sep];
                 const sep_ch = entry[sep];
-                const srv_part = try allocator.dupe(u8, entry[sep + 1 ..]);
-                errdefer allocator.free(srv_part);
-                const resolved_srv = try resolveCliUpstreamListCaPaths(allocator, srv_part, workspace);
+                var srv_part_owned: ?[]const u8 = try allocator.dupe(u8, entry[sep + 1 ..]);
+                errdefer if (srv_part_owned) |p| allocator.free(p);
+                const resolved_srv = try resolveCliUpstreamListCaPaths(allocator, srv_part_owned.?, workspace);
+                srv_part_owned = null;
                 defer allocator.free(resolved_srv);
                 const new_entry = try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ gname, sep_ch, resolved_srv });
                 allocator.free(entry);
                 entries[i] = new_entry;
             }
         }
+    }
+
+    fn joinWorkspacePath(allocator: std.mem.Allocator, workspace: []const u8, path: []const u8) ![]const u8 {
+        return config.joinBasePath(allocator, workspace, path);
     }
 
     fn resolveCliGroupDnl(allocator: std.mem.Allocator, entries: [][]const u8, workspace: []const u8) !void {
@@ -469,8 +467,10 @@ pub const Opt = struct {
             if (sep_idx) |eq| {
                 const tag_name = entry[0..eq];
                 const file_path = entry[eq + 1 ..];
-                if (file_path.len > 0 and file_path[0] != '/' and !std.mem.startsWith(u8, file_path, "inline:")) {
-                    const new_entry = try std.fmt.allocPrint(allocator, "{s}={s}/{s}", .{ tag_name, workspace, file_path });
+                if (file_path.len > 0 and !config.isAbsolutePath(file_path) and !std.mem.eql(u8, file_path, "-") and !std.mem.startsWith(u8, file_path, "inline:")) {
+                    const joined = try joinWorkspacePath(allocator, workspace, file_path);
+                    defer allocator.free(joined);
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_name, joined });
                     allocator.free(entry);
                     entries[i] = new_entry;
                 } else if (entry[eq] == ':') {
@@ -487,33 +487,41 @@ pub const Opt = struct {
             if (std.mem.lastIndexOfScalar(u8, entry, '@')) |at_idx| {
                 const file_spec = entry[0..at_idx];
                 const tag_part = entry[at_idx + 1 ..];
-                if (file_spec.len > 0 and file_spec[0] != '/' and !std.mem.startsWith(u8, file_spec, "inline:")) {
-                    const new_entry = try std.fmt.allocPrint(allocator, "{s}/{s}@{s}", .{ workspace, file_spec, tag_part });
+                if (file_spec.len > 0 and !config.isAbsolutePath(file_spec) and !std.mem.eql(u8, file_spec, "-") and !std.mem.startsWith(u8, file_spec, "inline:")) {
+                    const joined = try joinWorkspacePath(allocator, workspace, file_spec);
+                    defer allocator.free(joined);
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ joined, tag_part });
                     allocator.free(entry);
                     entries[i] = new_entry;
                 }
             } else if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
                 const tag_part = entry[0..eq];
                 const file_spec = entry[eq + 1 ..];
-                if (file_spec.len > 0 and file_spec[0] != '/' and !std.mem.startsWith(u8, file_spec, "inline:")) {
-                    const new_entry = try std.fmt.allocPrint(allocator, "{s}={s}/{s}", .{ tag_part, workspace, file_spec });
+                if (file_spec.len > 0 and !config.isAbsolutePath(file_spec) and !std.mem.eql(u8, file_spec, "-") and !std.mem.startsWith(u8, file_spec, "inline:")) {
+                    const joined = try joinWorkspacePath(allocator, workspace, file_spec);
+                    defer allocator.free(joined);
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_part, joined });
                     allocator.free(entry);
                     entries[i] = new_entry;
                 }
-            } else if (!std.mem.startsWith(u8, entry, "inline:") and std.mem.indexOfScalar(u8, entry, ':') != null) {
+            } else if (!std.mem.startsWith(u8, entry, "inline:") and !config.isAbsolutePath(entry) and std.mem.indexOfScalar(u8, entry, ':') != null) {
                 const colon = std.mem.indexOfScalar(u8, entry, ':').?;
                 const tag_part = entry[0..colon];
                 const file_spec = entry[colon + 1 ..];
-                if (file_spec.len > 0 and file_spec[0] != '/' and !std.mem.startsWith(u8, file_spec, "inline:")) {
-                    const new_entry = try std.fmt.allocPrint(allocator, "{s}:{s}/{s}", .{ tag_part, workspace, file_spec });
+                if (file_spec.len > 0 and !config.isAbsolutePath(file_spec) and !std.mem.eql(u8, file_spec, "-") and !std.mem.startsWith(u8, file_spec, "inline:")) {
+                    const joined = try joinWorkspacePath(allocator, workspace, file_spec);
+                    defer allocator.free(joined);
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ tag_part, joined });
                     allocator.free(entry);
                     entries[i] = new_entry;
                 }
             } else if (std.mem.lastIndexOfScalar(u8, entry, ',')) |comma| {
                 const file_spec = entry[0..comma];
                 const tag_part = entry[comma + 1 ..];
-                if (file_spec.len > 0 and file_spec[0] != '/' and !std.mem.startsWith(u8, file_spec, "inline:")) {
-                    const new_entry = try std.fmt.allocPrint(allocator, "{s}/{s},{s}", .{ workspace, file_spec, tag_part });
+                if (file_spec.len > 0 and !config.isAbsolutePath(file_spec) and !std.mem.eql(u8, file_spec, "-") and !std.mem.startsWith(u8, file_spec, "inline:")) {
+                    const joined = try joinWorkspacePath(allocator, workspace, file_spec);
+                    defer allocator.free(joined);
+                    const new_entry = try std.fmt.allocPrint(allocator, "{s},{s}", .{ joined, tag_part });
                     allocator.free(entry);
                     entries[i] = new_entry;
                 }
@@ -529,7 +537,7 @@ pub const Opt = struct {
         if (path.len < buf.len) {
             @memcpy(buf[0..path.len], path);
             buf[path.len] = 0;
-            const res = os_compat.linux.open(&buf, .{ .ACCMODE = .RDONLY }, 0);
+            const res = os_compat.linux.open(&buf, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
             const signed: isize = @bitCast(res);
             if (signed >= 0) {
                 _ = os_compat.linux.close(@intCast(signed));
@@ -540,7 +548,7 @@ pub const Opt = struct {
         const alloc_z = std.heap.c_allocator.allocSentinel(u8, path.len, 0) catch return false;
         defer std.heap.c_allocator.free(alloc_z);
         @memcpy(alloc_z[0..path.len], path);
-        const res = os_compat.linux.open(alloc_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        const res = os_compat.linux.open(alloc_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
         const signed: isize = @bitCast(res);
         if (signed >= 0) {
             _ = os_compat.linux.close(@intCast(signed));
@@ -625,11 +633,11 @@ pub const Opt = struct {
         }
 
         // Tag aliases
-        if (std.mem.eql(u8, self.default_tag, "chn") or std.mem.eql(u8, self.default_tag, "polar")) {
+        if (std.ascii.eqlIgnoreCase(self.default_tag, "chn") or std.ascii.eqlIgnoreCase(self.default_tag, "polar")) {
             if (self.default_tag_owned) self.allocator.free(self.default_tag);
             self.default_tag = "direct";
             self.default_tag_owned = false;
-        } else if (std.mem.eql(u8, self.default_tag, "gfw") or std.mem.eql(u8, self.default_tag, "trust")) {
+        } else if (std.ascii.eqlIgnoreCase(self.default_tag, "gfw") or std.ascii.eqlIgnoreCase(self.default_tag, "trust")) {
             if (self.default_tag_owned) self.allocator.free(self.default_tag);
             self.default_tag = "proxy";
             self.default_tag_owned = false;
@@ -710,13 +718,13 @@ pub const Opt = struct {
             for (cfg.rules) |r| {
                 const checkGroupTagDefined = struct {
                     fn check(opt_self: *const Opt, cfg_ref: config.ConfigFile, tname: []const u8, allow_adblock: bool) !void {
-                        const is_builtin = std.mem.eql(u8, tname, "direct") or
-                            std.mem.eql(u8, tname, "proxy") or
-                            (allow_adblock and (std.mem.eql(u8, tname, "adblock") or std.mem.eql(u8, tname, "block"))) or
-                            std.mem.eql(u8, tname, "polar") or
-                            std.mem.eql(u8, tname, "chn") or
-                            std.mem.eql(u8, tname, "gfw") or
-                            std.mem.eql(u8, tname, "trust");
+                        const is_builtin = std.ascii.eqlIgnoreCase(tname, "direct") or
+                            std.ascii.eqlIgnoreCase(tname, "proxy") or
+                            (allow_adblock and (std.ascii.eqlIgnoreCase(tname, "adblock") or std.ascii.eqlIgnoreCase(tname, "block"))) or
+                            std.ascii.eqlIgnoreCase(tname, "polar") or
+                            std.ascii.eqlIgnoreCase(tname, "chn") or
+                            std.ascii.eqlIgnoreCase(tname, "gfw") or
+                            std.ascii.eqlIgnoreCase(tname, "trust");
                         if (is_builtin) return;
 
                         var is_custom = false;
@@ -772,7 +780,7 @@ pub const Opt = struct {
                         return error.RuleUrlWithoutPath;
                     }
                     if (r.path) |p| {
-                        if (r.url == null and !std.mem.startsWith(u8, p, "inline:") and !pathExists(p)) {
+                        if (r.url == null and !std.mem.eql(u8, p, "-") and !std.mem.startsWith(u8, p, "inline:") and !pathExists(p)) {
                             std.debug.print("Error: Rule file not found: '{s}'\n", .{p});
                             return error.RuleFileNotFound;
                         }
@@ -792,7 +800,7 @@ pub const Opt = struct {
                         break;
                     }
                 }
-                if (!is_web_target and !std.mem.startsWith(u8, ab, "inline:") and !pathExists(ab)) {
+                if (!is_web_target and !std.mem.eql(u8, ab, "-") and !std.mem.startsWith(u8, ab, "inline:") and !pathExists(ab)) {
                     std.debug.print("Error: Adblock rule file not found: '{s}'\n", .{ab});
                     return error.RuleFileNotFound;
                 }
@@ -801,74 +809,78 @@ pub const Opt = struct {
 
         // Resolve CLI paths against workspace if configured (skip config-merged paths already resolved by ConfigFile)
         if (self.workspace) |ws| {
-            if (!self.bind_addr_from_config) {
-                for (self.bind_addr) |*addr| addr.* = config.resolveUnixEndpointPath(self.allocator, addr.*, ws);
-            }
-            if (!self.listen_from_config) {
-                for (self.listen) |*ep| ep.* = config.resolveUnixEndpointPath(self.allocator, ep.*, ws);
-            }
-            try resolveCliPathRange(self.allocator, self.chnlist_file, ws);
-            try resolveCliPathRange(self.allocator, self.gfwlist_file, ws);
-            const ab_cli_end = @min(self.cli_adblock_count, self.adblock_file.len);
-            try resolveCliPathRange(self.allocator, self.adblock_file[0..ab_cli_end], ws);
-            try resolveCliPathRange(self.allocator, self.upstream_rule_files, ws);
-            try resolveCliUpstreamRuleEntries(self.allocator, self.upstream_rule_entries, ws);
-            if (!self.hosts_from_config) {
-                if (self.hosts) |h| self.hosts = try resolveCliPath(self.allocator, h, ws);
-            }
-            if (!self.cache_db_from_config) {
-                if (self.cache_db) |cd| self.cache_db = try resolveCliPath(self.allocator, cd, ws);
-            }
-            if (!self.cert_file_from_config) {
-                if (self.cert_file) |cf| self.cert_file = try resolveCliPath(self.allocator, cf, ws);
-            }
-            if (!self.key_file_from_config) {
-                if (self.key_file) |kf| self.key_file = try resolveCliPath(self.allocator, kf, ws);
-            }
-            if (!self.ca_certs_from_config) {
-                if (self.ca_certs) |cc| self.ca_certs = try resolveCliPath(self.allocator, cc, ws);
-            }
-            if (!self.log_file_from_config) {
-                if (self.log_file) |lf| self.log_file = try resolveCliPath(self.allocator, lf, ws);
-            }
-            if (!self.log_dir_from_config) {
-                if (self.log_dir) |ld| self.log_dir = try resolveCliPath(self.allocator, ld, ws);
-            }
-            if (!self.log_dns_match_from_config) {
-                if (self.log_dns_match) |ldm| self.log_dns_match = try resolveCliPath(self.allocator, ldm, ws);
-            }
-            if (!self.log_dns_result_from_config) {
-                if (self.log_dns_result) |ldr| self.log_dns_result = try resolveCliPath(self.allocator, ldr, ws);
-            }
-            try resolveCliGroupDnl(self.allocator, self.group_dnl, ws);
-            if (!self.direct_dns_from_config) {
-                if (self.direct_dns) |dd| self.direct_dns = try resolveCliUpstreamListCaPaths(self.allocator, dd, ws);
-            }
-            if (!self.proxy_dns_from_config) {
-                if (self.proxy_dns) |pd| self.proxy_dns = try resolveCliUpstreamListCaPaths(self.allocator, pd, ws);
-            }
-            if (!self.fallback_dns_from_config) {
-                if (self.fallback_dns) |fd| self.fallback_dns = try resolveCliUpstreamListCaPaths(self.allocator, fd, ws);
-            }
-            try resolveCliGroupUpstreamCaPaths(self.allocator, self.group_upstream, ws);
-            if (!self.cert_pairs_from_config) {
-                for (self.cert_pairs) |*cp| {
-                    cp.cert = try resolveCliPath(self.allocator, cp.cert, ws);
-                    if (cp.key) |k| {
-                        cp.key = try resolveCliPath(self.allocator, k, ws);
+            if (ws.len > 0) {
+                if (!self.bind_addr_from_config) {
+                    for (self.bind_addr) |*addr| addr.* = config.resolveUnixEndpointPath(self.allocator, addr.*, ws);
+                }
+                if (!self.listen_from_config) {
+                    for (self.listen) |*ep| ep.* = config.resolveUnixEndpointPath(self.allocator, ep.*, ws);
+                }
+                try resolveCliPathRange(self.allocator, self.chnlist_file, ws);
+                try resolveCliPathRange(self.allocator, self.gfwlist_file, ws);
+                const ab_cli_end = @min(self.cli_adblock_count, self.adblock_file.len);
+                try resolveCliPathRange(self.allocator, self.adblock_file[0..ab_cli_end], ws);
+                try resolveCliPathRange(self.allocator, self.upstream_rule_files, ws);
+                try resolveCliUpstreamRuleEntries(self.allocator, self.upstream_rule_entries, ws);
+                if (!self.hosts_from_config) {
+                    if (self.hosts) |h| self.hosts = try resolveCliPath(self.allocator, h, ws);
+                }
+                if (!self.cache_db_from_config) {
+                    if (self.cache_db) |cd| self.cache_db = try resolveCliPath(self.allocator, cd, ws);
+                }
+                if (!self.cert_file_from_config) {
+                    if (self.cert_file) |cf| self.cert_file = try resolveCliPath(self.allocator, cf, ws);
+                }
+                if (!self.key_file_from_config) {
+                    if (self.key_file) |kf| self.key_file = try resolveCliPath(self.allocator, kf, ws);
+                }
+                if (!self.ca_certs_from_config) {
+                    if (self.ca_certs) |cc| self.ca_certs = try resolveCliPath(self.allocator, cc, ws);
+                }
+                if (!self.log_file_from_config) {
+                    if (self.log_file) |lf| self.log_file = try resolveCliPath(self.allocator, lf, ws);
+                }
+                if (!self.log_dir_from_config) {
+                    if (self.log_dir) |ld| self.log_dir = try resolveCliPath(self.allocator, ld, ws);
+                }
+                if (!self.log_dns_match_from_config) {
+                    if (self.log_dns_match) |ldm| self.log_dns_match = try resolveCliPath(self.allocator, ldm, ws);
+                }
+                if (!self.log_dns_result_from_config) {
+                    if (self.log_dns_result) |ldr| self.log_dns_result = try resolveCliPath(self.allocator, ldr, ws);
+                }
+                try resolveCliGroupDnl(self.allocator, self.group_dnl, ws);
+                if (!self.direct_dns_from_config) {
+                    if (self.direct_dns) |dd| self.direct_dns = try resolveCliUpstreamListCaPaths(self.allocator, dd, ws);
+                }
+                if (!self.proxy_dns_from_config) {
+                    if (self.proxy_dns) |pd| self.proxy_dns = try resolveCliUpstreamListCaPaths(self.allocator, pd, ws);
+                }
+                if (!self.fallback_dns_from_config) {
+                    if (self.fallback_dns) |fd| self.fallback_dns = try resolveCliUpstreamListCaPaths(self.allocator, fd, ws);
+                }
+                try resolveCliGroupUpstreamCaPaths(self.allocator, self.group_upstream, ws);
+                if (!self.cert_pairs_from_config) {
+                    for (self.cert_pairs) |*cp| {
+                        cp.cert = try resolveCliPath(self.allocator, cp.cert, ws);
+                        if (cp.key) |k| {
+                            cp.key = try resolveCliPath(self.allocator, k, ws);
+                        }
                     }
                 }
             }
         }
 
-        // Apply defaults if still empty
-        if (self.bind_addr.len == 0 and self.listen.len == 0) {
+        // Apply defaults if still empty (avoid forcing UDP/TCP 53 when only TLS/QUIC listeners are enabled)
+        const has_any_tls = self.enable_dot or self.enable_doh or self.enable_doh3 or self.enable_doq;
+        if (self.bind_addr.len == 0 and self.listen.len == 0 and (!has_any_tls or self.bind_port.len > 0)) {
             var arr = try self.allocator.alloc([]const u8, 1);
+            errdefer self.allocator.free(arr);
             arr[0] = try self.allocator.dupe(u8, "127.0.0.1");
             self.bind_addr = arr;
         }
 
-        if (self.bind_port.len == 0 and self.listen.len == 0) {
+        if (self.bind_port.len == 0 and self.listen.len == 0 and (!has_any_tls or self.bind_addr.len > 0)) {
             var arr = try self.allocator.alloc(u16, 1);
             arr[0] = 53;
             self.bind_port = arr;
@@ -1013,6 +1025,28 @@ pub const Opt = struct {
         };
     }
 
+    fn consumeOptVal(val: ?[]const u8, is_short_arg: bool, args: []const []const u8, i: *usize) ![]const u8 {
+        if (val) |v| return v;
+        if (!is_short_arg and i.* + 1 < args.len) {
+            i.* += 1;
+            return args[i.*];
+        }
+        return error.MissingOptionValue;
+    }
+
+    fn appendU16Csv(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(u16), raw: []const u8) !void {
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |item| {
+            const trimmed = std.mem.trim(u8, item, " \t");
+            if (trimmed.len == 0) return error.InvalidOptionValue;
+            const parsed = std.fmt.parseInt(u16, trimmed, 10) catch return error.InvalidOptionValue;
+            try list.append(allocator, parsed);
+            count += 1;
+        }
+        if (count == 0) return error.InvalidOptionValue;
+    }
+
     pub fn parseArgsRaw(allocator: std.mem.Allocator, args: []const []const u8) !Opt {
         var opt = Opt{ .allocator = allocator };
         errdefer opt.deinit();
@@ -1075,7 +1109,7 @@ pub const Opt = struct {
         var upstream_rule_entries_list = std.ArrayListUnmanaged([]const u8).empty;
         defer upstream_rule_entries_list.deinit(allocator);
 
-        errdefer {
+        defer {
             const str_lists = [_]*std.ArrayListUnmanaged([]const u8){
                 &bind_addrs,          &listen_list,               &iface_list,         &except_iface_list,
                 &tls_iface_list,      &tls_except_iface_list,     &tls_bind_addr_list, &adblock_list,
@@ -1161,71 +1195,37 @@ pub const Opt = struct {
                 }
 
                 if (std.mem.eql(u8, key, "--config")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |path| try freeAndAssignOptStr(allocator, &opt.config_file, path);
+                    const path = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.config_file, path);
                 } else if (std.mem.eql(u8, key, "--workspace")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |path| try freeAndAssignOptStr(allocator, &opt.workspace, path);
+                    const path = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.workspace, path);
                 } else if (std.mem.eql(u8, key, "--user-agent") or std.mem.eql(u8, key, "--user_agent")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ua| {
-                        const duped = try allocator.dupe(u8, ua);
-                        if (opt.user_agent_owned) allocator.free(opt.user_agent);
-                        opt.user_agent = duped;
-                        opt.user_agent_owned = true;
-                        opt.user_agent_explicit = true;
-                    }
+                    const ua = try consumeOptVal(val, is_short_arg, args, &i);
+                    const duped = try allocator.dupe(u8, ua);
+                    if (opt.user_agent_owned) allocator.free(opt.user_agent);
+                    opt.user_agent = duped;
+                    opt.user_agent_owned = true;
+                    opt.user_agent_explicit = true;
                 } else if (std.mem.eql(u8, key, "--bind-addr") or std.mem.eql(u8, key, "--bind-address") or
                     std.mem.eql(u8, key, "--listen-address"))
                 {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |addrs| try appendCommaSplit(allocator, &bind_addrs, addrs);
+                    const addrs = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &bind_addrs, addrs);
                 } else if (std.mem.eql(u8, key, "--port") or std.mem.eql(u8, key, "--bind-port") or
                     std.mem.eql(u8, key, "--dns-port"))
                 {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ports| {
-                        var it = std.mem.splitScalar(u8, ports, ',');
-                        while (it.next()) |item| {
-                            const trimmed = std.mem.trim(u8, item, " \t");
-                            if (std.fmt.parseInt(u16, trimmed, 10)) |p| {
-                                try bind_ports.append(allocator, p);
-                            } else |_| {}
-                        }
-                    }
+                    const ports = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &bind_ports, ports);
                 } else if (std.mem.eql(u8, key, "--listen")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |l| try appendCommaSplit(allocator, &listen_list, l);
+                    const l = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &listen_list, l);
                 } else if (std.mem.eql(u8, key, "--interface")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |iface| try appendCommaSplit(allocator, &iface_list, iface);
+                    const iface = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &iface_list, iface);
                 } else if (std.mem.eql(u8, key, "--except-interface")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |iface| try appendCommaSplit(allocator, &except_iface_list, iface);
+                    const iface = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &except_iface_list, iface);
                 } else if (std.mem.eql(u8, key, "--bind-interfaces")) {
                     opt.bind_interfaces = true;
                 } else if (std.mem.eql(u8, key, "--bind-dynamic") or std.mem.eql(u8, key, "--bind")) {
@@ -1237,77 +1237,45 @@ pub const Opt = struct {
                 } else if (std.mem.eql(u8, key, "--reuse-port")) {
                     opt.reuse_port = true;
                 } else if (std.mem.eql(u8, key, "--direct-dns") or std.mem.eql(u8, key, "--china-dns") or std.mem.eql(u8, key, "--polar-dns")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        const san = try sanitizeServerString(allocator, s);
-                        if (opt.direct_dns) |old| allocator.free(old);
-                        opt.direct_dns = san;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const san = try sanitizeServerString(allocator, s);
+                    if (opt.direct_dns) |old| allocator.free(old);
+                    opt.direct_dns = san;
                 } else if (std.mem.eql(u8, key, "--direct-dns-all") or std.mem.eql(u8, key, "--china-dns-all") or std.mem.eql(u8, key, "--polar-dns-all")) {
                     opt.direct_dns_all = true;
                 } else if (std.mem.eql(u8, key, "--proxy-dns") or std.mem.eql(u8, key, "--trust-dns")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        const san = try sanitizeServerString(allocator, s);
-                        if (opt.proxy_dns) |old| allocator.free(old);
-                        opt.proxy_dns = san;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const san = try sanitizeServerString(allocator, s);
+                    if (opt.proxy_dns) |old| allocator.free(old);
+                    opt.proxy_dns = san;
                 } else if (std.mem.eql(u8, key, "--proxy-dns-all") or std.mem.eql(u8, key, "--trust-dns-all")) {
                     opt.proxy_dns_all = true;
                 } else if (std.mem.eql(u8, key, "--fallback-dns")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        const san = try sanitizeServerString(allocator, s);
-                        if (opt.fallback_dns) |old| allocator.free(old);
-                        opt.fallback_dns = san;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const san = try sanitizeServerString(allocator, s);
+                    if (opt.fallback_dns) |old| allocator.free(old);
+                    opt.fallback_dns = san;
                 } else if (std.mem.eql(u8, key, "--fallback-dns-all")) {
                     opt.fallback_dns_all = true;
                 } else if (std.mem.eql(u8, key, "--adblock")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |path| try appendCommaSplit(allocator, &adblock_list, path);
+                    const path = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &adblock_list, path);
                 } else if (std.mem.eql(u8, key, "--chnlist-file") or std.mem.eql(u8, key, "--directlist-file") or std.mem.eql(u8, key, "--polarlist-file")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |path| try appendCommaSplit(allocator, &chnlist_list, path);
+                    const path = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &chnlist_list, path);
                 } else if (std.mem.eql(u8, key, "--gfwlist-file")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |path| try appendCommaSplit(allocator, &gfwlist_list, path);
+                    const path = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &gfwlist_list, path);
                 } else if (std.mem.eql(u8, key, "--default-tag")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |tag| {
-                        const duped = try allocator.dupe(u8, tag);
-                        if (opt.default_tag_owned) allocator.free(opt.default_tag);
-                        opt.default_tag = duped;
-                        opt.default_tag_owned = true;
-                        opt.default_tag_explicit = true;
-                    }
+                    const tag = try consumeOptVal(val, is_short_arg, args, &i);
+                    const duped = try allocator.dupe(u8, tag);
+                    if (opt.default_tag_owned) allocator.free(opt.default_tag);
+                    opt.default_tag = duped;
+                    opt.default_tag_owned = true;
+                    opt.default_tag_explicit = true;
                 } else if (std.mem.eql(u8, key, "--direct-sets") or std.mem.eql(u8, key, "--chn-sets") or std.mem.eql(u8, key, "--add-tagchn-ip") or std.mem.eql(u8, key, "--polar-sets") or std.mem.eql(u8, key, "--add-tagdirect-ip") or std.mem.eql(u8, key, "--add-tagpolar-ip")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |sets| try appendCommaSplit(allocator, &direct_sets_list, sets);
+                    const sets = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &direct_sets_list, sets);
                 } else if (std.mem.eql(u8, key, "--chnlist-first") or std.mem.eql(u8, key, "--directlist-first") or std.mem.eql(u8, key, "--polarlist-first")) {
                     opt.chnlist_first = true;
                 } else if (std.mem.eql(u8, key, "--noip-as-directip") or std.mem.eql(u8, key, "--noip-as-polarip") or std.mem.eql(u8, key, "--noip-as-chnip")) {
@@ -1323,569 +1291,301 @@ pub const Opt = struct {
                         std.debug.print("Warning: --fair-mode / -f is deprecated and ignored in this version.\n", .{});
                     }
                 } else if (std.mem.eql(u8, key, "--proxy-sets") or std.mem.eql(u8, key, "--gfw-sets") or std.mem.eql(u8, key, "--add-taggfw-ip")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |sets| try appendCommaSplit(allocator, &proxy_sets_list, sets);
+                    const sets = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &proxy_sets_list, sets);
                 } else if (std.mem.eql(u8, key, "--no-ipv6")) {
                     const v = val orelse if (!is_short_arg and i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-') blk: {
                         i += 1;
                         break :blk args[i];
                     } else null;
-                    if (opt.no_ipv6) |old| allocator.free(old);
-                    opt.no_ipv6 = if (v) |s| try allocator.dupe(u8, s) else try allocator.dupe(u8, "all");
+                    try freeAndAssignOptStr(allocator, &opt.no_ipv6, v orelse "all");
                 } else if (std.mem.eql(u8, key, "--filter-qtype")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |types| {
-                        var it = std.mem.splitScalar(u8, types, ',');
-                        while (it.next()) |item| {
-                            if (std.fmt.parseInt(u16, std.mem.trim(u8, item, " \t"), 10)) |qt| {
-                                try filter_qtype_list.append(allocator, qt);
-                            } else |_| {}
-                        }
-                    }
+                    const types = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &filter_qtype_list, types);
                 } else if (std.mem.eql(u8, key, "--cache")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.cache_size = std.fmt.parseInt(usize, s, 10) catch 0;
-                        opt.cache_size_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cache_size = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.cache_size_explicit = true;
                 } else if (std.mem.eql(u8, key, "--verdict-cache")) {
-                    _ = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
+                    _ = try consumeOptVal(val, is_short_arg, args, &i);
                     if (!warned_verdict) {
                         warned_verdict = true;
                         std.debug.print("Warning: --verdict-cache and --verdict-cache-db are deprecated and ignored because verdict-based routing has been discarded.\n", .{});
                     }
                 } else if (std.mem.eql(u8, key, "--cache-stale")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.cache_stale = std.fmt.parseInt(i32, s, 10) catch 0;
-                        opt.cache_stale_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cache_stale = std.fmt.parseInt(i32, s, 10) catch return error.InvalidOptionValue;
+                    opt.cache_stale_explicit = true;
                 } else if (std.mem.eql(u8, key, "--cache-refresh")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        if (std.fmt.parseInt(u32, s, 10)) |r| {
-                            if (r > 100) return error.InvalidCacheConfig;
-                            opt.cache_refresh = @intCast(r);
-                        } else |_| {
-                            opt.cache_refresh = null;
-                        }
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const r = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    if (r > 100) return error.InvalidCacheConfig;
+                    opt.cache_refresh = @intCast(r);
                 } else if (std.mem.eql(u8, key, "--cache-nodata-ttl")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.cache_nodata_ttl = std.fmt.parseInt(u32, s, 10) catch 60;
-                        opt.cache_nodata_ttl_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cache_nodata_ttl = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.cache_nodata_ttl_explicit = true;
                 } else if (std.mem.eql(u8, key, "--cache-min-ttl")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| opt.cache_min_ttl = std.fmt.parseInt(u32, s, 10) catch null;
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cache_min_ttl = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
                 } else if (std.mem.eql(u8, key, "--cache-max-ttl")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| opt.cache_max_ttl = std.fmt.parseInt(u32, s, 10) catch null;
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cache_max_ttl = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
                 } else if (std.mem.eql(u8, key, "--cache-db")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.cache_db, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.cache_db, s);
                 } else if (std.mem.eql(u8, key, "--verdict-cache-db")) {
-                    _ = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
+                    _ = try consumeOptVal(val, is_short_arg, args, &i);
                     if (!warned_verdict) {
                         warned_verdict = true;
                         std.debug.print("Warning: --verdict-cache and --verdict-cache-db are deprecated and ignored because verdict-based routing has been discarded.\n", .{});
                     }
                 } else if (std.mem.eql(u8, key, "--cache-ignore")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |domains| try appendCommaSplit(allocator, &cache_ignore_list, domains);
+                    const domains = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &cache_ignore_list, domains);
                 } else if (std.mem.eql(u8, key, "--hosts")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.hosts, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.hosts, s);
                 } else if (std.mem.eql(u8, key, "--dns-rr-ip")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try appendDupedStr(allocator, &dns_rr_ip_list, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendDupedStr(allocator, &dns_rr_ip_list, s);
                 } else if (std.mem.eql(u8, key, "--no-ipset-blacklist")) {
                     opt.no_ipset_blacklist = true;
                 } else if (std.mem.eql(u8, key, "--timeout-sec")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
                     if (!warned_timeout_sec) {
                         warned_timeout_sec = true;
                         std.debug.print("Warning: --timeout-sec / -o is deprecated. Please use --timeout-ms instead.\n", .{});
                     }
-                    if (v) |s| {
-                        if (std.fmt.parseInt(u32, s, 10)) |sec| {
-                            if (!opt.timeout_ms_flag_explicit) {
-                                opt.timeout_ms = sec *| 1000;
-                            }
-                            opt.timeout_ms_explicit = true;
-                        } else |_| {}
+                    const sec = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    if (!opt.timeout_ms_flag_explicit) {
+                        opt.timeout_ms = sec *| 1000;
                     }
+                    opt.timeout_ms_explicit = true;
                 } else if (std.mem.eql(u8, key, "--timeout-ms")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.timeout_ms = std.fmt.parseInt(u32, s, 10) catch 1000;
-                        opt.timeout_ms_explicit = true;
-                        opt.timeout_ms_flag_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.timeout_ms = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.timeout_ms_explicit = true;
+                    opt.timeout_ms_flag_explicit = true;
                 } else if (std.mem.eql(u8, key, "--tcp-idle-timeout-ms")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.tcp_idle_timeout_ms = std.fmt.parseInt(u32, s, 10) catch 10000;
-                        opt.tcp_idle_timeout_ms_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.tcp_idle_timeout_ms = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.tcp_idle_timeout_ms_explicit = true;
                 } else if (std.mem.eql(u8, key, "--quic-idle-timeout-ms")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.quic_idle_timeout_ms = std.fmt.parseInt(u32, s, 10) catch 30000;
-                        opt.quic_idle_timeout_ms_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.quic_idle_timeout_ms = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.quic_idle_timeout_ms_explicit = true;
                 } else if (std.mem.eql(u8, key, "--queue-timeout-ms") or std.mem.eql(u8, key, "--queue-timeout")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.queue_timeout_ms = std.fmt.parseInt(u32, s, 10) catch 2000;
-                        opt.queue_timeout_ms_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.queue_timeout_ms = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.queue_timeout_ms_explicit = true;
                 } else if (std.mem.eql(u8, key, "--max-concurrent-queries")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.max_concurrent_queries = std.fmt.parseInt(usize, s, 10) catch 1000;
-                        opt.max_concurrent_queries_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.max_concurrent_queries = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.max_concurrent_queries_explicit = true;
                 } else if (std.mem.eql(u8, key, "--max-client-connections")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.max_client_connections = std.fmt.parseInt(usize, s, 10) catch 1024;
-                        opt.max_client_connections_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.max_client_connections = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.max_client_connections_explicit = true;
                 } else if (std.mem.eql(u8, key, "--thread-stack-size")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        if (config.parseSize(s)) |sz| {
-                            if (std.math.cast(usize, sz)) |usz| {
-                                opt.thread_stack_size = usz;
-                                opt.thread_stack_size_explicit = true;
-                            }
-                        }
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const sz = config.parseSize(s) orelse return error.InvalidOptionValue;
+                    opt.thread_stack_size = std.math.cast(usize, sz) orelse return error.InvalidOptionValue;
+                    opt.thread_stack_size_explicit = true;
                 } else if (std.mem.eql(u8, key, "--h3-profile")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.h3_profile, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.h3_profile, s);
+                    if (std.ascii.eqlIgnoreCase(s, "low")) {
+                        opt.h3_low_memory = true;
+                    }
                 } else if (std.mem.eql(u8, key, "--h3-low-memory")) {
                     opt.h3_low_memory = true;
                 } else if (std.mem.eql(u8, key, "--worker-threads") or std.mem.eql(u8, key, "--threads")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| opt.worker_threads = std.fmt.parseInt(usize, s, 10) catch null;
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.worker_threads = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
                 } else if (std.mem.eql(u8, key, "--verbose")) {
                     opt.verbose = true;
                 } else if (std.mem.eql(u8, key, "--log-level")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ll| try freeAndAssignOptStr(allocator, &opt.log_level, ll);
+                    const ll = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_level, ll);
                 } else if (std.mem.eql(u8, key, "--log-file")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.log_file, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_file, s);
                 } else if (std.mem.eql(u8, key, "--log-dir")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.log_dir, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_dir, s);
                 } else if (std.mem.eql(u8, key, "--log-rotation-period")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.log_rotation_period, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_rotation_period, s);
                 } else if (std.mem.eql(u8, key, "--log-rotation-size")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        if (config.parseSize(s)) |sz| {
-                            opt.log_rotation_size = sz;
-                            opt.log_rotation_size_explicit = true;
-                        }
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.log_rotation_size = config.parseSize(s) orelse return error.InvalidOptionValue;
+                    opt.log_rotation_size_explicit = true;
                 } else if (std.mem.eql(u8, key, "--log-max-files")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.log_max_files = std.fmt.parseInt(usize, s, 10) catch 10;
-                        opt.log_max_files_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.log_max_files = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.log_max_files_explicit = true;
                 } else if (std.mem.eql(u8, key, "--log-dns-match")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.log_dns_match, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_dns_match, s);
                 } else if (std.mem.eql(u8, key, "--log-dns-result")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.log_dns_result, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.log_dns_result, s);
                 } else if (std.mem.eql(u8, key, "--enable-dot")) {
                     opt.enable_dot = true;
                 } else if (std.mem.eql(u8, key, "--dot-port") or std.mem.eql(u8, key, "--tls-port")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ports| {
-                        var it = std.mem.splitScalar(u8, ports, ',');
-                        while (it.next()) |item| {
-                            if (std.fmt.parseInt(u16, std.mem.trim(u8, item, " \t"), 10)) |p| {
-                                try dot_ports.append(allocator, p);
-                            } else |_| {}
-                        }
-                    }
+                    const ports = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &dot_ports, ports);
                 } else if (std.mem.eql(u8, key, "--enable-doh")) {
                     opt.enable_doh = true;
                 } else if (std.mem.eql(u8, key, "--doh-path")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |p| {
-                        const duped = try allocator.dupe(u8, p);
-                        if (opt.doh_path_owned) allocator.free(opt.doh_path);
-                        opt.doh_path = duped;
-                        opt.doh_path_owned = true;
-                        opt.doh_path_explicit = true;
-                    }
+                    const p = try consumeOptVal(val, is_short_arg, args, &i);
+                    const duped = try allocator.dupe(u8, p);
+                    if (opt.doh_path_owned) allocator.free(opt.doh_path);
+                    opt.doh_path = duped;
+                    opt.doh_path_owned = true;
+                    opt.doh_path_explicit = true;
                 } else if (std.mem.eql(u8, key, "--doh-port")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ports| {
-                        var it = std.mem.splitScalar(u8, ports, ',');
-                        while (it.next()) |item| {
-                            if (std.fmt.parseInt(u16, std.mem.trim(u8, item, " \t"), 10)) |p| {
-                                try doh_ports.append(allocator, p);
-                            } else |_| {}
-                        }
-                    }
+                    const ports = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &doh_ports, ports);
                 } else if (std.mem.eql(u8, key, "--enable-doh3")) {
                     opt.enable_doh3 = true;
                 } else if (std.mem.eql(u8, key, "--doh3-port")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ports| {
-                        var it = std.mem.splitScalar(u8, ports, ',');
-                        while (it.next()) |item| {
-                            if (std.fmt.parseInt(u16, std.mem.trim(u8, item, " \t"), 10)) |p| {
-                                try doh3_ports.append(allocator, p);
-                            } else |_| {}
-                        }
-                    }
+                    const ports = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &doh3_ports, ports);
                 } else if (std.mem.eql(u8, key, "--enable-doq")) {
                     opt.enable_doq = true;
                 } else if (std.mem.eql(u8, key, "--doq-port")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ports| {
-                        var it = std.mem.splitScalar(u8, ports, ',');
-                        while (it.next()) |item| {
-                            if (std.fmt.parseInt(u16, std.mem.trim(u8, item, " \t"), 10)) |p| {
-                                try doq_ports.append(allocator, p);
-                            } else |_| {}
-                        }
-                    }
+                    const ports = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendU16Csv(allocator, &doq_ports, ports);
                 } else if (std.mem.eql(u8, key, "--cert-file")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.cert_file, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.cert_file, s);
                 } else if (std.mem.eql(u8, key, "--key-file")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| try freeAndAssignOptStr(allocator, &opt.key_file, s);
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.key_file, s);
                 } else if (std.mem.eql(u8, key, "--strict-sni")) {
                     opt.strict_sni = true;
                 } else if (std.mem.eql(u8, key, "--cert-pair")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |cp_str| try appendCertPairs(allocator, &cert_pairs_list, cp_str);
+                    const cp_str = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCertPairs(allocator, &cert_pairs_list, cp_str);
                 } else if (std.mem.eql(u8, key, "--cert-verify")) {
                     opt.cert_verify = true;
                 } else if (std.mem.eql(u8, key, "--ca-certs")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ca| try freeAndAssignOptStr(allocator, &opt.ca_certs, ca);
+                    const ca = try consumeOptVal(val, is_short_arg, args, &i);
+                    try freeAndAssignOptStr(allocator, &opt.ca_certs, ca);
                 } else if (std.mem.eql(u8, key, "--tls-interface")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ifaces| try appendCommaSplit(allocator, &tls_iface_list, ifaces);
+                    const ifaces = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &tls_iface_list, ifaces);
                 } else if (std.mem.eql(u8, key, "--tls-except-interface")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |ifaces| try appendCommaSplit(allocator, &tls_except_iface_list, ifaces);
+                    const ifaces = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &tls_except_iface_list, ifaces);
                 } else if (std.mem.eql(u8, key, "--tls-bind-interfaces")) {
                     opt.tls_bind_interfaces = true;
                 } else if (std.mem.eql(u8, key, "--tls-bind-dynamic") or std.mem.eql(u8, key, "--tls-bind")) {
                     opt.tls_bind_dynamic = true;
                 } else if (std.mem.eql(u8, key, "--tls-bind-addr") or std.mem.eql(u8, key, "--tls-bind-address") or std.mem.eql(u8, key, "--tls-listen-address")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |addrs| try appendCommaSplit(allocator, &tls_bind_addr_list, addrs);
+                    const addrs = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendCommaSplit(allocator, &tls_bind_addr_list, addrs);
                 } else if (std.mem.eql(u8, key, "--no-tls-ipv6-link-local")) {
                     opt.no_tls_ipv6_link_local = true;
                 } else if (std.mem.eql(u8, key, "--enable-tls12")) {
                     opt.enable_tls12 = true;
                 } else if (std.mem.eql(u8, key, "--group")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |g| try appendDupedStr(allocator, &groups_list, g);
+                    const g = try consumeOptVal(val, is_short_arg, args, &i);
+                    try appendDupedStr(allocator, &groups_list, g);
                 } else if (std.mem.eql(u8, key, "--group-upstream")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |gu| {
-                        const norm = try normalizeGroupEntry(allocator, gu);
+                    const gu = try consumeOptVal(val, is_short_arg, args, &i);
+                    const norm = try normalizeGroupEntry(allocator, gu);
+                    if (std.mem.indexOfScalar(u8, norm, '=')) |eq| {
+                        defer allocator.free(norm);
+                        const group_part = norm[0..eq];
+                        const srv_part = norm[eq + 1 ..];
+                        const san_srv = try sanitizeServerString(allocator, srv_part);
+                        defer allocator.free(san_srv);
+                        const rebuilt = try std.fmt.allocPrint(allocator, "{s}={s}", .{ group_part, san_srv });
+                        try appendOwnedStr(allocator, &group_upstream_list, rebuilt);
+                    } else {
                         try appendOwnedStr(allocator, &group_upstream_list, norm);
                     }
                 } else if (std.mem.eql(u8, key, "--group-dnl")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |gd| {
-                        const norm = try normalizeGroupEntry(allocator, gd);
-                        defer allocator.free(norm);
-                        if (std.mem.indexOfScalar(u8, norm, '=')) |eq| {
-                            const tag_part = norm[0..eq];
-                            const files_part = norm[eq + 1 ..];
-                            var fit = std.mem.splitScalar(u8, files_part, ',');
-                            while (fit.next()) |f_raw| {
-                                const f_trim = std.mem.trim(u8, f_raw, " \t");
-                                if (f_trim.len > 0) {
-                                    const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_part, f_trim });
-                                    try appendOwnedStr(allocator, &group_dnl_list, entry);
-                                }
+                    const gd = try consumeOptVal(val, is_short_arg, args, &i);
+                    const norm = try normalizeGroupEntry(allocator, gd);
+                    defer allocator.free(norm);
+                    if (std.mem.indexOfScalar(u8, norm, '=')) |eq| {
+                        const tag_part = norm[0..eq];
+                        const files_part = norm[eq + 1 ..];
+                        var fit = std.mem.splitScalar(u8, files_part, ',');
+                        while (fit.next()) |f_raw| {
+                            const f_trim = std.mem.trim(u8, f_raw, " \t");
+                            if (f_trim.len > 0) {
+                                const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_part, f_trim });
+                                try appendOwnedStr(allocator, &group_dnl_list, entry);
                             }
-                        } else {
-                            try appendDupedStr(allocator, &group_dnl_list, norm);
                         }
+                    } else {
+                        try appendDupedStr(allocator, &group_dnl_list, norm);
                     }
                 } else if (std.mem.eql(u8, key, "--group-sets") or std.mem.eql(u8, key, "--group-ipset")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |gs| {
-                        const norm = try normalizeGroupEntry(allocator, gs);
-                        try appendOwnedStr(allocator, &group_sets_list, norm);
-                    }
+                    const gs = try consumeOptVal(val, is_short_arg, args, &i);
+                    const norm = try normalizeGroupEntry(allocator, gs);
+                    try appendOwnedStr(allocator, &group_sets_list, norm);
                 } else if (std.mem.eql(u8, key, "--group-upstream-all")) {
                     opt.group_upstream_all = true;
                 } else if (std.mem.eql(u8, key, "--out-mark")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| opt.out_mark = std.fmt.parseInt(u32, s, 0) catch null;
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.out_mark = std.fmt.parseInt(u32, s, 0) catch return error.InvalidOptionValue;
                 } else if (std.mem.eql(u8, key, "--repeat-times")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.repeat_times = std.fmt.parseInt(u8, s, 10) catch 1;
-                        opt.repeat_times_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.repeat_times = std.fmt.parseInt(u8, s, 10) catch return error.InvalidOptionValue;
+                    opt.repeat_times_explicit = true;
                 } else if (std.mem.eql(u8, key, "--rtt-samples")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.rtt_samples = std.fmt.parseInt(u32, s, 10) catch 9;
-                        opt.rtt_samples_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.rtt_samples = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.rtt_samples_explicit = true;
                 } else if (std.mem.eql(u8, key, "--rtt-failure-penalty")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.rtt_failure_penalty = std.fmt.parseInt(u32, s, 10) catch 1000;
-                        opt.rtt_failure_penalty_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.rtt_failure_penalty = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.rtt_failure_penalty_explicit = true;
                 } else if (std.mem.eql(u8, key, "--rtt-probe-interval")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.rtt_probe_interval = std.fmt.parseInt(u64, s, 10) catch 15;
-                        opt.rtt_probe_interval_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.rtt_probe_interval = std.fmt.parseInt(u64, s, 10) catch return error.InvalidOptionValue;
+                    opt.rtt_probe_interval_explicit = true;
                 } else if (std.mem.eql(u8, key, "--rtt-probe-timeout-ms") or std.mem.eql(u8, key, "--rtt-probe-timeout")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.rtt_probe_timeout_ms = std.fmt.parseInt(u64, s, 10) catch 2000;
-                        opt.rtt_probe_timeout_ms_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.rtt_probe_timeout_ms = std.fmt.parseInt(u64, s, 10) catch return error.InvalidOptionValue;
+                    opt.rtt_probe_timeout_ms_explicit = true;
                 } else if (std.mem.eql(u8, key, "--cleanup-interval") or std.mem.eql(u8, key, "--cache-cleanup-interval")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.cleanup_interval = std.fmt.parseInt(u32, s, 10) catch 600;
-                        opt.cleanup_interval_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.cleanup_interval = std.fmt.parseInt(u32, s, 10) catch return error.InvalidOptionValue;
+                    opt.cleanup_interval_explicit = true;
                 } else if (std.mem.eql(u8, key, "--max-upstream-conns")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.max_upstream_conns = std.fmt.parseInt(usize, s, 10) catch 16;
-                        opt.max_upstream_conns_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.max_upstream_conns = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.max_upstream_conns_explicit = true;
                 } else if (std.mem.eql(u8, key, "--max-background-refreshes")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        opt.max_background_refreshes = std.fmt.parseInt(usize, s, 10) catch 256;
-                        opt.max_background_refreshes_explicit = true;
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.max_background_refreshes = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.max_background_refreshes_explicit = true;
                 } else if (std.mem.eql(u8, key, "--socket-buffer-size")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |s| {
-                        if (config.parseSize(s)) |sz| {
-                            if (std.math.cast(usize, sz)) |usz| {
-                                opt.socket_buffer_size = usz;
-                                opt.socket_buffer_size_explicit = true;
-                            }
-                        }
-                    }
+                    const s = try consumeOptVal(val, is_short_arg, args, &i);
+                    const sz = config.parseSize(s) orelse return error.InvalidOptionValue;
+                    opt.socket_buffer_size = std.math.cast(usize, sz) orelse return error.InvalidOptionValue;
+                    opt.socket_buffer_size_explicit = true;
                 } else if (std.mem.eql(u8, key, "--upstream-rule")) {
-                    const v = val orelse if (!is_short_arg and i + 1 < args.len) blk: {
-                        i += 1;
-                        break :blk args[i];
-                    } else null;
-                    if (v) |rule| {
-                        opt.has_upstream_rule = true;
-                        try appendDupedStr(allocator, &upstream_rule_entries_list, rule);
-                        if (std.mem.lastIndexOfScalar(u8, rule, '@')) |at_idx| {
-                            const file_spec = rule[0..at_idx];
-                            const tag_name = rule[at_idx + 1 ..];
-                            const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_name, file_spec });
-                            try appendOwnedStr(allocator, &group_dnl_list, entry);
-                        } else if (std.mem.indexOfScalar(u8, rule, '=') != null or (!std.mem.startsWith(u8, rule, "inline:") and std.mem.indexOfScalar(u8, rule, ':') != null)) {
-                            const norm = try normalizeGroupEntry(allocator, rule);
-                            try appendOwnedStr(allocator, &group_dnl_list, norm);
-                        } else {
-                            try appendDupedStr(allocator, &upstream_rule_files_list, rule);
-                        }
+                    const rule = try consumeOptVal(val, is_short_arg, args, &i);
+                    opt.has_upstream_rule = true;
+                    try appendDupedStr(allocator, &upstream_rule_entries_list, rule);
+                    if (std.mem.lastIndexOfScalar(u8, rule, '@')) |at_idx| {
+                        const file_spec = rule[0..at_idx];
+                        const tag_name = rule[at_idx + 1 ..];
+                        const entry = try std.fmt.allocPrint(allocator, "{s}={s}", .{ tag_name, file_spec });
+                        try appendOwnedStr(allocator, &group_dnl_list, entry);
+                    } else if (std.mem.indexOfScalar(u8, rule, '=') != null or (!std.mem.startsWith(u8, rule, "inline:") and !config.isAbsolutePath(rule) and std.mem.indexOfScalar(u8, rule, ':') != null)) {
+                        const norm = try normalizeGroupEntry(allocator, rule);
+                        try appendOwnedStr(allocator, &group_dnl_list, norm);
+                    } else {
+                        try appendDupedStr(allocator, &upstream_rule_files_list, rule);
                     }
                 } else {
                     return error.InvalidOption;
@@ -2365,32 +2065,7 @@ pub const Opt = struct {
     }
 };
 
-fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_size: usize) ![]u8 {
-    var path_z: [512:0]u8 = undefined;
-    if (path.len >= path_z.len) return error.NameTooLong;
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-
-    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .RDONLY }, 0);
-    const signed_res: isize = @bitCast(res);
-    if (signed_res < 0) return error.FileNotFound;
-    const fd: i32 = @intCast(signed_res);
-    defer _ = os_compat.linux.close(fd);
-
-    var list = std.ArrayListUnmanaged(u8).empty;
-    defer list.deinit(allocator);
-
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const rc = os_compat.linux.read(fd, &chunk, chunk.len);
-        const signed: isize = @bitCast(rc);
-        if (signed <= 0) break;
-        const n: usize = @intCast(signed);
-        if (list.items.len + n > max_size) return error.FileTooBig;
-        try list.appendSlice(allocator, chunk[0..n]);
-    }
-    return try list.toOwnedSlice(allocator);
-}
+const readFileAlloc = config.readFileAlloc;
 
 // --------------------------------------------------------------------------------
 // Tests
@@ -2437,6 +2112,7 @@ test "opt: mutually exclusive bind flags" {
 }
 
 test "opt: merge with TOML config" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\[listeners]
@@ -2478,6 +2154,7 @@ test "opt: merge with TOML config" {
 }
 
 test "opt: explicit CLI flags with default values are not overwritten by config" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\[limits]
@@ -2555,23 +2232,25 @@ test "opt: mergeConfig maps limits.max_client_connections and queue_timeout_ms f
     const allocator = std.testing.allocator;
 
     // TOML mapping
-    const toml_text =
-        \\[limits]
-        \\max_client_connections = 512
-        \\queue_timeout_ms = 1500
-        \\rtt_probe_interval = 15
-        \\rtt_probe_timeout_ms = 1800
-    ;
-    var cfg_toml = try config.ConfigFile.parse(allocator, toml_text, "test.toml");
-    defer cfg_toml.deinit();
+    if (build_info.enable_toml) {
+        const toml_text =
+            \\[limits]
+            \\max_client_connections = 512
+            \\queue_timeout_ms = 1500
+            \\rtt_probe_interval = 15
+            \\rtt_probe_timeout_ms = 1800
+        ;
+        var cfg_toml = try config.ConfigFile.parse(allocator, toml_text, "test.toml");
+        defer cfg_toml.deinit();
 
-    var opt_toml = try Opt.parseArgsRaw(allocator, &.{});
-    defer opt_toml.deinit();
-    try opt_toml.mergeConfig(&cfg_toml);
-    try std.testing.expectEqual(@as(usize, 512), opt_toml.max_client_connections);
-    try std.testing.expectEqual(@as(u32, 1500), opt_toml.queue_timeout_ms);
-    try std.testing.expectEqual(@as(u64, 15), opt_toml.rtt_probe_interval);
-    try std.testing.expectEqual(@as(u64, 1800), opt_toml.rtt_probe_timeout_ms);
+        var opt_toml = try Opt.parseArgsRaw(allocator, &.{});
+        defer opt_toml.deinit();
+        try opt_toml.mergeConfig(&cfg_toml);
+        try std.testing.expectEqual(@as(usize, 512), opt_toml.max_client_connections);
+        try std.testing.expectEqual(@as(u32, 1500), opt_toml.queue_timeout_ms);
+        try std.testing.expectEqual(@as(u64, 15), opt_toml.rtt_probe_interval);
+        try std.testing.expectEqual(@as(u64, 1800), opt_toml.rtt_probe_timeout_ms);
+    }
 
     // YAML mapping
     if (@import("build_info").enable_yaml) {
@@ -2650,6 +2329,7 @@ test "opt: parse advanced CLI flags" {
 }
 
 test "opt: load and merge examples/config.toml" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content = readFileAlloc(allocator, "examples/config.toml", 1024 * 1024) catch return;
     defer allocator.free(toml_content);
@@ -3206,6 +2886,7 @@ test "opt: short-flag grouping, attached values, comma/semicolon splitting, and 
 }
 
 test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no double-prefixing" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_content =
         \\workspace = "."
@@ -3274,6 +2955,7 @@ test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no do
 }
 
 test "opt: validation errors (reserved groups, fallback protocol, structured config rules)" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
 
     // 1. Reserved group names "block" and "none"
@@ -3412,6 +3094,7 @@ test "opt: helpText includes VERSION once without duplicating commit or features
 }
 
 test "opt: custom group empty servers validation and CLI unix socket workspace resolution" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
 
     // 1. Custom group defined in config without servers and without CLI --group-upstream must fail validation
@@ -3457,6 +3140,7 @@ test "opt: custom group empty servers validation and CLI unix socket workspace r
 }
 
 test "opt: rule tag aliases block and trust, CLI ca= workspace resolution, and cert_pairs_from_config" {
+    if (!build_info.enable_toml) return;
     const allocator = std.testing.allocator;
     const toml_rules =
         \\workspace = "subws"
@@ -3510,4 +3194,32 @@ test "opt: '-' path exemption, --timeout-sec saturation, and cache TTL/refresh v
 
     try std.testing.expectError(error.InvalidCacheConfig, Opt.parseArgs(allocator, &.{ "--cache-refresh", "120" }));
     try std.testing.expectError(error.InvalidCacheConfig, Opt.parseArgs(allocator, &.{ "--cache-min-ttl", "300", "--cache-max-ttl", "60" }));
+}
+
+test "opt: reject missing/invalid CLI values, case-insensitive CHN alias, and DoT-only default listeners" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectError(error.MissingOptionValue, Opt.parseArgs(allocator, &.{"--port"}));
+    try std.testing.expectError(error.MissingOptionValue, Opt.parseArgs(allocator, &.{"-p"}));
+    try std.testing.expectError(error.InvalidOptionValue, Opt.parseArgs(allocator, &.{ "--port", "abc" }));
+    try std.testing.expectError(error.InvalidOptionValue, Opt.parseArgs(allocator, &.{ "--cache-refresh", "bad" }));
+    try std.testing.expectError(error.InvalidOptionValue, Opt.parseArgs(allocator, &.{ "--log-rotation-size", "not-a-size" }));
+
+    // Case-insensitive built-in alias normalization
+    var o_tag = try Opt.parseArgs(allocator, &.{ "--default-tag", "CHN" });
+    defer o_tag.deinit();
+    try std.testing.expectEqualStrings("direct", o_tag.default_tag);
+
+    // Enabling DoT alone must not force plain 127.0.0.1:53
+    var o_dot = try Opt.parseArgs(allocator, &.{"--enable-dot"});
+    defer o_dot.deinit();
+    try std.testing.expectEqual(@as(usize, 0), o_dot.bind_addr.len);
+    try std.testing.expectEqual(@as(usize, 0), o_dot.bind_port.len);
+    try std.testing.expectEqual(@as(usize, 1), o_dot.dot_port.len);
+    try std.testing.expectEqual(@as(u16, 853), o_dot.dot_port[0]);
+
+    // Trailing slash workspace normalization without double-slash
+    var o_ws = try Opt.parseArgs(allocator, &.{ "-w", "/var/polardns/", "--log-file", ".\\app.log" });
+    defer o_ws.deinit();
+    try std.testing.expectEqualStrings("/var/polardns/app.log", o_ws.log_file.?);
 }

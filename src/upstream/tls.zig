@@ -4,8 +4,56 @@ const build_options = @import("build_options");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
 const connection_pool = @import("connection_pool.zig");
+const udp_mux = @import("udp_mux.zig");
 const net = utils.net;
 const transport = @import("transport.zig");
+
+pub const CancelSignal = udp_mux.CancelSignal;
+
+const enable_upstream_quic: bool = if (@hasDecl(build_options, "enable_upstream_h3")) build_options.enable_upstream_h3 else build_options.enable_quic;
+const enable_tls_or_quic: bool = build_options.enable_tls or enable_upstream_quic;
+
+const x509_c = if (os_compat.is_windows and enable_tls_or_quic) struct {
+    pub const X509 = opaque {};
+    pub const X509_STORE = opaque {};
+    pub extern "c" fn SSL_CTX_get_cert_store(ctx: *const anyopaque) ?*X509_STORE;
+    pub extern "c" fn X509_STORE_add_cert(xs: *X509_STORE, x: *X509) c_int;
+    pub extern "c" fn d2i_X509(px: ?*?*X509, der_in: *[*]const u8, len: c_long) ?*X509;
+    pub extern "c" fn X509_free(a: ?*X509) void;
+    pub extern "c" fn ERR_clear_error() void;
+} else struct {};
+
+/// Load Windows Trusted Root CAs ("ROOT" store) into an OpenSSL `SSL_CTX`.
+pub fn loadWindowsRootCerts(ssl_ctx_raw: *anyopaque) bool {
+    if (comptime (os_compat.is_windows and enable_tls_or_quic)) {
+        const crypt32 = std.os.windows.crypt32;
+        const store = x509_c.SSL_CTX_get_cert_store(ssl_ctx_raw) orelse return false;
+        const root_name = std.unicode.utf8ToUtf16LeStringLiteral("ROOT");
+        const win_store = crypt32.CertOpenSystemStoreW(.NULL, root_name) orelse return false;
+        defer _ = crypt32.CertCloseStore(win_store, .{});
+
+        var loaded: usize = 0;
+        var cert_ctx: ?*crypt32.CERT_CONTEXT = null;
+        while (crypt32.CertEnumCertificatesInStore(win_store, cert_ctx)) |cur| {
+            cert_ctx = cur;
+            if (cur.dwCertEncodingType.CERT != .ASN or cur.cbCertEncoded == 0) continue;
+            var der_ptr: [*]const u8 = cur.pbCertEncoded;
+            const x509 = x509_c.d2i_X509(null, &der_ptr, @intCast(cur.cbCertEncoded)) orelse {
+                x509_c.ERR_clear_error();
+                continue;
+            };
+            defer x509_c.X509_free(x509);
+            if (x509_c.X509_STORE_add_cert(store, x509) == 1) {
+                loaded += 1;
+            } else {
+                x509_c.ERR_clear_error();
+            }
+        }
+        return loaded > 0;
+    } else {
+        return false;
+    }
+}
 
 pub const c = if (build_options.enable_tls) struct {
     pub const SSL_CTX = opaque {};
@@ -31,6 +79,7 @@ pub const c = if (build_options.enable_tls) struct {
 
     pub extern "c" fn TLS_client_method() ?*const SSL_METHOD;
     pub extern "c" fn SSL_CTX_new(meth: ?*const SSL_METHOD) ?*SSL_CTX;
+    pub extern "c" fn SSL_CTX_up_ref(ctx: *SSL_CTX) c_int;
     pub extern "c" fn SSL_CTX_free(ctx: *SSL_CTX) void;
     pub extern "c" fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, callback: ?*const anyopaque) void;
     pub extern "c" fn SSL_CTX_load_verify_locations(ctx: *SSL_CTX, CAfile: ?[*:0]const u8, CApath: ?[*:0]const u8) c_int;
@@ -56,8 +105,10 @@ pub const c = if (build_options.enable_tls) struct {
     pub extern "c" fn SSL_get1_session(ssl: *SSL) ?*SSL_SESSION;
     pub extern "c" fn SSL_set_session(to: *SSL, session: ?*SSL_SESSION) c_int;
     pub extern "c" fn SSL_SESSION_up_ref(ses: *SSL_SESSION) c_int;
+    pub extern "c" fn SSL_SESSION_is_resumable(ses: *const SSL_SESSION) c_int;
     pub extern "c" fn SSL_SESSION_free(ses: ?*SSL_SESSION) void;
     pub extern "c" fn SSL_set_verify(s: *SSL, mode: c_int, callback: ?*const anyopaque) void;
+    pub extern "c" fn ERR_clear_error() void;
 
     pub fn SSL_CTX_set_session_cache_mode(ctx: *SSL_CTX, mode: c_long) c_long {
         return SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, mode, null);
@@ -66,12 +117,22 @@ pub const c = if (build_options.enable_tls) struct {
     pub const SSL = struct {};
     pub const SSL_CTX = struct {};
     pub const SSL_SESSION = struct {};
+    pub fn SSL_shutdown(_: *SSL) c_int {
+        return 0;
+    }
     pub fn SSL_free(_: *SSL) void {}
+    pub fn SSL_CTX_up_ref(_: *SSL_CTX) c_int {
+        return 0;
+    }
     pub fn SSL_CTX_free(_: *SSL_CTX) void {}
     pub fn SSL_SESSION_up_ref(_: *SSL_SESSION) c_int {
         return 0;
     }
+    pub fn SSL_SESSION_is_resumable(_: *const SSL_SESSION) c_int {
+        return 0;
+    }
     pub fn SSL_SESSION_free(_: ?*SSL_SESSION) void {}
+    pub fn ERR_clear_error() void {}
 };
 
 fn punycodeAdapt(delta_in: u32, numpoints: u32, first_time: bool) u32 {
@@ -121,7 +182,7 @@ fn encodePunycodeLabel(label: []const u8, out: []u8) ![]const u8 {
     for (cps[0..cp_len]) |cp| {
         if (cp < 0x80) {
             if (pos >= out.len) return error.BufferTooSmall;
-            out[pos] = @intCast(cp);
+            out[pos] = @intCast(if (cp >= 'A' and cp <= 'Z') cp + 32 else cp);
             pos += 1;
             basic_count += 1;
         }
@@ -204,9 +265,23 @@ pub fn toAsciiHostnameBuf(hostname: []const u8, out: []u8) ![]const u8 {
 pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?[]const u8) !*c.SSL_CTX {
     if (!build_options.enable_tls) return error.TlsDisabled;
 
-    const meth = c.TLS_client_method() orelse return error.SslInitFailed;
-    const ctx = c.SSL_CTX_new(meth) orelse return error.SslInitFailed;
+    c.ERR_clear_error();
+    const meth = c.TLS_client_method() orelse {
+        c.ERR_clear_error();
+        return error.SslInitFailed;
+    };
+    const ctx = c.SSL_CTX_new(meth) orelse {
+        c.ERR_clear_error();
+        return error.SslInitFailed;
+    };
     errdefer c.SSL_CTX_free(ctx);
+
+    const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+    const TLS1_2_VERSION: c_long = 0x0303;
+    const TLS1_3_VERSION: c_long = 0x0304;
+    const enable_tls12: bool = if (@hasDecl(build_options, "enable_tls12")) build_options.enable_tls12 else build_options.enable_tls;
+    const min_proto_ver: c_long = if (enable_tls12) TLS1_2_VERSION else TLS1_3_VERSION;
+    _ = c.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_proto_ver, null);
 
     _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_CLIENT);
 
@@ -224,10 +299,19 @@ pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?
             @memcpy(ca_buf[0..ca_path.len], ca_path);
             ca_buf[ca_path.len] = 0;
             if (c.SSL_CTX_load_verify_locations(ctx, &ca_buf, null) != 1) {
+                c.ERR_clear_error();
+                return error.CaCertLoadFailed;
+            }
+        } else if (comptime os_compat.is_windows) {
+            const win_ok = loadWindowsRootCerts(@ptrCast(ctx));
+            const def_ok = c.SSL_CTX_set_default_verify_paths(ctx) == 1;
+            c.ERR_clear_error();
+            if (!win_ok and !def_ok) {
                 return error.CaCertLoadFailed;
             }
         } else {
             if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+                c.ERR_clear_error();
                 return error.CaCertLoadFailed;
             }
         }
@@ -264,12 +348,20 @@ pub fn configureSslVerification(
 ) bool {
     if (!build_options.enable_tls) return false;
 
-    const is_hostname_ip = hostname.len == 0 or if (net.IpAddress.parse(hostname, 0)) |_| true else |_| false;
+    const norm_host = if (hostname.len > 1 and hostname[hostname.len - 1] == '.')
+        hostname[0 .. hostname.len - 1]
+    else
+        hostname;
+    const parsed_ip: ?net.IpAddress = if (norm_host.len > 0)
+        (net.IpAddress.parse(norm_host, 0) catch null)
+    else
+        null;
+    const is_hostname_ip = (norm_host.len == 0) or (parsed_ip != null);
 
     var ascii_host_z: [256:0]u8 = undefined;
     var has_dns_name = false;
     if (!is_hostname_ip) {
-        const ascii = toAsciiHostnameBuf(hostname, &ascii_host_z) catch return false;
+        const ascii = toAsciiHostnameBuf(norm_host, &ascii_host_z) catch return false;
         if (ascii.len == 0 or ascii.len >= ascii_host_z.len) return false;
         ascii_host_z[ascii.len] = 0;
         has_dns_name = true;
@@ -283,40 +375,106 @@ pub fn configureSslVerification(
 
     c.SSL_set_verify(ssl, c.SSL_VERIFY_PEER, null);
     if (has_dns_name) {
-        return c.SSL_set1_host(ssl, &ascii_host_z) == 1;
-    }
-
-    var ip_z: [64:0]u8 = undefined;
-    if (hostname.len > 0) {
-        if (hostname.len >= ip_z.len) return false;
-        @memcpy(ip_z[0..hostname.len], hostname);
-        ip_z[hostname.len] = 0;
-    } else {
-        _ = formatIpOnlyZ(addr, &ip_z) catch return false;
-    }
-    const param = c.SSL_get0_param(ssl) orelse return false;
-    return c.X509_VERIFY_PARAM_set1_ip_asc(param, &ip_z) == 1;
-}
-
-fn pollSocketDeadline(fd: os_compat.posix.system.fd_t, events: i16, deadline_ms: i64) bool {
-    while (true) {
-        const rem = deadline_ms - timer.nowMs();
-        if (rem <= 0) return false;
-        var pfd = [_]os_compat.posix.pollfd{
-            .{ .fd = fd, .events = events, .revents = 0 },
-        };
-        const p_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
-            if (err == error.Interrupted) continue;
-            return false;
-        };
-        if (p_res == 0) return false;
-        if (pfd[0].revents & os_compat.posix.POLL.ERR != 0) return false;
-        if ((pfd[0].revents & os_compat.posix.POLL.HUP != 0) and
-            ((events & os_compat.posix.POLL.OUT != 0) or (pfd[0].revents & os_compat.posix.POLL.IN == 0)))
-        {
+        if (c.SSL_set1_host(ssl, &ascii_host_z) != 1) {
+            c.ERR_clear_error();
             return false;
         }
         return true;
+    }
+
+    var ip_z: [64:0]u8 = undefined;
+    const ip_to_verify = parsed_ip orelse addr;
+    _ = formatIpOnlyZ(ip_to_verify, &ip_z) catch return false;
+    const param = c.SSL_get0_param(ssl) orelse {
+        c.ERR_clear_error();
+        return false;
+    };
+    if (c.X509_VERIFY_PARAM_set1_ip_asc(param, &ip_z) != 1) {
+        c.ERR_clear_error();
+        return false;
+    }
+    return true;
+}
+
+const PollOutcome = enum {
+    ready,
+    timed_out_or_failed,
+    cancelled,
+};
+
+fn pollSocketDeadlineCancel(
+    fd: os_compat.posix.system.fd_t,
+    events: i16,
+    deadline_ms: i64,
+    cancel: ?CancelSignal,
+) PollOutcome {
+    while (true) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return .cancelled;
+        }
+        const eff_dl = if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms;
+        const rem = eff_dl - timer.nowMs();
+        if (rem <= 0) return .timed_out_or_failed;
+        const rem_ms: i32 = if (cancel != null)
+            @intCast(@min(rem, 150))
+        else
+            @intCast(@min(rem, std.math.maxInt(i32)));
+
+        var pfd0: os_compat.posix.pollfd = undefined;
+        if (cancel) |cs| {
+            if (cs.cancel_fd >= 0) {
+                var pfds = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = events, .revents = 0 },
+                    .{ .fd = cs.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                };
+                const rc = os_compat.posix.poll(&pfds, rem_ms) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    return .timed_out_or_failed;
+                };
+                if (cs.isCancelled()) return .cancelled;
+                if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                    return .cancelled;
+                }
+                if (rc == 0) {
+                    if (timer.nowMs() >= eff_dl) return .timed_out_or_failed;
+                    continue;
+                }
+                pfd0 = pfds[0];
+            } else {
+                var pfds = [_]os_compat.posix.pollfd{
+                    .{ .fd = fd, .events = events, .revents = 0 },
+                };
+                const rc = os_compat.posix.poll(&pfds, rem_ms) catch |err| {
+                    if (err == error.Interrupted) continue;
+                    return .timed_out_or_failed;
+                };
+                if (rc == 0) {
+                    if (timer.nowMs() >= eff_dl) return .timed_out_or_failed;
+                    continue;
+                }
+                pfd0 = pfds[0];
+            }
+        } else {
+            var pfds = [_]os_compat.posix.pollfd{
+                .{ .fd = fd, .events = events, .revents = 0 },
+            };
+            const rc = os_compat.posix.poll(&pfds, rem_ms) catch |err| {
+                if (err == error.Interrupted) continue;
+                return .timed_out_or_failed;
+            };
+            if (rc == 0) return .timed_out_or_failed;
+            pfd0 = pfds[0];
+        }
+
+        if (pfd0.revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.NVAL) != 0) {
+            return .timed_out_or_failed;
+        }
+        if ((pfd0.revents & os_compat.posix.POLL.HUP != 0) and
+            ((events & os_compat.posix.POLL.OUT != 0) or (pfd0.revents & os_compat.posix.POLL.IN == 0)))
+        {
+            return .timed_out_or_failed;
+        }
+        return .ready;
     }
 }
 
@@ -327,10 +485,14 @@ fn connectAndHandshakeDot(
     opts: transport.UpstreamOptions,
     cached_session: ?*c.SSL_SESSION,
     deadline_ms: i64,
+    cancel: ?CancelSignal,
 ) !?struct { fd: os_compat.posix.system.fd_t, ssl: *c.SSL } {
+    if (cancel) |cs| {
+        if (cs.isCancelled()) return error.Cancelled;
+    }
     const is_ipv6 = (addr == .ip6);
     const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
-    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.STREAM, 0);
+    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.STREAM | os_compat.posix.SOCK.CLOEXEC, 0);
     if (os_compat.posix.errno(sock_rc) != .SUCCESS) return null;
     const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
     var fd_handed_off = false;
@@ -341,19 +503,15 @@ fn connectAndHandshakeDot(
     try connection_pool.configureTcpSocket(fd, is_ipv6, opts.mark, true);
 
     const sa_res = utils.toSockaddr(addr);
-    var conn_err: os_compat.posix.E = .SUCCESS;
-    while (true) {
-        const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
-        conn_err = os_compat.posix.errno(conn_rc);
-        if (conn_err == .INTR) {
-            if (timer.nowMs() >= deadline_ms) return null;
-            continue;
-        }
-        break;
-    }
-    if (conn_err != .SUCCESS) {
-        if (conn_err == .INPROGRESS or conn_err == .AGAIN) {
-            if (!pollSocketDeadline(fd, os_compat.posix.POLL.OUT, deadline_ms)) return null;
+    const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
+    const conn_err = os_compat.posix.errno(conn_rc);
+    if (conn_err != .SUCCESS and conn_err != .ISCONN) {
+        if (conn_err == .INPROGRESS or conn_err == .AGAIN or conn_err == .INTR or conn_err == .ALREADY) {
+            switch (pollSocketDeadlineCancel(fd, os_compat.posix.POLL.OUT, deadline_ms, cancel)) {
+                .ready => {},
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
             var sock_err: c_int = 0;
             var opt_len: os_compat.posix.socklen_t = @sizeOf(c_int);
             const opt_rc = os_compat.posix.system.getsockopt(fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.ERROR, &sock_err, &opt_len);
@@ -363,28 +521,53 @@ fn connectAndHandshakeDot(
         }
     }
 
-    const ssl = c.SSL_new(ssl_ctx) orelse return null;
+    const ssl = c.SSL_new(ssl_ctx) orelse {
+        c.ERR_clear_error();
+        return null;
+    };
     var ssl_handed_off = false;
+    var handshake_done = false;
     defer if (!ssl_handed_off) {
-        _ = c.SSL_shutdown(ssl);
+        if (handshake_done) {
+            _ = c.SSL_shutdown(ssl);
+        }
         c.SSL_free(ssl);
+        c.ERR_clear_error();
     };
 
-    if (c.SSL_set_fd(ssl, fd) != 1) return null;
+    const ssl_fd = os_compat.nativeSocketForSsl(fd);
+    if (ssl_fd < 0 or c.SSL_set_fd(ssl, ssl_fd) != 1) {
+        c.ERR_clear_error();
+        return null;
+    }
     if (!configureSslVerification(ssl, hostname, addr, opts.cert_verify)) return null;
 
     if (cached_session) |sess| {
-        _ = c.SSL_set_session(ssl, sess);
+        if (c.SSL_set_session(ssl, sess) != 1) {
+            c.ERR_clear_error();
+        }
     }
 
     while (true) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        c.ERR_clear_error();
         const ret = c.SSL_connect(ssl);
-        if (ret == 1) break;
+        if (ret == 1) {
+            handshake_done = true;
+            break;
+        }
         const err = c.SSL_get_error(ssl, ret);
         if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) {
             const ev: i16 = if (err == c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-            if (!pollSocketDeadline(fd, ev, deadline_ms)) return null;
+            switch (pollSocketDeadlineCancel(fd, ev, deadline_ms, cancel)) {
+                .ready => {},
+                .cancelled => return error.Cancelled,
+                .timed_out_or_failed => return null,
+            }
         } else {
+            c.ERR_clear_error();
             return null;
         }
     }
@@ -405,7 +588,7 @@ pub const TlsClient = if (build_options.enable_tls) struct {
         errdefer c.SSL_CTX_free(ctx);
 
         const deadline_ms = timer.nowMs() + 5000;
-        const conn = (try connectAndHandshakeDot(ctx, addr, hostname, opts, null, deadline_ms)) orelse {
+        const conn = (try connectAndHandshakeDot(ctx, addr, hostname, opts, null, deadline_ms, null)) orelse {
             return error.TlsHandshakeFailed;
         };
         return .{
@@ -419,6 +602,7 @@ pub const TlsClient = if (build_options.enable_tls) struct {
         _ = c.SSL_shutdown(self.ssl);
         c.SSL_free(self.ssl);
         c.SSL_CTX_free(self.ctx);
+        c.ERR_clear_error();
         _ = os_compat.posix.system.close(self.fd);
     }
 } else struct {
@@ -438,14 +622,19 @@ pub const TlsClient = if (build_options.enable_tls) struct {
 };
 
 /// Send 2-byte length framed DNS query and read 2-byte length framed response over an established TLS connection.
-fn exchangeDot(
+fn exchangeDotCancel(
     ssl: *c.SSL,
     fd: os_compat.posix.system.fd_t,
     query_bytes: []const u8,
     deadline_ms: i64,
     allocator: std.mem.Allocator,
+    cancel: ?CancelSignal,
+    dead_fatal: ?*bool,
 ) !?[]u8 {
-    var stack_buf: [514]u8 = undefined;
+    if (cancel) |cs| {
+        if (cs.isCancelled()) return error.Cancelled;
+    }
+    var stack_buf: [1280]u8 = undefined;
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |hb| allocator.free(hb);
 
@@ -462,6 +651,10 @@ fn exchangeDot(
 
     var written: usize = 0;
     while (written < write_buf.len) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        c.ERR_clear_error();
         const w_ret = c.SSL_write(ssl, write_buf[written..].ptr, @intCast(write_buf.len - written));
         if (w_ret > 0) {
             written += @intCast(w_ret);
@@ -469,8 +662,16 @@ fn exchangeDot(
             const err = c.SSL_get_error(ssl, w_ret);
             if (err == c.SSL_ERROR_WANT_WRITE or err == c.SSL_ERROR_WANT_READ) {
                 const ev: i16 = if (err == c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                if (!pollSocketDeadline(fd, ev, deadline_ms)) return null;
+                switch (pollSocketDeadlineCancel(fd, ev, deadline_ms, cancel)) {
+                    .ready => {},
+                    .cancelled => return error.Cancelled,
+                    .timed_out_or_failed => return null,
+                }
             } else {
+                if (err == c.SSL_ERROR_SSL or err == c.SSL_ERROR_SYSCALL or err == c.SSL_ERROR_ZERO_RETURN) {
+                    if (dead_fatal) |df| df.* = true;
+                }
+                c.ERR_clear_error();
                 return null;
             }
         }
@@ -479,6 +680,10 @@ fn exchangeDot(
     var len_buf: [2]u8 = undefined;
     var len_read: usize = 0;
     while (len_read < 2) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        c.ERR_clear_error();
         const r_ret = c.SSL_read(ssl, len_buf[len_read..].ptr, @intCast(2 - len_read));
         if (r_ret > 0) {
             len_read += @intCast(r_ret);
@@ -486,8 +691,16 @@ fn exchangeDot(
             const err = c.SSL_get_error(ssl, r_ret);
             if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) {
                 const ev: i16 = if (err == c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                if (!pollSocketDeadline(fd, ev, deadline_ms)) return null;
+                switch (pollSocketDeadlineCancel(fd, ev, deadline_ms, cancel)) {
+                    .ready => {},
+                    .cancelled => return error.Cancelled,
+                    .timed_out_or_failed => return null,
+                }
             } else {
+                if (err == c.SSL_ERROR_SSL or err == c.SSL_ERROR_SYSCALL or err == c.SSL_ERROR_ZERO_RETURN) {
+                    if (dead_fatal) |df| df.* = true;
+                }
+                c.ERR_clear_error();
                 return null;
             }
         }
@@ -502,6 +715,10 @@ fn exchangeDot(
 
     var resp_read: usize = 0;
     while (resp_read < resp_len) {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
+        c.ERR_clear_error();
         const r_ret = c.SSL_read(ssl, resp_buf[resp_read..].ptr, @intCast(resp_len - resp_read));
         if (r_ret > 0) {
             resp_read += @intCast(r_ret);
@@ -509,13 +726,22 @@ fn exchangeDot(
             const err = c.SSL_get_error(ssl, r_ret);
             if (err == c.SSL_ERROR_WANT_READ or err == c.SSL_ERROR_WANT_WRITE) {
                 const ev: i16 = if (err == c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                if (!pollSocketDeadline(fd, ev, deadline_ms)) return null;
+                switch (pollSocketDeadlineCancel(fd, ev, deadline_ms, cancel)) {
+                    .ready => {},
+                    .cancelled => return error.Cancelled,
+                    .timed_out_or_failed => return null,
+                }
             } else {
+                if (err == c.SSL_ERROR_SSL or err == c.SSL_ERROR_SYSCALL or err == c.SSL_ERROR_ZERO_RETURN) {
+                    if (dead_fatal) |df| df.* = true;
+                }
+                c.ERR_clear_error();
                 return null;
             }
         }
     }
 
+    if (!transport.validateUpstreamResponse(query_bytes, resp_buf)) return null;
     resp_ok = true;
     return resp_buf;
 }
@@ -538,14 +764,18 @@ pub fn resolveViaDot(
     defer c.SSL_CTX_free(ssl_ctx);
 
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-    const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, null, deadline_ms)) orelse return null;
+    const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, null, deadline_ms, null)) orelse return null;
+    var dead_fatal = false;
     defer {
-        _ = c.SSL_shutdown(conn.ssl);
+        if (!dead_fatal) {
+            _ = c.SSL_shutdown(conn.ssl);
+        }
         c.SSL_free(conn.ssl);
+        c.ERR_clear_error();
         _ = os_compat.posix.system.close(conn.fd);
     }
 
-    return exchangeDot(conn.ssl, conn.fd, query_bytes, deadline_ms, allocator);
+    return exchangeDotCancel(conn.ssl, conn.fd, query_bytes, deadline_ms, allocator, null, &dead_fatal);
 }
 
 /// Represents an active pooled TLS connection.
@@ -553,6 +783,8 @@ pub const DotConn = struct {
     fd: os_compat.posix.system.fd_t,
     ssl: *c.SSL,
     last_used_ms: i64,
+    last_cached_session: ?*c.SSL_SESSION = null,
+    dead_fatal: bool = false,
 
     pub fn isDead(self: DotConn) bool {
         var pfd = [_]os_compat.posix.pollfd{
@@ -564,7 +796,7 @@ pub const DotConn = struct {
         };
         const poll_res = os_compat.posix.poll(&pfd, 0) catch return true;
         if (poll_res > 0) {
-            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) {
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
                 return true;
             }
             if (pfd[0].revents & os_compat.posix.POLL.IN != 0) {
@@ -576,7 +808,7 @@ pub const DotConn = struct {
                     os_compat.posix.MSG.PEEK | os_compat.posix.MSG.DONTWAIT,
                 );
                 const err = os_compat.posix.errno(rc);
-                if (err == .AGAIN) return false;
+                if (err == .AGAIN or err == .INTR) return false;
                 if (err != .SUCCESS) return true;
                 if (rc == 0) return true;
                 // rc > 0 may be TLS 1.3 NewSessionTicket or other post-handshake control records; do not kill healthy conn.
@@ -586,8 +818,14 @@ pub const DotConn = struct {
     }
 
     pub fn close(self: DotConn) void {
-        _ = c.SSL_shutdown(self.ssl);
+        if (self.last_cached_session) |sess| {
+            c.SSL_SESSION_free(sess);
+        }
+        if (!self.dead_fatal) {
+            _ = c.SSL_shutdown(self.ssl);
+        }
         c.SSL_free(self.ssl);
+        c.ERR_clear_error();
         _ = os_compat.posix.system.close(self.fd);
     }
 };
@@ -597,6 +835,7 @@ pub const SingleDotPool = struct {
     conns: std.ArrayList(DotConn),
     cached_session: ?*c.SSL_SESSION = null,
     active_leases: usize = 0,
+    last_used_ms: i64 = 0,
 
     pub fn deinit(self: *SingleDotPool, allocator: std.mem.Allocator) void {
         for (self.conns.items) |conn| {
@@ -661,6 +900,8 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
     ssl_ctxs: std.StringHashMapUnmanaged(*c.SSL_CTX),
     pools: std.StringHashMapUnmanaged(*SingleDotPool),
     lock: timer.SpinLock,
+    closing: bool = false,
+    active_pruners: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_conns_per_upstream: usize, idle_timeout_ms: u64) DotConnectionPool {
         return .{
@@ -670,11 +911,19 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
             .ssl_ctxs = .empty,
             .pools = .empty,
             .lock = .{},
+            .closing = false,
+            .active_pruners = 0,
         };
     }
 
     pub fn deinit(self: *DotConnectionPool) void {
         self.lock.lock();
+        self.closing = true;
+        while (self.active_pruners > 0) {
+            self.lock.unlock();
+            std.Thread.yield() catch {};
+            self.lock.lock();
+        }
         var pools = self.pools;
         var ssl_ctxs = self.ssl_ctxs;
         self.pools = .empty;
@@ -698,12 +947,21 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
     }
 
     fn getOrCreateCtx(self: *DotConnectionPool, cert_verify: bool, ca_certs: ?[]const u8) !*c.SSL_CTX {
-        var key_buf: [1100]u8 = undefined;
+        var key_buf: [2200]u8 = undefined;
         const ctx_key = try formatCtxKey(&key_buf, cert_verify, ca_certs);
 
         self.lock.lock();
-        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+        if (self.closing) {
             self.lock.unlock();
+            return error.PoolClosing;
+        }
+        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            const up_rc = c.SSL_CTX_up_ref(existing);
+            self.lock.unlock();
+            if (up_rc <= 0) {
+                c.ERR_clear_error();
+                return error.SslInitFailed;
+            }
             return existing;
         }
         self.lock.unlock();
@@ -716,11 +974,23 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
 
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.closing) {
+            return error.PoolClosing;
+        }
         if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            if (c.SSL_CTX_up_ref(existing) <= 0) {
+                c.ERR_clear_error();
+                return error.SslInitFailed;
+            }
             c.SSL_CTX_free(new_ctx);
             self.allocator.free(key_dupe);
             return existing;
         }
+        if (c.SSL_CTX_up_ref(new_ctx) <= 0) {
+            c.ERR_clear_error();
+            return error.SslInitFailed;
+        }
+        errdefer c.SSL_CTX_free(new_ctx);
         try self.ssl_ctxs.put(self.allocator, key_dupe, new_ctx);
         return new_ctx;
     }
@@ -730,21 +1000,85 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
             pool: *SingleDotPool,
             conn: DotConn,
         };
+        const EvictedPool = struct {
+            key: []const u8,
+            pool: *SingleDotPool,
+        };
         var candidates: std.ArrayList(Candidate) = .empty;
         defer candidates.deinit(self.allocator);
+
+        const idle_limit_ms: i64 = @intCast(self.idle_timeout_ms);
+        const liveness_check_ms: i64 = @min(@as(i64, 5000), @max(@as(i64, 1000), @divTrunc(idle_limit_ms, 2)));
+        const empty_pool_ttl_ms: i64 = @max(idle_limit_ms * 6, 60_000);
+        const scan_now = timer.nowMs();
+
+        var evicted_pools: std.ArrayList(EvictedPool) = .empty;
+        defer {
+            for (evicted_pools.items) |ep| {
+                self.allocator.free(ep.key);
+                ep.pool.deinit(self.allocator);
+                self.allocator.destroy(ep.pool);
+            }
+            evicted_pools.deinit(self.allocator);
+        }
+
+        var pruner_active = false;
+        defer if (pruner_active) {
+            self.lock.lock();
+            if (self.active_pruners > 0) self.active_pruners -= 1;
+            self.lock.unlock();
+        };
 
         {
             self.lock.lock();
             defer self.lock.unlock();
+            if (self.closing) return 0;
+            self.active_pruners += 1;
+            pruner_active = true;
+
             var it = self.pools.iterator();
             while (it.next()) |entry| {
                 const pool = entry.value_ptr.*;
-                while (pool.conns.pop()) |conn| {
-                    candidates.append(self.allocator, .{ .pool = pool, .conn = conn }) catch {
-                        pool.conns.append(self.allocator, conn) catch {};
-                        break;
-                    };
+                var idx: usize = 0;
+                var removed_any = false;
+                while (idx < pool.conns.items.len) {
+                    const age = scan_now - pool.conns.items[idx].last_used_ms;
+                    if (age > idle_limit_ms or age >= liveness_check_ms) {
+                        const conn = pool.conns.swapRemove(idx);
+                        removed_any = true;
+                        candidates.append(self.allocator, .{ .pool = pool, .conn = conn }) catch {
+                            pool.conns.append(self.allocator, conn) catch {};
+                            break;
+                        };
+                    } else {
+                        idx += 1;
+                    }
                 }
+                if (removed_any) {
+                    pool.conns.shrinkAndFree(self.allocator, pool.conns.items.len);
+                }
+            }
+            if (candidates.items.len == 0) {
+                if (self.active_pruners == 1) {
+                    var pit = self.pools.iterator();
+                    while (pit.next()) |entry| {
+                        const pool = entry.value_ptr.*;
+                        if (pool.conns.items.len == 0 and pool.active_leases == 0 and
+                            (scan_now - pool.last_used_ms >= empty_pool_ttl_ms))
+                        {
+                            evicted_pools.append(self.allocator, .{
+                                .key = entry.key_ptr.*,
+                                .pool = pool,
+                            }) catch break;
+                        }
+                    }
+                    for (evicted_pools.items) |ep| {
+                        _ = self.pools.remove(ep.key);
+                    }
+                }
+                self.active_pruners -= 1;
+                pruner_active = false;
+                return 0;
             }
         }
 
@@ -754,7 +1088,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         defer survivors.deinit(self.allocator);
 
         for (candidates.items) |item| {
-            const is_expired = (now - item.conn.last_used_ms > @as(i64, @intCast(self.idle_timeout_ms)));
+            const is_expired = (now - item.conn.last_used_ms > idle_limit_ms);
             if (is_expired or item.conn.isDead()) {
                 item.conn.close();
                 pruned += 1;
@@ -771,14 +1105,43 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
 
         {
             self.lock.lock();
-            defer self.lock.unlock();
-            for (survivors.items) |item| {
-                if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
-                    item.pool.conns.append(self.allocator, item.conn) catch {
-                        excess.append(self.allocator, item.conn) catch item.conn.close();
-                    };
-                } else {
+            defer {
+                if (pruner_active) {
+                    if (self.active_pruners > 0) self.active_pruners -= 1;
+                    pruner_active = false;
+                }
+                self.lock.unlock();
+            }
+            if (self.closing) {
+                for (survivors.items) |item| {
                     excess.append(self.allocator, item.conn) catch item.conn.close();
+                }
+            } else {
+                for (survivors.items) |item| {
+                    if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
+                        item.pool.conns.append(self.allocator, item.conn) catch {
+                            excess.append(self.allocator, item.conn) catch item.conn.close();
+                        };
+                    } else {
+                        excess.append(self.allocator, item.conn) catch item.conn.close();
+                    }
+                }
+                if (self.active_pruners == 1) {
+                    var pit = self.pools.iterator();
+                    while (pit.next()) |entry| {
+                        const pool = entry.value_ptr.*;
+                        if (pool.conns.items.len == 0 and pool.active_leases == 0 and
+                            (now - pool.last_used_ms >= empty_pool_ttl_ms))
+                        {
+                            evicted_pools.append(self.allocator, .{
+                                .key = entry.key_ptr.*,
+                                .pool = pool,
+                            }) catch break;
+                        }
+                    }
+                    for (evicted_pools.items) |ep| {
+                        _ = self.pools.remove(ep.key);
+                    }
                 }
             }
         }
@@ -798,7 +1161,12 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         errdefer self.allocator.free(key_dupe);
         const new_pool = try self.allocator.create(SingleDotPool);
         errdefer self.allocator.destroy(new_pool);
-        new_pool.* = .{ .conns = .empty, .cached_session = null, .active_leases = 0 };
+        new_pool.* = .{
+            .conns = .empty,
+            .cached_session = null,
+            .active_leases = 0,
+            .last_used_ms = timer.nowMs(),
+        };
         try self.pools.put(self.allocator, key_dupe, new_pool);
         return new_pool;
     }
@@ -816,6 +1184,15 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                 self.lock.lock();
                 defer self.lock.unlock();
 
+                if (self.closing) {
+                    if (holding_slot) {
+                        if (self.pools.getPtr(key)) |pool_ptr| {
+                            if (pool_ptr.*.active_leases > 0) pool_ptr.*.active_leases -= 1;
+                        }
+                    }
+                    return error.PoolClosing;
+                }
+
                 const pool = self.getOrCreatePoolLocked(key) catch |err| {
                     if (holding_slot) {
                         if (self.pools.getPtr(key)) |pool_ptr| {
@@ -824,6 +1201,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                     }
                     return err;
                 };
+                pool.last_used_ms = timer.nowMs();
                 if (pool.conns.items.len > 0) {
                     if (!holding_slot) {
                         if (pool.active_leases >= self.max_conns_per_upstream) return .limit_reached;
@@ -855,6 +1233,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         if (self.pools.getPtr(key)) |pool_ptr| {
             const pool = pool_ptr.*;
             if (pool.active_leases > 0) pool.active_leases -= 1;
+            pool.last_used_ms = timer.nowMs();
         }
     }
 
@@ -862,20 +1241,53 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         const now = timer.nowMs();
         const dead = conn.isDead();
         var should_close = dead;
+        var updated = conn;
 
-        {
+        var new_sess_to_cache: ?*c.SSL_SESSION = null;
+        if (!dead) {
+            if (c.SSL_get1_session(conn.ssl)) |new_sess| {
+                if (updated.last_cached_session == null or updated.last_cached_session.? != new_sess) {
+                    if (c.SSL_SESSION_is_resumable(new_sess) == 1) {
+                        new_sess_to_cache = new_sess;
+                    } else {
+                        c.SSL_SESSION_free(new_sess);
+                    }
+                } else {
+                    c.SSL_SESSION_free(new_sess);
+                }
+            }
+        }
+
+        var old_last_sess_to_free: ?*c.SSL_SESSION = null;
+        lock_blk: {
             self.lock.lock();
             defer self.lock.unlock();
 
+            if (self.closing) {
+                should_close = true;
+                break :lock_blk;
+            }
+
             const pool = self.getOrCreatePoolLocked(key) catch {
                 should_close = true;
-                return;
+                break :lock_blk;
             };
             if (pool.active_leases > 0) pool.active_leases -= 1;
+            pool.last_used_ms = now;
+
+            if (new_sess_to_cache) |sess| {
+                const held_ref = (c.SSL_SESSION_up_ref(sess) == 1);
+                if (pool.cached_session) |old| {
+                    c.SSL_SESSION_free(old);
+                }
+                pool.cached_session = sess;
+                new_sess_to_cache = null;
+                old_last_sess_to_free = updated.last_cached_session;
+                updated.last_cached_session = if (held_ref) sess else null;
+            }
 
             if (!dead) {
                 if (pool.active_leases + pool.conns.items.len < self.max_conns_per_upstream) {
-                    var updated = conn;
                     updated.last_used_ms = now;
                     pool.conns.append(self.allocator, updated) catch {
                         should_close = true;
@@ -885,8 +1297,14 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                 }
             }
         }
+        if (old_last_sess_to_free) |old| {
+            c.SSL_SESSION_free(old);
+        }
+        if (new_sess_to_cache) |sess| {
+            c.SSL_SESSION_free(sess);
+        }
         if (should_close) {
-            conn.close();
+            updated.close();
         }
     }
 
@@ -913,10 +1331,16 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         self.lock.lock();
         defer self.lock.unlock();
 
+        if (self.closing) {
+            c.SSL_SESSION_free(session);
+            return;
+        }
+
         const pool = self.getOrCreatePoolLocked(key) catch {
             c.SSL_SESSION_free(session);
             return;
         };
+        pool.last_used_ms = timer.nowMs();
 
         if (pool.cached_session) |old| {
             c.SSL_SESSION_free(old);
@@ -932,19 +1356,38 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         deadline_ms: i64,
         key: []const u8,
         ssl_ctx: *c.SSL_CTX,
+        cancel: ?CancelSignal,
     ) !?DotConn {
         const cached_sess = self.getCachedSession(key);
         defer if (cached_sess) |s| c.SSL_SESSION_free(s);
-        const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, cached_sess, deadline_ms)) orelse return null;
+        const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, cached_sess, deadline_ms, cancel)) orelse return null;
 
-        if (c.SSL_get1_session(conn.ssl)) |new_sess| {
-            self.cacheSession(key, new_sess);
+        var last_sess: ?*c.SSL_SESSION = null;
+        if (cached_sess) |cs| {
+            if (c.SSL_SESSION_up_ref(cs) == 1) {
+                last_sess = cs;
+            }
+        }
+        if (c.SSL_get1_session(conn.ssl)) |sess| {
+            if (last_sess == null or last_sess.? != sess) {
+                if (c.SSL_SESSION_is_resumable(sess) == 1) {
+                    const held_ref = (c.SSL_SESSION_up_ref(sess) == 1);
+                    self.cacheSession(key, sess);
+                    if (last_sess) |old| c.SSL_SESSION_free(old);
+                    last_sess = if (held_ref) sess else null;
+                } else {
+                    c.SSL_SESSION_free(sess);
+                }
+            } else {
+                c.SSL_SESSION_free(sess);
+            }
         }
 
         return DotConn{
             .fd = conn.fd,
             .ssl = conn.ssl,
             .last_used_ms = timer.nowMs(),
+            .last_cached_session = last_sess,
         };
     }
 
@@ -957,7 +1400,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         opts: transport.UpstreamOptions,
         timeout_ms: u64,
     ) !?[]u8 {
-        return self.resolveMeasured(allocator, query_bytes, addr, hostname, opts, timeout_ms, null);
+        return self.resolveMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, null, null);
     }
 
     pub fn resolveMeasured(
@@ -970,28 +1413,60 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         timeout_ms: u64,
         out_exchange_rtt_ms: ?*u32,
     ) !?[]u8 {
+        return self.resolveMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, out_exchange_rtt_ms, null);
+    }
+
+    pub fn resolveMeasuredCancel(
+        self: *DotConnectionPool,
+        allocator: std.mem.Allocator,
+        query_bytes: []const u8,
+        addr: net.IpAddress,
+        hostname: []const u8,
+        opts: transport.UpstreamOptions,
+        timeout_ms: u64,
+        out_exchange_rtt_ms: ?*u32,
+        cancel: ?CancelSignal,
+    ) !?[]u8 {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return error.Cancelled;
+        }
         if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
 
-        var key_buf: [1400]u8 = undefined;
+        var key_buf: [2200]u8 = undefined;
         const key = try formatKey(&key_buf, addr, hostname, opts);
         const ssl_ctx = try self.getOrCreateCtx(opts.cert_verify, opts.ca_certs);
+        defer c.SSL_CTX_free(ssl_ctx);
         const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
 
         switch (try self.acquireOrReserve(key)) {
             .reused => |conn| {
+                var mut_conn = conn;
                 const ex0 = timer.nowMs();
-                if (exchangeDot(conn.ssl, conn.fd, query_bytes, deadline_ms, allocator) catch null) |resp| {
+                if (exchangeDotCancel(mut_conn.ssl, mut_conn.fd, query_bytes, deadline_ms, allocator, cancel, &mut_conn.dead_fatal) catch |err| {
+                    self.discardConn(key, mut_conn);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                }) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex0));
-                    self.returnConn(key, conn);
+                    self.returnConn(key, mut_conn);
                     return resp;
                 }
                 // Stale pooled connection failed; close it and retry once on a fresh connection using our slot
-                conn.close();
-                if (timer.nowMs() >= deadline_ms) {
+                mut_conn.close();
+                if (cancel) |cs| {
+                    if (cs.isCancelled()) {
+                        self.releaseSlot(key);
+                        return error.Cancelled;
+                    }
+                    if (timer.nowMs() >= cs.effectiveDeadline(deadline_ms)) {
+                        self.releaseSlot(key);
+                        return null;
+                    }
+                } else if (timer.nowMs() >= deadline_ms) {
                     self.releaseSlot(key);
                     return null;
                 }
-                const fresh = (self.connectFresh(addr, hostname, opts, deadline_ms, key, ssl_ctx) catch |err| {
+                var fresh = (self.connectFresh(addr, hostname, opts, deadline_ms, key, ssl_ctx, cancel) catch |err| {
                     self.releaseSlot(key);
                     return err;
                 }) orelse {
@@ -999,7 +1474,11 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                     return null;
                 };
                 const ex1 = timer.nowMs();
-                if (exchangeDot(fresh.ssl, fresh.fd, query_bytes, deadline_ms, allocator) catch null) |resp| {
+                if (exchangeDotCancel(fresh.ssl, fresh.fd, query_bytes, deadline_ms, allocator, cancel, &fresh.dead_fatal) catch |err| {
+                    self.discardConn(key, fresh);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                }) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnConn(key, fresh);
                     return resp;
@@ -1009,7 +1488,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
             },
             .limit_reached => return error.ConnectionLimitReached,
             .create_slot => {
-                const fresh = (self.connectFresh(addr, hostname, opts, deadline_ms, key, ssl_ctx) catch |err| {
+                var fresh = (self.connectFresh(addr, hostname, opts, deadline_ms, key, ssl_ctx, cancel) catch |err| {
                     self.releaseSlot(key);
                     return err;
                 }) orelse {
@@ -1017,7 +1496,11 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                     return null;
                 };
                 const ex1 = timer.nowMs();
-                if (exchangeDot(fresh.ssl, fresh.fd, query_bytes, deadline_ms, allocator) catch null) |resp| {
+                if (exchangeDotCancel(fresh.ssl, fresh.fd, query_bytes, deadline_ms, allocator, cancel, &fresh.dead_fatal) catch |err| {
+                    self.discardConn(key, fresh);
+                    if (err == error.Cancelled) return error.Cancelled;
+                    return null;
+                }) |resp| {
                     if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
                     self.returnConn(key, fresh);
                     return resp;
@@ -1057,7 +1540,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         opts: transport.UpstreamOptions,
         timeout_ms: u64,
     ) !?[]u8 {
-        return self.resolveMeasured(allocator, query_bytes, addr, hostname, opts, timeout_ms, null);
+        return self.resolveMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, null, null);
     }
 
     pub fn resolveMeasured(
@@ -1070,6 +1553,20 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         timeout_ms: u64,
         out_exchange_rtt_ms: ?*u32,
     ) !?[]u8 {
+        return self.resolveMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, out_exchange_rtt_ms, null);
+    }
+
+    pub fn resolveMeasuredCancel(
+        self: *DotConnectionPool,
+        allocator: std.mem.Allocator,
+        query_bytes: []const u8,
+        addr: net.IpAddress,
+        hostname: []const u8,
+        opts: transport.UpstreamOptions,
+        timeout_ms: u64,
+        out_exchange_rtt_ms: ?*u32,
+        cancel: ?CancelSignal,
+    ) !?[]u8 {
         _ = self;
         _ = allocator;
         _ = query_bytes;
@@ -1078,6 +1575,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         _ = opts;
         _ = timeout_ms;
         _ = out_exchange_rtt_ms;
+        _ = cancel;
         return error.TlsDisabled;
     }
 };
@@ -1154,4 +1652,100 @@ test "tls: formatKey distinguishes IPv6 scope_id" {
     const k1 = try formatKey(&b1, a1, "fe80::1", .{});
     const k2 = try formatKey(&b2, a2, "fe80::1", .{});
     try std.testing.expect(!std.mem.eql(u8, k1, k2));
+}
+
+test "tls: formatKey handles long ca_certs paths above 512 bytes" {
+    const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 1, 1, 1, 1 }, .port = 853 } };
+    var long_ca: [900]u8 = undefined;
+    @memset(&long_ca, 'a');
+    long_ca[0] = '/';
+    var key_buf: [2200]u8 = undefined;
+    const k = try formatKey(&key_buf, addr, "dns.example.org", .{
+        .cert_verify = true,
+        .ca_certs = &long_ca,
+        .mark = 42,
+    });
+    try std.testing.expect(k.len > 900);
+}
+
+test "tls: DotConnectionPool resolveMeasuredCancel aborts mid-handshake on CancelSignal" {
+    const allocator = std.testing.allocator;
+    var pool = DotConnectionPool.init(allocator, 4, 5000);
+    defer pool.deinit();
+
+    const dummy_query = [_]u8{ 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+
+    if (!build_options.enable_tls) {
+        const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 853 } };
+        try std.testing.expectError(error.TlsDisabled, pool.resolveMeasuredCancel(allocator, &dummy_query, addr, "127.0.0.1", .{}, 500, null, null));
+        return;
+    }
+
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const server_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(server_fd);
+
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    const bind_rc = os_compat.posix.system.bind(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in)), @sizeOf(os_compat.posix.sockaddr.in));
+    try std.testing.expect(os_compat.posix.errno(bind_rc) == .SUCCESS);
+    try std.testing.expect(os_compat.posix.errno(os_compat.posix.system.listen(server_fd, 4)) == .SUCCESS);
+
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(server_fd, @as(*os_compat.posix.sockaddr, @ptrCast(&bound_sa)), &bound_len);
+    const server_port = std.mem.bigToNative(u16, bound_sa.port);
+    const target_addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = server_port } };
+
+    const ev_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
+    try std.testing.expect(os_compat.posix.errno(ev_rc) == .SUCCESS);
+    const cancel_fd: os_compat.posix.system.fd_t = @intCast(ev_rc);
+    defer _ = os_compat.posix.system.close(cancel_fd);
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    var stop_srv: std.atomic.Value(bool) = .init(false);
+
+    const Canceller = struct {
+        fn run(sfd: os_compat.posix.system.fd_t, c_fd: os_compat.posix.system.fd_t, c_flag: *std.atomic.Value(bool), stop_f: *std.atomic.Value(bool)) void {
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const acc = os_compat.posix.system.accept(sfd, &csa.any, &clen);
+            var req = os_compat.posix.timespec{ .sec = 0, .nsec = 25_000_000 };
+            _ = os_compat.posix.system.nanosleep(&req, null);
+            c_flag.store(true, .release);
+            const val: u64 = 1;
+            _ = os_compat.posix.system.write(c_fd, std.mem.asBytes(&val), 8);
+            while (!stop_f.load(.acquire)) {
+                var r2 = os_compat.posix.timespec{ .sec = 0, .nsec = 5_000_000 };
+                _ = os_compat.posix.system.nanosleep(&r2, null);
+            }
+            if (os_compat.posix.errno(acc) == .SUCCESS) {
+                _ = os_compat.posix.system.close(@intCast(acc));
+            }
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, Canceller.run, .{ server_fd, cancel_fd, &cancelled, &stop_srv });
+    defer {
+        stop_srv.store(true, .release);
+        t.join();
+    }
+
+    const t0 = timer.nowMs();
+    try std.testing.expectError(error.Cancelled, pool.resolveMeasuredCancel(
+        allocator,
+        &dummy_query,
+        target_addr,
+        "127.0.0.1",
+        .{ .cert_verify = false },
+        3000,
+        null,
+        .{ .cancelled = &cancelled, .deadline_ms = &dl, .cancel_fd = cancel_fd },
+    ));
+    try std.testing.expect(timer.nowMs() - t0 < 500);
 }

@@ -103,7 +103,15 @@ const DarwinC = struct {
 };
 
 const WinC = struct {
-    pub const WSADATA = extern struct {
+    pub const WSADATA = if (@sizeOf(usize) == 8) extern struct {
+        wVersion: u16 = 0,
+        wHighVersion: u16 = 0,
+        iMaxSockets: u16 = 0,
+        iMaxUdpDg: u16 = 0,
+        lpVendorInfo: ?*u8 = null,
+        szDescription: [257]u8 = @splat(0),
+        szSystemStatus: [129]u8 = @splat(0),
+    } else extern struct {
         wVersion: u16 = 0,
         wHighVersion: u16 = 0,
         szDescription: [257]u8 = @splat(0),
@@ -169,23 +177,82 @@ const WinC = struct {
     extern "ws2_32" fn shutdown(s: usize, how: c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn WSAPoll(fdArray: [*]WSAPOLLFD, fds: c_ulong, timeout: c_int) callconv(.winapi) c_int;
 
+    extern "c" fn _get_osfhandle(fd: c_int) isize;
+    extern "kernel32" fn SetStdHandle(nStdHandle: u32, hHandle: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn SetNamedPipeHandleState(hNamedPipe: ?*anyopaque, lpMode: ?*u32, lpMaxCollectionCount: ?*u32, lpCollectDataTimeout: ?*u32) callconv(.winapi) c_int;
     extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
     extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
     extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64) callconv(.winapi) void;
     extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetFileAttributesExA(lpFileName: [*:0]const u8, fInfoLevelId: c_int, lpFileInformation: *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) c_int;
+    extern "kernel32" fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, dwFlags: u32) callconv(.winapi) c_int;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "advapi32" fn SystemFunction036(RandomBuffer: ?*anyopaque, RandomBufferLength: u32) callconv(.winapi) u8;
+
+    pub const SOCKET_ADDRESS = extern struct {
+        lpSockaddr: ?[*]const u8,
+        iSockaddrLength: c_int,
+    };
+
+    pub const IP_ADAPTER_UNICAST_ADDRESS_LH = extern struct {
+        Length: u32,
+        Flags: u32,
+        Next: ?*IP_ADAPTER_UNICAST_ADDRESS_LH,
+        Address: SOCKET_ADDRESS,
+        PrefixOrigin: u32,
+        SuffixOrigin: u32,
+        DadState: u32,
+        ValidLifetime: u32,
+        PreferredLifetime: u32,
+        LeaseLifetime: u32,
+        OnLinkPrefixLength: u8,
+    };
+
+    pub const IP_ADAPTER_ADDRESSES_LH = extern struct {
+        Length: u32,
+        IfIndex: u32,
+        Next: ?*IP_ADAPTER_ADDRESSES_LH,
+        AdapterName: ?[*:0]const u8,
+        FirstUnicastAddress: ?*IP_ADAPTER_UNICAST_ADDRESS_LH,
+        FirstAnycastAddress: ?*anyopaque,
+        FirstMulticastAddress: ?*anyopaque,
+        FirstDnsServerAddress: ?*anyopaque,
+        DnsSuffix: ?[*:0]const u16,
+        Description: ?[*:0]const u16,
+        FriendlyName: ?[*:0]const u16,
+        PhysicalAddress: [8]u8,
+        PhysicalAddressLength: u32,
+        Flags: u32,
+        Mtu: u32,
+        IfType: u32,
+        OperStatus: u32,
+        Ipv6IfIndex: u32,
+    };
+
+    extern "iphlpapi" fn GetAdaptersAddresses(Family: u32, Flags: u32, Reserved: ?*anyopaque, AdapterAddresses: ?[*]u8, SizePointer: *u32) callconv(.winapi) u32;
+    extern "iphlpapi" fn if_nametoindex(InterfaceName: [*:0]const u8) callconv(.winapi) u32;
+    extern "iphlpapi" fn if_indextoname(InterfaceIndex: u32, InterfaceName: [*]u8) callconv(.winapi) ?[*:0]u8;
+    extern "iphlpapi" fn ConvertInterfaceAliasToLuid(InterfaceAlias: [*:0]const u16, InterfaceLuid: *u64) callconv(.winapi) u32;
+    extern "iphlpapi" fn ConvertInterfaceLuidToAlias(InterfaceLuid: *const u64, InterfaceAlias: [*]u16, Length: usize) callconv(.winapi) u32;
+    extern "iphlpapi" fn ConvertInterfaceLuidToIndex(InterfaceLuid: *const u64, InterfaceIndex: *u32) callconv(.winapi) u32;
+    extern "iphlpapi" fn ConvertInterfaceIndexToLuid(InterfaceIndex: u32, InterfaceLuid: *u64) callconv(.winapi) u32;
 };
 
 var wsa_initialized: std.atomic.Value(bool) = .init(false);
+var wsa_lock: std.atomic.Value(bool) = .init(false);
+var win_qpc_freq: std.atomic.Value(i64) = .init(0);
+
 fn ensureWsa() void {
     if (!is_windows) return;
+    if (wsa_initialized.load(.acquire)) return;
+    spinLock(&wsa_lock);
+    defer spinUnlock(&wsa_lock);
     if (!wsa_initialized.load(.acquire)) {
         var data: WinC.WSADATA = .{};
-        _ = WinC.WSAStartup(0x0202, &data);
-        wsa_initialized.store(true, .release);
+        if (WinC.WSAStartup(0x0202, &data) == 0) {
+            wsa_initialized.store(true, .release);
+        }
     }
 }
 
@@ -197,8 +264,15 @@ const WIN_SOCK_FD_BASE: i32 = 0x1000_0000;
 const EPOLL_FD_BASE: i32 = 0x4000_0000;
 
 fn spinLock(flag: *std.atomic.Value(bool)) void {
+    var spins: u32 = 0;
     while (flag.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-        std.atomic.spinLoopHint();
+        if (spins < 64) {
+            std.atomic.spinLoopHint();
+            spins += 1;
+        } else {
+            std.Thread.yield() catch {};
+            spins = 0;
+        }
     }
 }
 
@@ -226,6 +300,12 @@ fn markWinCrtFd(fd: i32, is_crt: bool) void {
         win_crt_fd_bits.items[word_idx] |= bit;
     } else if (word_idx < win_crt_fd_bits.items.len) {
         win_crt_fd_bits.items[word_idx] &= ~bit;
+        while (win_crt_fd_bits.items.len > 4 and win_crt_fd_bits.items[win_crt_fd_bits.items.len - 1] == 0) {
+            _ = win_crt_fd_bits.pop();
+        }
+        if (win_crt_fd_bits.capacity > 64 and win_crt_fd_bits.items.len * 4 <= win_crt_fd_bits.capacity) {
+            win_crt_fd_bits.shrinkToLen(std.heap.c_allocator) catch {};
+        }
     }
 }
 
@@ -249,6 +329,8 @@ const WinSocketSlot = struct {
 var win_sock_lock: std.atomic.Value(bool) = .init(false);
 var win_sock_table: std.ArrayListUnmanaged(WinSocketSlot) = .empty;
 var win_sock_free: std.ArrayListUnmanaged(usize) = .empty;
+var win_sock_active: usize = 0;
+var win_sock_orphan_free: bool = false;
 
 fn allocWinSocketFd(sock: usize) ?i32 {
     spinLock(&win_sock_lock);
@@ -256,11 +338,23 @@ fn allocWinSocketFd(sock: usize) ?i32 {
     if (win_sock_free.items.len > 0) {
         const idx = win_sock_free.pop().?;
         win_sock_table.items[idx] = .{ .in_use = true, .sock = sock };
+        win_sock_active += 1;
         return WIN_SOCK_FD_BASE + @as(i32, @intCast(idx));
+    }
+    if (win_sock_orphan_free) {
+        for (win_sock_table.items, 0..) |*slot, idx| {
+            if (!slot.in_use) {
+                slot.* = .{ .in_use = true, .sock = sock };
+                win_sock_active += 1;
+                return WIN_SOCK_FD_BASE + @as(i32, @intCast(idx));
+            }
+        }
+        win_sock_orphan_free = false;
     }
     const idx = win_sock_table.items.len;
     if (idx >= @as(usize, @intCast(EPOLL_FD_BASE - WIN_SOCK_FD_BASE))) return null;
     win_sock_table.append(std.heap.c_allocator, .{ .in_use = true, .sock = sock }) catch return null;
+    win_sock_active += 1;
     return WIN_SOCK_FD_BASE + @as(i32, @intCast(idx));
 }
 
@@ -274,7 +368,6 @@ fn winSocketFromFd(fd: i32) usize {
         }
         return ~@as(usize, 0);
     }
-    if (fd >= 0 and fd < WIN_SOCK_FD_BASE) return @intCast(fd);
     return ~@as(usize, 0);
 }
 
@@ -286,18 +379,235 @@ fn releaseWinSocketFd(fd: i32) ?usize {
         if (idx < win_sock_table.items.len and win_sock_table.items[idx].in_use) {
             const sock = win_sock_table.items[idx].sock;
             win_sock_table.items[idx] = .{};
-            win_sock_free.append(std.heap.c_allocator, idx) catch {};
+            win_sock_active -= 1;
+            if (win_sock_active == 0) {
+                win_sock_table.deinit(std.heap.c_allocator);
+                win_sock_table = .empty;
+                win_sock_free.deinit(std.heap.c_allocator);
+                win_sock_free = .empty;
+                win_sock_orphan_free = false;
+                return sock;
+            }
+            if (idx + 1 == win_sock_table.items.len) {
+                while (win_sock_table.items.len > 0 and !win_sock_table.items[win_sock_table.items.len - 1].in_use) {
+                    _ = win_sock_table.pop();
+                }
+                const new_len = win_sock_table.items.len;
+                var fi: usize = win_sock_free.items.len;
+                while (fi > 0) {
+                    fi -= 1;
+                    if (win_sock_free.items[fi] >= new_len) {
+                        _ = win_sock_free.swapRemove(fi);
+                    }
+                }
+                if (win_sock_table.capacity > 256 and new_len * 4 <= win_sock_table.capacity) {
+                    win_sock_table.shrinkToLen(std.heap.c_allocator) catch {};
+                }
+                if (win_sock_free.capacity > 256 and win_sock_free.items.len * 4 <= win_sock_free.capacity) {
+                    win_sock_free.shrinkToLen(std.heap.c_allocator) catch {};
+                }
+            } else {
+                win_sock_free.append(std.heap.c_allocator, idx) catch {
+                    win_sock_orphan_free = true;
+                };
+            }
             return sock;
         }
         return null;
     }
-    if (fd >= 0 and fd < WIN_SOCK_FD_BASE) return @intCast(fd);
     return null;
 }
 
 /// Returns the underlying Winsock SOCKET handle for a mapped Windows fd.
 pub fn toWinSocket(fd: i32) usize {
     return winSocketFromFd(fd);
+}
+
+/// Returns the native OS socket descriptor suitable for OpenSSL `SSL_set_fd`.
+/// On Windows, maps synthetic Winsock FDs back to the underlying Winsock SOCKET handle.
+pub fn nativeSocketForSsl(fd: posix.system.fd_t) c_int {
+    if (is_windows) {
+        const sock = winSocketFromFd(fd);
+        if (sock == ~@as(usize, 0) or sock > @as(usize, std.math.maxInt(c_int))) return -1;
+        return @intCast(sock);
+    }
+    return fd;
+}
+
+pub const WinAdapterEntry = struct {
+    ifindex: u32,
+    is_up: bool,
+    family: u16, // AF.INET, AF.INET6, or 0 (interface state entry with no unicast IP)
+    addr_bytes: [16]u8 = @splat(0),
+    name_buf: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn name(self: *const WinAdapterEntry) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+fn writeUtf8TruncatedName(dst: *[64]u8, utf16_ptr: ?[*:0]const u16, ansi_fallback: ?[*:0]const u8) u8 {
+    if (utf16_ptr) |wp| {
+        const span = std.mem.sliceTo(wp, 0);
+        const capped = span[0..@min(span.len, 256)];
+        var utf8_tmp: [256 * 3]u8 = undefined;
+        if (std.unicode.utf16LeToUtf8(&utf8_tmp, capped)) |n| {
+            if (n > 0) {
+                var take: usize = @min(n, dst.len);
+                // Do not split a multi-byte UTF-8 sequence when truncating at 64 bytes.
+                if (take < n) {
+                    while (take > 0 and (utf8_tmp[take] & 0xC0) == 0x80) {
+                        take -= 1;
+                    }
+                }
+                if (take > 0) {
+                    @memcpy(dst[0..take], utf8_tmp[0..take]);
+                    return @intCast(take);
+                }
+            }
+        } else |_| {}
+    }
+    if (ansi_fallback) |ap| {
+        const span = std.mem.sliceTo(ap, 0);
+        const take: usize = @min(span.len, dst.len);
+        if (take > 0) {
+            @memcpy(dst[0..take], span[0..take]);
+            return @intCast(take);
+        }
+    }
+    return 0;
+}
+
+/// Enumerate active/down Windows network adapters and their unicast IPv4/IPv6 addresses via `iphlpapi`.
+pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(WinAdapterEntry)) !void {
+    if (!is_windows) return;
+    ensureWsa();
+    // GAA_FLAG_SKIP_ANYCAST (0x2) | GAA_FLAG_SKIP_MULTICAST (0x4) | GAA_FLAG_SKIP_DNS_SERVER (0x8)
+    const flags: u32 = 0x0002 | 0x0004 | 0x0008;
+    var buf_len: u32 = 16384;
+    var buf = try allocator.alloc(u8, buf_len);
+    defer allocator.free(buf);
+
+    var attempt: usize = 0;
+    while (attempt < 4) : (attempt += 1) {
+        const rc = WinC.GetAdaptersAddresses(0, flags, null, buf.ptr, &buf_len);
+        if (rc == 0) break;
+        if (rc == 111 and buf_len > buf.len and buf_len <= 16 * 1024 * 1024) { // ERROR_BUFFER_OVERFLOW
+            allocator.free(buf);
+            buf = try allocator.alloc(u8, buf_len);
+            continue;
+        }
+        return error.Unexpected;
+    }
+
+    var cur_opt: ?*const WinC.IP_ADAPTER_ADDRESSES_LH = @ptrCast(@alignCast(buf.ptr));
+    if (buf_len < @sizeOf(WinC.IP_ADAPTER_ADDRESSES_LH)) cur_opt = null;
+    while (cur_opt) |aa| : (cur_opt = aa.Next) {
+        const ifindex: u32 = if (aa.IfIndex != 0) aa.IfIndex else aa.Ipv6IfIndex;
+        if (ifindex == 0) continue;
+        const is_up = aa.OperStatus == 1; // IfOperStatusUp
+        var name_buf: [64]u8 = @splat(0);
+        const name_len = writeUtf8TruncatedName(&name_buf, aa.FriendlyName, aa.AdapterName);
+        if (name_len == 0) continue;
+
+        var emitted_any = false;
+        var ua_opt = aa.FirstUnicastAddress;
+        while (ua_opt) |ua| : (ua_opt = ua.Next) {
+            const sa_ptr = ua.Address.lpSockaddr orelse continue;
+            const sa_len = ua.Address.iSockaddrLength;
+            if (sa_len < 4) continue;
+            const fam = std.mem.readInt(u16, sa_ptr[0..2], .little);
+            if (fam == PortableLinux.AF.INET and sa_len >= 8) {
+                var entry = WinAdapterEntry{
+                    .ifindex = ifindex,
+                    .is_up = is_up,
+                    .family = PortableLinux.AF.INET,
+                    .name_buf = name_buf,
+                    .name_len = name_len,
+                };
+                @memcpy(entry.addr_bytes[0..4], sa_ptr[4..8]);
+                try out.append(allocator, entry);
+                emitted_any = true;
+            } else if (fam == PortableLinux.AF.INET6 and sa_len >= 24) {
+                var entry = WinAdapterEntry{
+                    .ifindex = ifindex,
+                    .is_up = is_up,
+                    .family = PortableLinux.AF.INET6,
+                    .name_buf = name_buf,
+                    .name_len = name_len,
+                };
+                @memcpy(entry.addr_bytes[0..16], sa_ptr[8..24]);
+                try out.append(allocator, entry);
+                emitted_any = true;
+            }
+        }
+        if (!emitted_any) {
+            try out.append(allocator, .{
+                .ifindex = ifindex,
+                .is_up = is_up,
+                .family = 0,
+                .name_buf = name_buf,
+                .name_len = name_len,
+            });
+        }
+    }
+}
+
+/// Resolve a Windows network interface friendly alias or canonical name to its interface index.
+pub fn winIfNameToIndex(ifname: []const u8) u32 {
+    if (!is_windows or ifname.len == 0 or ifname.len >= 256) return 0;
+    var name_z: [256]u8 = undefined;
+    @memcpy(name_z[0..ifname.len], ifname);
+    name_z[ifname.len] = 0;
+
+    const direct = WinC.if_nametoindex(@ptrCast(&name_z));
+    if (direct != 0) return direct;
+
+    var alias_w: [257]u16 = undefined;
+    const wlen = std.unicode.utf8ToUtf16Le(alias_w[0..256], ifname) catch return 0;
+    alias_w[wlen] = 0;
+    var luid: u64 = 0;
+    if (WinC.ConvertInterfaceAliasToLuid(@ptrCast(&alias_w), &luid) == 0) {
+        var idx: u32 = 0;
+        if (WinC.ConvertInterfaceLuidToIndex(&luid, &idx) == 0) return idx;
+    }
+    return 0;
+}
+
+/// Resolve a Windows interface index to its UTF-8 friendly alias (or canonical name fallback).
+pub fn winIfIndexToName(ifindex: u32, out_buf: []u8) ?[]const u8 {
+    if (!is_windows or ifindex == 0 or out_buf.len == 0) return null;
+    var luid: u64 = 0;
+    if (WinC.ConvertInterfaceIndexToLuid(ifindex, &luid) == 0) {
+        var alias_w: [257]u16 = undefined;
+        if (WinC.ConvertInterfaceLuidToAlias(&luid, &alias_w, alias_w.len) == 0) {
+            const span = std.mem.sliceTo(@as([*:0]const u16, @ptrCast(&alias_w)), 0);
+            var utf8_tmp: [256 * 3]u8 = undefined;
+            if (std.unicode.utf16LeToUtf8(&utf8_tmp, span)) |n| {
+                if (n > 0) {
+                    var take = @min(n, out_buf.len);
+                    if (take < n) {
+                        while (take > 0 and (utf8_tmp[take] & 0xC0) == 0x80) {
+                            take -= 1;
+                        }
+                    }
+                    if (take > 0) {
+                        @memcpy(out_buf[0..take], utf8_tmp[0..take]);
+                        return out_buf[0..take];
+                    }
+                }
+            } else |_| {}
+        }
+    }
+    var ansi_buf: [256]u8 = @splat(0);
+    if (WinC.if_indextoname(ifindex, &ansi_buf)) |p| {
+        const span = std.mem.sliceTo(p, 0);
+        const take = @min(span.len, out_buf.len);
+        @memcpy(out_buf[0..take], span[0..take]);
+        return out_buf[0..take];
+    }
+    return null;
 }
 
 fn negErrno(e: PortableLinux.E) usize {
@@ -318,14 +628,26 @@ fn mapPosixErrno(err: c_int) PortableLinux.E {
             13 => .ACCES,
             17 => .EXIST,
             22 => .INVAL,
+            23 => .NFILE,
+            24 => .MFILE,
+            28 => .NOSPC,
             32 => .PIPE,
             34 => .RANGE,
-            35, 36 => .AGAIN, // EAGAIN / EINPROGRESS
+            35 => .AGAIN,
+            36 => .INPROGRESS,
             37 => .ALREADY,
+            38 => .NOTSOCK,
+            40 => .MSGSIZE,
+            41 => .PROTOTYPE,
+            42 => .NOPROTOOPT,
+            43 => .PROTONOSUPPORT,
+            45, 102 => .OPNOTSUPP,
             47 => .AFNOSUPPORT,
             48 => .ADDRINUSE,
             49 => .ADDRNOTAVAIL,
+            50 => .NETDOWN,
             51 => .NETUNREACH,
+            52 => .NETRESET,
             53 => .CONNABORTED,
             54 => .CONNRESET,
             55 => .NOBUFS,
@@ -333,6 +655,8 @@ fn mapPosixErrno(err: c_int) PortableLinux.E {
             57 => .NOTCONN,
             60 => .TIMEDOUT,
             61 => .CONNREFUSED,
+            63 => .NAMETOOLONG,
+            64 => .HOSTDOWN,
             65 => .HOSTUNREACH,
             78 => .NOSYS,
             else => .INVAL,
@@ -349,6 +673,9 @@ fn mapPosixErrno(err: c_int) PortableLinux.E {
         13 => .ACCES,
         17 => .EXIST,
         22 => .INVAL,
+        23 => .NFILE,
+        24 => .MFILE,
+        28 => .NOSPC,
         32 => .PIPE,
         34 => .RANGE,
         else => .INVAL,
@@ -359,15 +686,25 @@ fn mapWsaError(wsa: c_int) PortableLinux.E {
     return switch (wsa) {
         0 => .SUCCESS,
         10004 => .INTR,
-        10009 => .BADF,
+        10009, 10093 => .BADF, // WSAEBADF / WSANOTINITIALISED
         10013 => .ACCES,
         10022 => .INVAL,
-        10035, 10036 => .AGAIN, // WSAEWOULDBLOCK / WSAEINPROGRESS
+        10024 => .MFILE,
+        10035 => .AGAIN, // WSAEWOULDBLOCK
+        10036 => .INPROGRESS, // WSAEINPROGRESS
         10037 => .ALREADY,
+        10038 => .NOTSOCK,
+        10040 => .MSGSIZE,
+        10041 => .PROTOTYPE,
+        10042 => .NOPROTOOPT,
+        10043 => .PROTONOSUPPORT,
+        10045 => .OPNOTSUPP,
         10047 => .AFNOSUPPORT,
         10048 => .ADDRINUSE,
         10049 => .ADDRNOTAVAIL,
+        10050 => .NETDOWN,
         10051 => .NETUNREACH,
+        10052 => .NETRESET,
         10053 => .CONNABORTED,
         10054 => .CONNRESET,
         10055 => .NOBUFS,
@@ -375,7 +712,9 @@ fn mapWsaError(wsa: c_int) PortableLinux.E {
         10057 => .NOTCONN,
         10060 => .TIMEDOUT,
         10061 => .CONNREFUSED,
+        10064 => .HOSTDOWN,
         10065 => .HOSTUNREACH,
+        10101 => .CONNRESET, // WSAEDISCON
         else => .INVAL,
     };
 }
@@ -409,6 +748,7 @@ pub const MAX_EPOLL_FDS = 1024;
 
 const EpollSlotEntry = struct {
     in_use: bool = false,
+    disarmed: bool = false,
     fd: i32 = -1,
     events: u32 = 0,
     data: PortableLinux.epoll_data = .{ .u64 = 0 },
@@ -416,11 +756,40 @@ const EpollSlotEntry = struct {
 
 const EpollInstance = struct {
     active: bool = false,
+    generation: u64 = 0,
+    rr_cursor: usize = 0,
     entries: std.ArrayListUnmanaged(EpollSlotEntry) = .empty,
+    scratch_pfds: std.ArrayListUnmanaged(PortableLinux.pollfd) = .empty,
+    scratch_req: std.ArrayListUnmanaged(u32) = .empty,
+    scratch_datas: std.ArrayListUnmanaged(PortableLinux.epoll_data) = .empty,
+
+    fn deinitScratch(self: *EpollInstance) void {
+        self.scratch_pfds.deinit(std.heap.c_allocator);
+        self.scratch_req.deinit(std.heap.c_allocator);
+        self.scratch_datas.deinit(std.heap.c_allocator);
+    }
+
+    fn shrinkEntriesIfNeeded(self: *EpollInstance) void {
+        if (self.entries.items.len == 0) {
+            if (self.entries.capacity > 0) {
+                self.entries.deinit(std.heap.c_allocator);
+                self.entries = .empty;
+            }
+        } else if (self.entries.capacity > 256 and self.entries.items.len * 4 <= self.entries.capacity) {
+            self.entries.shrinkToLen(std.heap.c_allocator) catch {};
+        }
+    }
 };
 
 var epoll_table_lock: std.atomic.Value(bool) = .init(false);
 var epoll_table: std.ArrayListUnmanaged(EpollInstance) = .empty;
+var epoll_change_seq: std.atomic.Value(u32) = .init(0);
+
+fn wakeEpollWaiters() void {
+    _ = epoll_change_seq.fetchAdd(1, .release);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    io.futexWake(u32, &epoll_change_seq.raw, std.math.maxInt(u32));
+}
 
 fn lockEpollTable() void {
     spinLock(&epoll_table_lock);
@@ -428,6 +797,28 @@ fn lockEpollTable() void {
 
 fn unlockEpollTable() void {
     spinUnlock(&epoll_table_lock);
+}
+
+fn purgeFdFromEpollTables(fd: i32) void {
+    var removed_any = false;
+    {
+        lockEpollTable();
+        defer unlockEpollTable();
+        for (epoll_table.items) |*inst| {
+            if (!inst.active) continue;
+            var i: usize = inst.entries.items.len;
+            while (i > 0) {
+                i -= 1;
+                const e = inst.entries.items[i];
+                if (e.in_use and e.fd == fd) {
+                    _ = inst.entries.swapRemove(i);
+                    removed_any = true;
+                }
+            }
+            inst.shrinkEntriesIfNeeded();
+        }
+    }
+    if (removed_any) wakeEpollWaiters();
 }
 
 pub const PortableLinux = struct {
@@ -447,13 +838,25 @@ pub const PortableLinux = struct {
         ACCES = 13,
         EXIST = 17,
         INVAL = 22,
+        NFILE = 23,
+        MFILE = 24,
+        NOSPC = 28,
         PIPE = 32,
         RANGE = 34,
+        NAMETOOLONG = 36,
         NOSYS = 38,
+        NOTSOCK = 88,
+        MSGSIZE = 90,
+        PROTOTYPE = 91,
+        NOPROTOOPT = 92,
+        PROTONOSUPPORT = 93,
+        OPNOTSUPP = 95,
         AFNOSUPPORT = 97,
         ADDRINUSE = 98,
         ADDRNOTAVAIL = 99,
+        NETDOWN = 100,
         NETUNREACH = 101,
+        NETRESET = 102,
         CONNABORTED = 103,
         CONNRESET = 104,
         NOBUFS = 105,
@@ -461,6 +864,7 @@ pub const PortableLinux = struct {
         NOTCONN = 107,
         TIMEDOUT = 110,
         CONNREFUSED = 111,
+        HOSTDOWN = 112,
         HOSTUNREACH = 113,
         ALREADY = 114,
         INPROGRESS = 115,
@@ -478,8 +882,8 @@ pub const PortableLinux = struct {
     };
 
     pub const timeval = extern struct {
-        sec: isize,
-        usec: isize,
+        sec: if (is_windows) c_long else isize,
+        usec: if (is_macos or is_windows) i32 else isize,
     };
 
     pub const AT = struct {
@@ -496,7 +900,9 @@ pub const PortableLinux = struct {
         TRUNC: bool = false,
         APPEND: bool = false,
         NONBLOCK: bool = false,
-        _pad2: u20 = 0,
+        _pad2: u7 = 0,
+        CLOEXEC: bool = false,
+        _pad3: u12 = 0,
 
         pub const AccMode = enum(u2) {
             RDONLY = 0,
@@ -506,6 +912,8 @@ pub const PortableLinux = struct {
     };
 
     pub const F = struct {
+        pub const GETFD: i32 = 1;
+        pub const SETFD: i32 = 2;
         pub const GETFL: i32 = 3;
         pub const SETFL: i32 = 4;
     };
@@ -571,7 +979,7 @@ pub const PortableLinux = struct {
     pub const MSG = struct {
         pub const PEEK: u32 = 2;
         pub const DONTWAIT: u32 = if (is_macos) 0x80 else 0;
-        pub const NOSIGNAL: u32 = if (is_macos) 0x20000 else 0;
+        pub const NOSIGNAL: u32 = if (is_macos) 0x80000 else 0;
     };
 
     pub const SHUT = struct {
@@ -775,7 +1183,7 @@ pub const PortableLinux = struct {
             else => 0,
         };
         if (signed >= 0) return .SUCCESS;
-        const code: u16 = @intCast(@min(-signed, 65535));
+        const code: u16 = @intCast(@min(@abs(signed), 65535));
         return @fromBackingInt(code);
     }
 
@@ -797,6 +1205,7 @@ pub const PortableLinux = struct {
             if (flags.NONBLOCK) oflag |= 0x0004;
             const fd = DarwinC.open(path, oflag, @as(c_int, @intCast(mode)));
             if (fd < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
+            if (flags.CLOEXEC) _ = DarwinC.fcntl(fd, 2, @as(c_int, 1));
             return @intCast(fd);
         } else if (is_windows) {
             var oflag: c_int = switch (flags.ACCMODE) {
@@ -821,15 +1230,31 @@ pub const PortableLinux = struct {
         if (fd < 0) return negErrno(.BADF);
         if (fd >= EPOLL_FD_BASE) {
             const idx: usize = @intCast(fd - EPOLL_FD_BASE);
-            lockEpollTable();
-            defer unlockEpollTable();
-            if (idx < epoll_table.items.len and epoll_table.items[idx].active) {
-                epoll_table.items[idx].entries.deinit(std.heap.c_allocator);
-                epoll_table.items[idx] = .{};
+            var closed = false;
+            {
+                lockEpollTable();
+                defer unlockEpollTable();
+                if (idx < epoll_table.items.len and epoll_table.items[idx].active) {
+                    const next_gen = epoll_table.items[idx].generation +% 1;
+                    epoll_table.items[idx].entries.deinit(std.heap.c_allocator);
+                    epoll_table.items[idx].deinitScratch();
+                    epoll_table.items[idx] = .{ .generation = next_gen };
+                    while (epoll_table.items.len > 16 and !epoll_table.items[epoll_table.items.len - 1].active) {
+                        _ = epoll_table.pop();
+                    }
+                    if (epoll_table.capacity > 128 and epoll_table.items.len * 4 <= epoll_table.capacity) {
+                        epoll_table.shrinkToLen(std.heap.c_allocator) catch {};
+                    }
+                    closed = true;
+                }
+            }
+            if (closed) {
+                wakeEpollWaiters();
                 return 0;
             }
             return negErrno(.BADF);
         }
+        purgeFdFromEpollTables(fd);
         if (is_macos) {
             const rc = DarwinC.close(fd);
             return if (rc == 0) 0 else negErrno(mapPosixErrno(DarwinC.__error().*));
@@ -837,7 +1262,7 @@ pub const PortableLinux = struct {
             if (isWinCrtFd(fd)) {
                 markWinCrtFd(fd, false);
                 const rc = WinC._close(fd);
-                return if (rc == 0) 0 else negErrno(.BADF);
+                return if (rc == 0) 0 else negErrno(mapPosixErrno(WinC._errno().*));
             } else {
                 const sock = releaseWinSocketFd(fd) orelse return negErrno(.BADF);
                 const rc = WinC.closesocket(sock);
@@ -893,6 +1318,7 @@ pub const PortableLinux = struct {
             if (pos < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
             return @intCast(pos);
         } else if (is_windows) {
+            if (!isWinCrtFd(fd)) return negErrno(.BADF);
             const pos = WinC._lseeki64(fd, offset, whence);
             if (pos < 0) return negErrno(.INVAL);
             return @intCast(pos);
@@ -904,6 +1330,7 @@ pub const PortableLinux = struct {
         if (is_macos) {
             return if (DarwinC.fsync(fd) == 0) 0 else negErrno(.IO);
         } else if (is_windows) {
+            if (!isWinCrtFd(fd)) return negErrno(.BADF);
             return if (WinC._commit(fd) == 0) 0 else negErrno(.IO);
         }
         return 0;
@@ -940,8 +1367,15 @@ pub const PortableLinux = struct {
         if (is_macos) {
             return if (DarwinC.rename(old, new) == 0) 0 else negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
-            _ = WinC._unlink(new);
-            return if (WinC.rename(old, new) == 0) 0 else negErrno(mapPosixErrno(WinC._errno().*));
+            // Atomic replace on Windows (MOVEFILE_REPLACE_EXISTING = 0x1)
+            if (WinC.MoveFileExA(old, new, 0x1) != 0) return 0;
+            const err = WinC.GetLastError();
+            return negErrno(switch (err) {
+                2, 3 => .NOENT,
+                5 => .ACCES,
+                183 => .EXIST,
+                else => .INVAL,
+            });
         }
         return 0;
     }
@@ -988,10 +1422,13 @@ pub const PortableLinux = struct {
     }
 
     pub fn dup(fd: i32) usize {
-        if (is_macos) {
+        if (is_linux) {
+            return std.os.linux.dup(fd);
+        } else if (is_macos) {
             const r = DarwinC.dup(fd);
             return if (r >= 0) @intCast(r) else negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
+            if (!isWinCrtFd(fd)) return negErrno(.BADF);
             const r = WinC._dup(fd);
             if (r >= 0) {
                 markWinCrtFd(r, true);
@@ -1003,39 +1440,97 @@ pub const PortableLinux = struct {
     }
 
     pub fn dup2(oldfd: i32, newfd: i32) usize {
-        if (is_macos) {
+        if (is_linux) {
+            return std.os.linux.dup2(oldfd, newfd);
+        } else if (is_macos) {
             const r = DarwinC.dup2(oldfd, newfd);
             return if (r >= 0) @intCast(r) else negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
-            if (oldfd < 0 or newfd < 0) return negErrno(.BADF);
+            if (!isWinCrtFd(oldfd) or newfd < 0 or newfd >= WIN_SOCK_FD_BASE) return negErrno(.BADF);
             const r = WinC._dup2(oldfd, newfd);
             if (r >= 0) {
-                markWinCrtFd(newfd, isWinCrtFd(oldfd));
+                markWinCrtFd(newfd, true);
+                if (newfd >= 0 and newfd <= 2) {
+                    const std_id: u32 = switch (newfd) {
+                        0 => @bitCast(@as(i32, -10)), // STD_INPUT_HANDLE
+                        1 => @bitCast(@as(i32, -11)), // STD_OUTPUT_HANDLE
+                        else => @bitCast(@as(i32, -12)), // STD_ERROR_HANDLE
+                    };
+                    const h_int = WinC._get_osfhandle(newfd);
+                    if (h_int != -1) {
+                        _ = WinC.SetStdHandle(std_id, @ptrFromInt(@as(usize, @bitCast(h_int))));
+                    }
+                }
                 return @intCast(newfd);
             }
-            return negErrno(.BADF);
+            return negErrno(mapPosixErrno(WinC._errno().*));
         }
         return negErrno(.NOSYS);
     }
 
-    pub fn pipe2(fds: *[2]i32, _: anytype) usize {
+    pub fn pipe2(fds: *[2]i32, flags: anytype) usize {
+        const want_cloexec = blk: {
+            const T = @TypeOf(flags);
+            if (@typeInfo(T) == .@"struct" and @hasField(T, "CLOEXEC")) {
+                break :blk flags.CLOEXEC;
+            } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
+                break :blk (@as(u32, @intCast(flags)) & SOCK.CLOEXEC) != 0;
+            }
+            break :blk false;
+        };
+        const want_nonblock = blk: {
+            const T = @TypeOf(flags);
+            if (@typeInfo(T) == .@"struct" and @hasField(T, "NONBLOCK")) {
+                break :blk flags.NONBLOCK;
+            } else if (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) {
+                break :blk (@as(u32, @intCast(flags)) & SOCK.NONBLOCK) != 0;
+            }
+            break :blk false;
+        };
         if (is_macos) {
-            if (DarwinC.pipe(fds) == 0) return 0;
+            if (DarwinC.pipe(fds) == 0) {
+                if (want_cloexec) {
+                    _ = DarwinC.fcntl(fds[0], 2, @as(c_int, 1));
+                    _ = DarwinC.fcntl(fds[1], 2, @as(c_int, 1));
+                }
+                if (want_nonblock) {
+                    _ = setNonBlockingSocket(fds[0], true);
+                    _ = setNonBlockingSocket(fds[1], true);
+                }
+                return 0;
+            }
             return negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
             if (WinC._pipe(fds, 4096, 0x8000) == 0) {
                 markWinCrtFd(fds[0], true);
                 markWinCrtFd(fds[1], true);
+                if (want_nonblock) {
+                    var pipe_mode: u32 = 0x1; // PIPE_NOWAIT
+                    inline for (0..2) |k| {
+                        const h_int = WinC._get_osfhandle(fds[k]);
+                        if (h_int != -1) {
+                            _ = WinC.SetNamedPipeHandleState(
+                                @ptrFromInt(@as(usize, @bitCast(h_int))),
+                                &pipe_mode,
+                                null,
+                                null,
+                            );
+                        }
+                    }
+                }
                 return 0;
             }
-            return negErrno(.INVAL);
+            return negErrno(mapPosixErrno(WinC._errno().*));
         }
         return negErrno(.NOSYS);
     }
 
     pub fn clock_gettime(clk: CLOCK, ts: *timespec) usize {
         if (is_macos) {
-            _ = DarwinC.clock_gettime(@intFromEnum(clk), ts);
+            if (DarwinC.clock_gettime(@intFromEnum(clk), ts) != 0) {
+                ts.* = .{ .sec = 0, .nsec = 0 };
+                return negErrno(mapPosixErrno(DarwinC.__error().*));
+            }
             return 0;
         } else if (is_windows) {
             switch (clk) {
@@ -1048,12 +1543,20 @@ pub const PortableLinux = struct {
                 },
                 .MONOTONIC => {
                     var cnt: i64 = 0;
-                    var freq: i64 = 1;
                     _ = WinC.QueryPerformanceCounter(&cnt);
-                    _ = WinC.QueryPerformanceFrequency(&freq);
-                    if (freq <= 0) freq = 1;
+                    var freq: i64 = win_qpc_freq.load(.acquire);
+                    if (freq <= 0) {
+                        var queried: i64 = 0;
+                        if (WinC.QueryPerformanceFrequency(&queried) != 0 and queried > 0) {
+                            win_qpc_freq.store(queried, .release);
+                            freq = queried;
+                        } else {
+                            freq = 1;
+                        }
+                    }
                     ts.sec = @intCast(@divTrunc(cnt, freq));
-                    ts.nsec = @intCast(@divTrunc(@rem(cnt, freq) * 1_000_000_000, freq));
+                    const rem_ticks: i128 = @rem(cnt, freq);
+                    ts.nsec = @intCast(@divTrunc(rem_ticks * 1_000_000_000, @as(i128, freq)));
                 },
             }
             return 0;
@@ -1063,11 +1566,22 @@ pub const PortableLinux = struct {
 
     pub fn nanosleep(req: *const timespec, rem: ?*timespec) usize {
         if (is_macos) {
-            _ = DarwinC.nanosleep(req, rem);
+            if (DarwinC.nanosleep(req, rem) != 0) {
+                return negErrno(mapPosixErrno(DarwinC.__error().*));
+            }
             return 0;
         } else if (is_windows) {
-            const ms: u32 = @intCast(@max(0, req.sec * 1000 + @divTrunc(req.nsec, 1_000_000)));
-            WinC.Sleep(if (ms == 0 and req.nsec > 0) 1 else ms);
+            if (req.sec < 0 or req.nsec < 0 or req.nsec >= 1_000_000_000) {
+                return negErrno(.INVAL);
+            }
+            const total_ms_i128: i128 = @as(i128, req.sec) * 1000 + @divTrunc(@as(i128, req.nsec), 1_000_000);
+            const clamped_ms: u32 = if (total_ms_i128 <= 0)
+                (if (req.sec == 0 and req.nsec > 0) 1 else 0)
+            else if (total_ms_i128 > std.math.maxInt(u32) - 1)
+                std.math.maxInt(u32) - 1
+            else
+                @intCast(total_ms_i128);
+            WinC.Sleep(clamped_ms);
             if (rem) |r| r.* = .{ .sec = 0, .nsec = 0 };
             return 0;
         }
@@ -1079,10 +1593,17 @@ pub const PortableLinux = struct {
             DarwinC.arc4random_buf(buf, len);
             return len;
         } else if (is_windows) {
-            if (WinC.SystemFunction036(buf, @intCast(len)) != 0) return len;
-            return 0;
+            var offset: usize = 0;
+            while (offset < len) {
+                const chunk: u32 = @intCast(@min(len - offset, @as(usize, std.math.maxInt(u32))));
+                if (WinC.SystemFunction036(buf + offset, chunk) == 0) {
+                    return negErrno(.IO);
+                }
+                offset += chunk;
+            }
+            return len;
         }
-        return 0;
+        return negErrno(.NOSYS);
     }
 
     pub fn sched_yield() usize {
@@ -1116,6 +1637,7 @@ pub const PortableLinux = struct {
         if (domain == AF.NETLINK) return negErrno(.AFNOSUPPORT);
         const base_type: c_int = @intCast(sock_type & 0xFF);
         const nonblock = (sock_type & SOCK.NONBLOCK) != 0;
+        const cloexec = (sock_type & SOCK.CLOEXEC) != 0;
 
         if (is_macos) {
             const s = DarwinC.socket(@intCast(domain), base_type, @intCast(protocol));
@@ -1123,6 +1645,7 @@ pub const PortableLinux = struct {
             // Prevent SIGPIPE on macOS sockets via SO_NOSIGPIPE (0x1022)
             const one: c_int = 1;
             _ = DarwinC.setsockopt(s, SOL.SOCKET, 0x1022, &one, @sizeOf(c_int));
+            if (cloexec) _ = DarwinC.fcntl(s, 2, @as(c_int, 1));
             if (nonblock) _ = setNonBlockingSocket(s, true);
             return @intCast(s);
         } else if (is_windows) {
@@ -1170,6 +1693,7 @@ pub const PortableLinux = struct {
 
     pub fn accept4(fd: i32, addr: ?*anyopaque, len: ?*socklen_t, flags: u32) usize {
         const nonblock = (flags & SOCK.NONBLOCK) != 0;
+        const cloexec = (flags & SOCK.CLOEXEC) != 0;
         if (is_macos) {
             var native_len: u32 = if (len) |l| l.* else 0;
             const cfd = DarwinC.accept(fd, addr, if (len != null) &native_len else null);
@@ -1180,6 +1704,7 @@ pub const PortableLinux = struct {
             }
             const one: c_int = 1;
             _ = DarwinC.setsockopt(cfd, SOL.SOCKET, 0x1022, &one, @sizeOf(c_int));
+            if (cloexec) _ = DarwinC.fcntl(cfd, 2, @as(c_int, 1));
             if (nonblock) _ = setNonBlockingSocket(cfd, true);
             return @intCast(cfd);
         } else if (is_windows) {
@@ -1233,6 +1758,21 @@ pub const PortableLinux = struct {
             if (DarwinC.getsockopt(fd, level, @intCast(optname), optval, optlen) == 0) return 0;
             return negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
+            if (level == SOL.SOCKET and (optname == SO.RCVTIMEO or optname == SO.SNDTIMEO) and optval != null and optlen.* >= @sizeOf(timeval)) {
+                var ms: u32 = 0;
+                var mslen: c_int = @sizeOf(u32);
+                if (WinC.getsockopt(winSocketFromFd(fd), level, @intCast(optname), &ms, &mslen) == 0) {
+                    var tv = timeval{
+                        .sec = @intCast(ms / 1000),
+                        .usec = @intCast((ms % 1000) * 1000),
+                    };
+                    const dst: [*]u8 = @ptrCast(optval.?);
+                    @memcpy(dst[0..@sizeOf(timeval)], std.mem.asBytes(&tv));
+                    optlen.* = @sizeOf(timeval);
+                    return 0;
+                }
+                return negErrno(mapWsaError(WinC.WSAGetLastError()));
+            }
             var wlen: c_int = @intCast(optlen.*);
             if (WinC.getsockopt(winSocketFromFd(fd), level, @intCast(optname), optval, &wlen) == 0) {
                 optlen.* = @intCast(wlen);
@@ -1248,6 +1788,15 @@ pub const PortableLinux = struct {
             if (DarwinC.setsockopt(fd, level, @intCast(optname), optval, optlen) == 0) return 0;
             return negErrno(mapPosixErrno(DarwinC.__error().*));
         } else if (is_windows) {
+            if (level == SOL.SOCKET and (optname == SO.RCVTIMEO or optname == SO.SNDTIMEO) and optlen == @sizeOf(timeval)) {
+                var tv: timeval = undefined;
+                @memcpy(std.mem.asBytes(&tv), optval[0..@sizeOf(timeval)]);
+                var ms_i128: i128 = @as(i128, tv.sec) * 1000 + @divTrunc(@as(i128, tv.usec) + 999, 1000);
+                if (ms_i128 < 0) ms_i128 = 0;
+                const ms: u32 = @intCast(@min(ms_i128, @as(i128, std.math.maxInt(u32))));
+                if (WinC.setsockopt(winSocketFromFd(fd), level, @intCast(optname), &ms, @sizeOf(u32)) == 0) return 0;
+                return negErrno(mapWsaError(WinC.WSAGetLastError()));
+            }
             if (WinC.setsockopt(winSocketFromFd(fd), level, @intCast(optname), optval, @intCast(optlen)) == 0) return 0;
             return negErrno(mapWsaError(WinC.WSAGetLastError()));
         }
@@ -1297,8 +1846,45 @@ pub const PortableLinux = struct {
     pub fn recvmsg(fd: i32, msg: *msghdr, flags: u32) usize {
         if (msg.iovlen == 0) return 0;
         var namelen: socklen_t = msg.namelen;
-        const rc = recvfrom(fd, msg.iov[0].base, msg.iov[0].len, flags, msg.name, if (msg.name != null) &namelen else null);
+        if (msg.iovlen == 1) {
+            const rc = recvfrom(fd, msg.iov[0].base, msg.iov[0].len, flags, msg.name, if (msg.name != null) &namelen else null);
+            if (errno(rc) == .SUCCESS) {
+                msg.namelen = namelen;
+                msg.controllen = 0;
+            }
+            return rc;
+        }
+        var total_len: usize = 0;
+        for (0..msg.iovlen) |i| {
+            total_len = total_len +| msg.iov[i].len;
+        }
+        if (total_len == 0) {
+            const rc = recvfrom(fd, msg.iov[0].base, 0, flags, msg.name, if (msg.name != null) &namelen else null);
+            if (errno(rc) == .SUCCESS) {
+                msg.namelen = namelen;
+                msg.controllen = 0;
+            }
+            return rc;
+        }
+        var stack_buf: [4096]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total_len > stack_buf.len)
+            std.heap.c_allocator.alloc(u8, total_len) catch return negErrno(.NOMEM)
+        else
+            null;
+        defer if (heap_buf) |hb| std.heap.c_allocator.free(hb);
+        const tmp_buf: []u8 = if (heap_buf) |hb| hb else stack_buf[0..total_len];
+
+        const rc = recvfrom(fd, tmp_buf.ptr, total_len, flags, msg.name, if (msg.name != null) &namelen else null);
         if (errno(rc) == .SUCCESS) {
+            var copied: usize = 0;
+            for (0..msg.iovlen) |i| {
+                if (copied >= rc) break;
+                const n = @min(rc - copied, msg.iov[i].len);
+                if (n > 0) {
+                    @memcpy(msg.iov[i].base[0..n], tmp_buf[copied .. copied + n]);
+                    copied += n;
+                }
+            }
             msg.namelen = namelen;
             msg.controllen = 0;
         }
@@ -1307,7 +1893,33 @@ pub const PortableLinux = struct {
 
     pub fn sendmsg(fd: i32, msg: *const msghdr_const, flags: u32) usize {
         if (msg.iovlen == 0) return 0;
-        return sendto(fd, msg.iov[0].base, msg.iov[0].len, flags, msg.name, msg.namelen);
+        if (msg.iovlen == 1) {
+            return sendto(fd, msg.iov[0].base, msg.iov[0].len, flags, msg.name, msg.namelen);
+        }
+        var total_len: usize = 0;
+        for (0..msg.iovlen) |i| {
+            total_len = total_len +| msg.iov[i].len;
+        }
+        if (total_len == 0) {
+            return sendto(fd, msg.iov[0].base, 0, flags, msg.name, msg.namelen);
+        }
+        var stack_buf: [4096]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total_len > stack_buf.len)
+            std.heap.c_allocator.alloc(u8, total_len) catch return negErrno(.NOMEM)
+        else
+            null;
+        defer if (heap_buf) |hb| std.heap.c_allocator.free(hb);
+        const tmp_buf: []u8 = if (heap_buf) |hb| hb else stack_buf[0..total_len];
+
+        var off: usize = 0;
+        for (0..msg.iovlen) |i| {
+            const len = msg.iov[i].len;
+            if (len > 0) {
+                @memcpy(tmp_buf[off .. off + len], msg.iov[i].base[0..len]);
+                off += len;
+            }
+        }
+        return sendto(fd, tmp_buf.ptr, total_len, flags, msg.name, msg.namelen);
     }
 
     pub fn recvmmsg(fd: i32, msgvec: [*]mmsghdr, vlen: u32, flags: u32, _: ?*timespec) usize {
@@ -1335,7 +1947,11 @@ pub const PortableLinux = struct {
         } else if (is_windows) {
             ensureWsa();
             if (nfds == 0) {
-                if (timeout_ms > 0) WinC.Sleep(@intCast(timeout_ms));
+                if (timeout_ms > 0) {
+                    WinC.Sleep(@intCast(timeout_ms));
+                } else if (timeout_ms < 0) {
+                    WinC.Sleep(200);
+                }
                 return 0;
             }
             var stack_wfds: [128]WinC.WSAPOLLFD = undefined;
@@ -1346,19 +1962,74 @@ pub const PortableLinux = struct {
             defer if (heap_wfds) |hw| std.heap.c_allocator.free(hw);
             const wfds: []WinC.WSAPOLLFD = if (heap_wfds) |hw| hw else stack_wfds[0..nfds];
 
+            var valid_count: usize = 0;
+            var invalid_count: usize = 0;
             for (0..nfds) |i| {
-                wfds[i] = .{
-                    .fd = if (fds[i].fd < 0) ~@as(usize, 0) else winSocketFromFd(fds[i].fd),
-                    .events = fds[i].events & (POLL.IN | POLL.OUT),
-                    .revents = 0,
-                };
+                fds[i].revents = 0;
+                if (fds[i].fd < 0) {
+                    wfds[i] = .{ .fd = ~@as(usize, 0), .events = 0, .revents = 0 };
+                    continue;
+                }
+                const sock = winSocketFromFd(fds[i].fd);
+                if (sock == ~@as(usize, 0)) {
+                    invalid_count += 1;
+                    fds[i].revents = POLL.NVAL;
+                    wfds[i] = .{ .fd = ~@as(usize, 0), .events = 0, .revents = 0 };
+                } else {
+                    valid_count += 1;
+                    wfds[i] = .{
+                        .fd = sock,
+                        .events = fds[i].events & (POLL.IN | POLL.OUT),
+                        .revents = 0,
+                    };
+                }
             }
-            const rc = WinC.WSAPoll(wfds.ptr, @intCast(nfds), timeout_ms);
-            if (rc < 0) return negErrno(mapWsaError(WinC.WSAGetLastError()));
+            if (valid_count == 0) {
+                if (invalid_count > 0) return invalid_count;
+                if (timeout_ms > 0) {
+                    WinC.Sleep(@intCast(timeout_ms));
+                } else if (timeout_ms < 0) {
+                    WinC.Sleep(200);
+                }
+                return 0;
+            }
+            const wsa_timeout: c_int = if (invalid_count > 0) 0 else timeout_ms;
+            var rc = WinC.WSAPoll(wfds.ptr, @intCast(nfds), wsa_timeout);
+            if (rc < 0) {
+                const wsa_err = WinC.WSAGetLastError();
+                if (wsa_err != 10038) return negErrno(mapWsaError(wsa_err));
+                // Isolate any socket that closed concurrently after winSocketFromFd lookup.
+                var newly_invalid: usize = 0;
+                for (0..nfds) |i| {
+                    if (wfds[i].fd == ~@as(usize, 0)) continue;
+                    const cur_sock = winSocketFromFd(fds[i].fd);
+                    var is_bad = (cur_sock == ~@as(usize, 0) or cur_sock != wfds[i].fd);
+                    if (!is_bad) {
+                        var probe = [1]WinC.WSAPOLLFD{wfds[i]};
+                        probe[0].revents = 0;
+                        if (WinC.WSAPoll(&probe, 1, 0) < 0 and WinC.WSAGetLastError() == 10038) {
+                            is_bad = true;
+                        }
+                    }
+                    if (is_bad) {
+                        fds[i].revents = POLL.NVAL;
+                        wfds[i] = .{ .fd = ~@as(usize, 0), .events = 0, .revents = 0 };
+                        invalid_count += 1;
+                        valid_count -= 1;
+                        newly_invalid += 1;
+                    }
+                }
+                if (newly_invalid == 0) return negErrno(.NOTSOCK);
+                if (valid_count == 0) return invalid_count;
+                rc = WinC.WSAPoll(wfds.ptr, @intCast(nfds), 0);
+                if (rc < 0) return negErrno(mapWsaError(WinC.WSAGetLastError()));
+            }
             for (0..nfds) |i| {
-                fds[i].revents = wfds[i].revents;
+                if (fds[i].revents == 0) {
+                    fds[i].revents = wfds[i].revents;
+                }
             }
-            return @intCast(rc);
+            return @as(usize, @intCast(rc)) + invalid_count;
         }
         return 0;
     }
@@ -1397,70 +2068,77 @@ pub const PortableLinux = struct {
         defer unlockEpollTable();
         for (epoll_table.items, 0..) |*inst, idx| {
             if (!inst.active) {
-                inst.* = .{ .active = true };
+                const next_gen = inst.generation +% 1;
+                inst.* = .{ .active = true, .generation = next_gen };
                 return @as(usize, @intCast(EPOLL_FD_BASE)) + idx;
             }
         }
         const idx = epoll_table.items.len;
         if (idx > @as(usize, @intCast(std.math.maxInt(i32) - EPOLL_FD_BASE))) return negErrno(.NOMEM);
-        epoll_table.append(std.heap.c_allocator, .{ .active = true }) catch return negErrno(.NOMEM);
+        epoll_table.append(std.heap.c_allocator, .{ .active = true, .generation = 1 }) catch return negErrno(.NOMEM);
         return @as(usize, @intCast(EPOLL_FD_BASE)) + idx;
     }
 
     pub fn epoll_ctl(epfd: i32, op: u32, fd: i32, event: ?*epoll_event) usize {
         if (epfd < EPOLL_FD_BASE) return negErrno(.BADF);
         const idx: usize = @intCast(epfd - EPOLL_FD_BASE);
-        lockEpollTable();
-        defer unlockEpollTable();
-        if (idx >= epoll_table.items.len or !epoll_table.items[idx].active) return negErrno(.BADF);
-        var inst = &epoll_table.items[idx];
+        var need_wake = false;
+        const rc: usize = blk: {
+            lockEpollTable();
+            defer unlockEpollTable();
+            if (idx >= epoll_table.items.len or !epoll_table.items[idx].active) break :blk negErrno(.BADF);
+            var inst = &epoll_table.items[idx];
 
-        switch (op) {
-            EPOLL.CTL_ADD => {
-                const ev = event orelse return negErrno(.INVAL);
-                for (inst.entries.items) |*e| {
-                    if (e.in_use and e.fd == fd) {
-                        e.events = ev.events;
-                        e.data = ev.data;
-                        return 0;
+            switch (op) {
+                EPOLL.CTL_ADD => {
+                    const ev = event orelse break :blk negErrno(.INVAL);
+                    for (inst.entries.items) |*e| {
+                        if (e.in_use and e.fd == fd) {
+                            e.disarmed = false;
+                            e.events = ev.events;
+                            e.data = ev.data;
+                            need_wake = true;
+                            break :blk 0;
+                        }
                     }
-                }
-                for (inst.entries.items) |*e| {
-                    if (!e.in_use) {
-                        e.* = .{ .in_use = true, .fd = fd, .events = ev.events, .data = ev.data };
-                        return 0;
+                    inst.entries.append(std.heap.c_allocator, .{
+                        .in_use = true,
+                        .disarmed = false,
+                        .fd = fd,
+                        .events = ev.events,
+                        .data = ev.data,
+                    }) catch break :blk negErrno(.NOMEM);
+                    need_wake = true;
+                    break :blk 0;
+                },
+                EPOLL.CTL_MOD => {
+                    const ev = event orelse break :blk negErrno(.INVAL);
+                    for (inst.entries.items) |*e| {
+                        if (e.in_use and e.fd == fd) {
+                            e.disarmed = false;
+                            e.events = ev.events;
+                            e.data = ev.data;
+                            need_wake = true;
+                            break :blk 0;
+                        }
                     }
-                }
-                inst.entries.append(std.heap.c_allocator, .{
-                    .in_use = true,
-                    .fd = fd,
-                    .events = ev.events,
-                    .data = ev.data,
-                }) catch return negErrno(.NOMEM);
-                return 0;
-            },
-            EPOLL.CTL_MOD => {
-                const ev = event orelse return negErrno(.INVAL);
-                for (inst.entries.items) |*e| {
-                    if (e.in_use and e.fd == fd) {
-                        e.events = ev.events;
-                        e.data = ev.data;
-                        return 0;
+                    break :blk negErrno(.NOENT);
+                },
+                EPOLL.CTL_DEL => {
+                    for (inst.entries.items, 0..) |e, i| {
+                        if (e.in_use and e.fd == fd) {
+                            _ = inst.entries.swapRemove(i);
+                            inst.shrinkEntriesIfNeeded();
+                            break :blk 0;
+                        }
                     }
-                }
-                return negErrno(.NOENT);
-            },
-            EPOLL.CTL_DEL => {
-                for (inst.entries.items) |*e| {
-                    if (e.in_use and e.fd == fd) {
-                        e.* = .{};
-                        return 0;
-                    }
-                }
-                return negErrno(.NOENT);
-            },
-            else => return negErrno(.INVAL),
-        }
+                    break :blk negErrno(.NOENT);
+                },
+                else => break :blk negErrno(.INVAL),
+            }
+        };
+        if (need_wake) wakeEpollWaiters();
+        return rc;
     }
 
     pub fn translatePollReventsToEpoll(rev: i16, req_ev: u32) u32 {
@@ -1486,78 +2164,122 @@ pub const PortableLinux = struct {
         var stack_req: [128]u32 = undefined;
         var stack_datas: [128]epoll_data = undefined;
 
-        var heap_pfds: ?[]pollfd = null;
-        var heap_req: ?[]u32 = null;
-        var heap_datas: ?[]epoll_data = null;
-        defer {
-            if (heap_pfds) |hp| std.heap.c_allocator.free(hp);
-            if (heap_req) |hr| std.heap.c_allocator.free(hr);
-            if (heap_datas) |hd| std.heap.c_allocator.free(hd);
-        }
+        var taken_scratch = false;
+        var local_pfds: std.ArrayListUnmanaged(pollfd) = .empty;
+        var local_req: std.ArrayListUnmanaged(u32) = .empty;
+        var local_datas: std.ArrayListUnmanaged(epoll_data) = .empty;
+        var inst_gen: u64 = 0;
+        defer if (taken_scratch) {
+            lockEpollTable();
+            defer unlockEpollTable();
+            const can_return = idx < epoll_table.items.len and
+                epoll_table.items[idx].active and
+                epoll_table.items[idx].generation == inst_gen and
+                epoll_table.items[idx].scratch_pfds.capacity == 0;
+            if (can_return) {
+                if (local_pfds.capacity > 512 and local_pfds.items.len * 4 <= local_pfds.capacity) {
+                    local_pfds.shrinkToLen(std.heap.c_allocator) catch {};
+                    local_req.shrinkToLen(std.heap.c_allocator) catch {};
+                    local_datas.shrinkToLen(std.heap.c_allocator) catch {};
+                }
+                epoll_table.items[idx].scratch_pfds = local_pfds;
+                epoll_table.items[idx].scratch_req = local_req;
+                epoll_table.items[idx].scratch_datas = local_datas;
+            } else {
+                local_pfds.deinit(std.heap.c_allocator);
+                local_req.deinit(std.heap.c_allocator);
+                local_datas.deinit(std.heap.c_allocator);
+            }
+        };
 
         var pfds: []pollfd = &stack_pfds;
         var req_events: []u32 = &stack_req;
         var datas: []epoll_data = &stack_datas;
         var count: usize = 0;
+        var rr_start: usize = 0;
 
         while (true) {
-            var need_cap: usize = 0;
+            var obs_seq: u32 = 0;
             {
                 lockEpollTable();
                 defer unlockEpollTable();
                 if (idx >= epoll_table.items.len or !epoll_table.items[idx].active) return negErrno(.BADF);
+                obs_seq = epoll_change_seq.load(.acquire);
                 const inst = &epoll_table.items[idx];
+                inst_gen = inst.generation;
+                rr_start = inst.rr_cursor;
                 var active_count: usize = 0;
                 for (inst.entries.items) |e| {
-                    if (e.in_use) active_count += 1;
+                    if (e.in_use and !e.disarmed) active_count += 1;
                 }
-                if (active_count <= pfds.len) {
+                if (active_count == 0) {
+                    count = 0;
+                } else if (active_count <= stack_pfds.len) {
                     count = 0;
                     for (inst.entries.items) |e| {
-                        if (e.in_use) {
+                        if (e.in_use and !e.disarmed) {
                             var pev: i16 = 0;
                             if ((e.events & EPOLL.IN) != 0) pev |= POLL.IN;
                             if ((e.events & EPOLL.OUT) != 0) pev |= POLL.OUT;
-                            pfds[count] = .{
+                            stack_pfds[count] = .{
                                 .fd = e.fd,
                                 .events = pev,
                                 .revents = 0,
                             };
-                            req_events[count] = e.events;
-                            datas[count] = e.data;
+                            stack_req[count] = e.events;
+                            stack_datas[count] = e.data;
                             count += 1;
                         }
                     }
-                    break;
-                }
-                need_cap = active_count;
-            }
-            if (heap_pfds) |hp| {
-                std.heap.c_allocator.free(hp);
-                heap_pfds = null;
-            }
-            if (heap_req) |hr| {
-                std.heap.c_allocator.free(hr);
-                heap_req = null;
-            }
-            if (heap_datas) |hd| {
-                std.heap.c_allocator.free(hd);
-                heap_datas = null;
-            }
-            heap_pfds = std.heap.c_allocator.alloc(pollfd, need_cap) catch return negErrno(.NOMEM);
-            heap_req = std.heap.c_allocator.alloc(u32, need_cap) catch return negErrno(.NOMEM);
-            heap_datas = std.heap.c_allocator.alloc(epoll_data, need_cap) catch return negErrno(.NOMEM);
-            pfds = heap_pfds.?;
-            req_events = heap_req.?;
-            datas = heap_datas.?;
-        }
+                    pfds = stack_pfds[0..count];
+                    req_events = stack_req[0..count];
+                    datas = stack_datas[0..count];
+                } else {
+                    local_pfds = inst.scratch_pfds;
+                    local_req = inst.scratch_req;
+                    local_datas = inst.scratch_datas;
+                    inst.scratch_pfds = .empty;
+                    inst.scratch_req = .empty;
+                    inst.scratch_datas = .empty;
+                    taken_scratch = true;
 
-        if (count == 0) {
+                    local_pfds.clearRetainingCapacity();
+                    local_req.clearRetainingCapacity();
+                    local_datas.clearRetainingCapacity();
+                    local_pfds.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
+                    local_req.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
+                    local_datas.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
+
+                    for (inst.entries.items) |e| {
+                        if (e.in_use and !e.disarmed) {
+                            var pev: i16 = 0;
+                            if ((e.events & EPOLL.IN) != 0) pev |= POLL.IN;
+                            if ((e.events & EPOLL.OUT) != 0) pev |= POLL.OUT;
+                            local_pfds.appendAssumeCapacity(.{
+                                .fd = e.fd,
+                                .events = pev,
+                                .revents = 0,
+                            });
+                            local_req.appendAssumeCapacity(e.events);
+                            local_datas.appendAssumeCapacity(e.data);
+                        }
+                    }
+                    count = local_pfds.items.len;
+                    pfds = local_pfds.items;
+                    req_events = local_req.items;
+                    datas = local_datas.items;
+                }
+            }
+
+            if (count > 0) break;
+            if (timeout == 0) return 0;
             if (timeout > 0) {
                 var ts = timespec{ .sec = @intCast(@divTrunc(timeout, 1000)), .nsec = @intCast(@rem(timeout, 1000) * 1_000_000) };
                 _ = nanosleep(&ts, null);
+                return 0;
             }
-            return 0;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            io.futexWaitUncancelable(u32, &epoll_change_seq.raw, obs_seq);
         }
 
         const prc = poll(pfds.ptr, count, timeout);
@@ -1565,9 +2287,13 @@ pub const PortableLinux = struct {
         const ready_total: usize = prc;
         if (ready_total == 0) return 0;
 
+        const start_idx: usize = rr_start % count;
         var out_idx: usize = 0;
-        for (0..count) |i| {
+        var next_cursor: usize = start_idx;
+        var disarm_any = false;
+        for (0..count) |step| {
             if (out_idx >= maxevents) break;
+            const i = (start_idx + step) % count;
             const rev = pfds[i].revents;
             if (rev != 0) {
                 const epev = translatePollReventsToEpoll(rev, req_events[i]);
@@ -1577,6 +2303,29 @@ pub const PortableLinux = struct {
                         .data = datas[i],
                     };
                     out_idx += 1;
+                    next_cursor = (i + 1) % count;
+                    if ((req_events[i] & EPOLL.ONESHOT) != 0) {
+                        pfds[i].events = -1; // Marker to disarm under lock below
+                        disarm_any = true;
+                    }
+                }
+            }
+        }
+        if (out_idx > 0) {
+            lockEpollTable();
+            defer unlockEpollTable();
+            if (idx < epoll_table.items.len and epoll_table.items[idx].active and epoll_table.items[idx].generation == inst_gen) {
+                const inst = &epoll_table.items[idx];
+                inst.rr_cursor = next_cursor;
+                if (disarm_any) {
+                    for (pfds) |pfd| {
+                        if (pfd.events != -1) continue;
+                        for (inst.entries.items) |*e| {
+                            if (e.in_use and e.fd == pfd.fd and (e.events & EPOLL.ONESHOT) != 0) {
+                                e.disarmed = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1625,7 +2374,16 @@ pub const PortablePosix = struct {
     pub const iovec_const = PortableLinux.iovec_const;
     pub const errno = PortableLinux.errno;
 
-    pub const addrinfo = extern struct {
+    pub const addrinfo = if (is_macos or is_windows) extern struct {
+        flags: i32 = 0,
+        family: i32 = 0,
+        socktype: i32 = 0,
+        protocol: i32 = 0,
+        addrlen: if (is_windows) usize else socklen_t = 0,
+        canonname: ?[*:0]u8 = null,
+        addr: ?*sockaddr = null,
+        next: ?*addrinfo = null,
+    } else extern struct {
         flags: i32 = 0,
         family: i32 = 0,
         socktype: i32 = 0,
@@ -1662,17 +2420,74 @@ pub const PortablePosix = struct {
         pub const sendto = PortableLinux.sendto;
         pub const shutdown = PortableLinux.shutdown;
 
-        pub fn access(path: [*:0]const u8, _: u32) usize {
+        pub fn access(path: [*:0]const u8, mode: u32) usize {
+            if (is_macos) {
+                if (DarwinC.access(path, @intCast(mode)) == 0) return 0;
+                return negErrno(mapPosixErrno(DarwinC.__error().*));
+            } else if (is_windows) {
+                const win_mode: c_int = @intCast(mode & 6);
+                if (WinC._access(path, win_mode) == 0) return 0;
+                return negErrno(mapPosixErrno(WinC._errno().*));
+            }
             return if (checkAccessXOk(path)) 0 else negErrno(.NOENT);
         }
 
         pub fn fcntl(fd: i32, cmd: i32, arg: usize) usize {
-            if (cmd == F.GETFL) return 0;
-            if (cmd == F.SETFL) {
-                const nonblock = (arg & @as(usize, @as(u32, @bitCast(O{ .NONBLOCK = true })))) != 0;
-                return PortableLinux.setNonBlockingSocket(fd, nonblock);
+            if (cmd == F.GETFD) {
+                if (is_macos) {
+                    const rc = DarwinC.fcntl(fd, F.GETFD, @as(c_int, 0));
+                    if (rc < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
+                    return @intCast(rc);
+                } else if (is_windows) {
+                    return if (isWinCrtFd(fd) or winSocketFromFd(fd) != ~@as(usize, 0)) 0 else negErrno(.BADF);
+                }
+                return 0;
             }
-            return 0;
+            if (cmd == F.SETFD) {
+                if (is_macos) {
+                    const rc = DarwinC.fcntl(fd, F.SETFD, @as(c_int, @intCast(arg)));
+                    if (rc < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
+                    return 0;
+                } else if (is_windows) {
+                    return if (isWinCrtFd(fd) or winSocketFromFd(fd) != ~@as(usize, 0)) 0 else negErrno(.BADF);
+                }
+                return 0;
+            }
+            if (cmd == F.GETFL) {
+                if (is_macos) {
+                    const rc = DarwinC.fcntl(fd, F.GETFL, @as(c_int, 0));
+                    if (rc < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
+                    const raw: u32 = @intCast(rc);
+                    const acc: PortableLinux.O.AccMode = switch (raw & 0x3) {
+                        1 => .WRONLY,
+                        2 => .RDWR,
+                        else => .RDONLY,
+                    };
+                    const out = PortableLinux.O{
+                        .ACCMODE = acc,
+                        .NONBLOCK = (raw & 0x0004) != 0,
+                        .APPEND = (raw & 0x0008) != 0,
+                    };
+                    return @as(usize, @as(u32, @bitCast(out)));
+                }
+                return 0;
+            }
+            if (cmd == F.SETFL) {
+                const o: PortableLinux.O = @bitCast(@as(u32, @truncate(arg)));
+                if (is_macos) {
+                    const cur = DarwinC.fcntl(fd, F.GETFL, @as(c_int, 0));
+                    if (cur < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
+                    var new_flags: c_int = cur & ~@as(c_int, 0x0004 | 0x0008);
+                    if (o.NONBLOCK) new_flags |= 0x0004;
+                    if (o.APPEND) new_flags |= 0x0008;
+                    if (DarwinC.fcntl(fd, F.SETFL, new_flags) < 0) {
+                        return negErrno(mapPosixErrno(DarwinC.__error().*));
+                    }
+                    return 0;
+                }
+                return PortableLinux.setNonBlockingSocket(fd, o.NONBLOCK);
+            }
+            return negErrno(.NOSYS);
         }
 
         pub fn ioctl(_: i32, _: u32, _: usize) usize {
@@ -1697,10 +2512,17 @@ pub const PortablePosix = struct {
 
     pub fn poll(fds: []pollfd, timeout_ms: i32) !usize {
         const rc = PortableLinux.poll(fds.ptr, fds.len, timeout_ms);
-        if (PortableLinux.errno(rc) != .SUCCESS) return error.PollFailed;
-        return rc;
+        switch (PortableLinux.errno(rc)) {
+            .SUCCESS => return rc,
+            .INTR => return error.Interrupted,
+            else => return error.PollFailed,
+        }
     }
+
+    pub const dup2 = system.dup2;
 };
+
+pub const dup2 = PortableLinux.dup2;
 
 test "os_compat: clock_gettime, getrandom, and eventfd" {
     var ts: posix.timespec = undefined;
@@ -1720,6 +2542,10 @@ test "os_compat: clock_gettime, getrandom, and eventfd" {
     var out: u64 = 0;
     _ = linux.read(ev_fd, std.mem.asBytes(&out), 8);
     try std.testing.expect(out >= 1);
+
+    const dup_rc = dup2(ev_fd, 99);
+    try std.testing.expect(posix.errno(dup_rc) == .SUCCESS);
+    _ = linux.close(99);
 }
 
 test "os_compat: PortableLinux StatxTimestamp, sockaddr.un, and epoll/poll mapping" {
@@ -1767,4 +2593,78 @@ test "os_compat: PortableLinux StatxTimestamp, sockaddr.un, and epoll/poll mappi
         const rc = PortableLinux.epoll_ctl(epfd, PortableLinux.EPOLL.CTL_ADD, @intCast(i + 10), &ev);
         try std.testing.expect(PortableLinux.errno(rc) == .SUCCESS);
     }
+}
+
+test "os_compat: timeval ABI, Darwin MSG_NOSIGNAL, and epoll ABA/ONESHOT contracts" {
+    if (is_windows) {
+        try std.testing.expectEqual(@as(usize, 8), @sizeOf(PortableLinux.timeval));
+        try std.testing.expectEqual(@TypeOf(@as(PortableLinux.timeval, undefined).sec), c_long);
+        try std.testing.expectEqual(@TypeOf(@as(PortableLinux.timeval, undefined).usec), i32);
+        try std.testing.expect(PortableLinux.errno(PortableLinux.nanosleep(&.{ .sec = -1, .nsec = 0 }, null)) == .INVAL);
+        try std.testing.expect(PortableLinux.errno(PortableLinux.nanosleep(&.{ .sec = 0, .nsec = 1_000_000_000 }, null)) == .INVAL);
+    } else if (is_macos) {
+        try std.testing.expectEqual(@as(u32, 0x80000), PortableLinux.MSG.NOSIGNAL);
+        try std.testing.expectEqual(@as(usize, 16), @sizeOf(PortableLinux.timeval));
+        try std.testing.expectEqual(@TypeOf(@as(PortableLinux.timeval, undefined).usec), i32);
+    }
+
+    // PortableLinux epoll ABA generation increment on close + reuse
+    const ep1_rc = PortableLinux.epoll_create1(0);
+    try std.testing.expect(PortableLinux.errno(ep1_rc) == .SUCCESS);
+    const ep1: i32 = @intCast(ep1_rc);
+    const idx1: usize = @intCast(ep1 - EPOLL_FD_BASE);
+    const gen1 = blk: {
+        lockEpollTable();
+        defer unlockEpollTable();
+        break :blk epoll_table.items[idx1].generation;
+    };
+    try std.testing.expectEqual(@as(usize, 0), PortableLinux.close(ep1));
+
+    const ep2_rc = PortableLinux.epoll_create1(0);
+    try std.testing.expect(PortableLinux.errno(ep2_rc) == .SUCCESS);
+    const ep2: i32 = @intCast(ep2_rc);
+    defer _ = PortableLinux.close(ep2);
+    const idx2: usize = @intCast(ep2 - EPOLL_FD_BASE);
+    const gen2 = blk: {
+        lockEpollTable();
+        defer unlockEpollTable();
+        break :blk epoll_table.items[idx2].generation;
+    };
+    if (idx1 == idx2) {
+        try std.testing.expect(gen2 != gen1);
+    }
+
+    // Native linux.epoll EPOLL.ONESHOT fires once and requires CTL_MOD to re-arm
+    const nat_ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    try std.testing.expect(linux.errno(nat_ep_rc) == .SUCCESS);
+    const nat_ep: i32 = @intCast(nat_ep_rc);
+    defer _ = linux.close(nat_ep);
+
+    const ev_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    try std.testing.expect(linux.errno(ev_rc) == .SUCCESS);
+    const ev_fd: i32 = @intCast(ev_rc);
+    defer _ = linux.close(ev_fd);
+
+    const one: u64 = 1;
+    _ = linux.write(ev_fd, std.mem.asBytes(&one), 8);
+
+    var req_ev = linux.epoll_event{
+        .events = linux.EPOLL.IN | linux.EPOLL.ONESHOT,
+        .data = .{ .u64 = 77 },
+    };
+    try std.testing.expect(linux.errno(linux.epoll_ctl(nat_ep, linux.EPOLL.CTL_ADD, ev_fd, &req_ev)) == .SUCCESS);
+
+    var ready: [4]linux.epoll_event = undefined;
+    const n1 = linux.epoll_wait(nat_ep, &ready, 4, 0);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqual(@as(u64, 77), ready[0].data.u64);
+
+    // Without CTL_MOD, ONESHOT must remain disarmed
+    const n2 = linux.epoll_wait(nat_ep, &ready, 4, 0);
+    try std.testing.expectEqual(@as(usize, 0), n2);
+
+    // Re-arm via CTL_MOD wakes again because eventfd value wasn't drained
+    try std.testing.expect(linux.errno(linux.epoll_ctl(nat_ep, linux.EPOLL.CTL_MOD, ev_fd, &req_ev)) == .SUCCESS);
+    const n3 = linux.epoll_wait(nat_ep, &ready, 4, 0);
+    try std.testing.expectEqual(@as(usize, 1), n3);
 }

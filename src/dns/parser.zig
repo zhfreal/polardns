@@ -29,14 +29,14 @@ pub const IpAddr = union(enum) {
     pub fn format(self: IpAddr, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .v4 => |octets| {
-                try std.fmt.format(writer, "{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] });
+                try writer.print("{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] });
             },
             .v6 => |octets| {
                 var i: usize = 0;
                 while (i < 16) : (i += 2) {
                     if (i > 0) try writer.writeByte(':');
                     const part = std.mem.readInt(u16, octets[i..][0..2], .big);
-                    try std.fmt.format(writer, "{x}", .{part});
+                    try writer.print("{x}", .{part});
                 }
             },
         }
@@ -98,11 +98,26 @@ pub fn skipName(bytes: []const u8, pos: usize) ?usize {
     return null;
 }
 
-/// Decompress an RFC 1035 QNAME into `out_buf` with a 16-pointer loop guard.
+pub const DecompressResult = struct {
+    name: []const u8,
+    next_pos: usize,
+};
+
+/// Decompress an RFC 1035 QNAME into `out_buf` with a 16-pointer loop guard and 255-byte wire cap.
 /// Returns the dot-separated domain name and `next_pos` (position immediately after QNAME in the packet stream).
-pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?struct { name: []const u8, next_pos: usize } {
+pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?DecompressResult {
+    return decompressQnameBounded(bytes, start_pos, out_buf, 0);
+}
+
+fn decompressQnameBounded(
+    bytes: []const u8,
+    start_pos: usize,
+    out_buf: []u8,
+    min_ptr_offset: usize,
+) ?DecompressResult {
     var pos = start_pos;
     var out_len: usize = 0;
+    var wire_len: usize = 0;
     var jumped = false;
     var jump_pos: usize = 0;
     var jumps: usize = 0;
@@ -110,19 +125,17 @@ pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?stru
     while (pos < bytes.len) {
         const len = bytes[pos];
         if (len == 0) {
+            wire_len += 1;
+            if (wire_len > 255) return null;
             pos += 1;
             const final_pos = if (jumped) jump_pos else pos;
-            const final_name = if (out_len > 0 and out_buf[out_len - 1] == '.')
-                out_buf[0 .. out_len - 1]
-            else
-                out_buf[0..out_len];
-            return .{ .name = final_name, .next_pos = final_pos };
+            return .{ .name = out_buf[0..out_len], .next_pos = final_pos };
         }
 
         if ((len & 0xC0) == 0xC0) {
             if (pos + 2 > bytes.len) return null;
             const offset = (@as(usize, len & 0x3F) << 8) | @as(usize, bytes[pos + 1]);
-            if (offset >= bytes.len) return null;
+            if (offset < min_ptr_offset or offset >= bytes.len) return null;
             if (!jumped) {
                 jump_pos = pos + 2;
                 jumped = true;
@@ -136,15 +149,21 @@ pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?stru
         // Reject reserved label lengths 64..191 ((len & 0xC0) == 0x40 or 0x80)
         if ((len & 0xC0) != 0) return null;
 
-        // Standard label: 1..63 bytes (RFC 1035 octets are 8-bit opaque bytes, not required to be UTF-8)
+        // Standard label: 1..63 bytes (RFC 1035 octets are 8-bit opaque bytes, plus 1 byte trailing root label)
+        wire_len += 1 + @as(usize, len);
+        if (wire_len > 254) return null;
+
         pos += 1;
         if (pos + len > bytes.len) return null;
-        if (out_len + len + 1 > out_buf.len) return null;
+        if (out_len > 0) {
+            if (out_len + 1 > out_buf.len) return null;
+            out_buf[out_len] = '.';
+            out_len += 1;
+        }
+        if (out_len + len > out_buf.len) return null;
 
         @memcpy(out_buf[out_len .. out_len + len], bytes[pos .. pos + len]);
         out_len += len;
-        out_buf[out_len] = '.';
-        out_len += 1;
         pos += len;
     }
 
@@ -174,7 +193,7 @@ pub fn parseQuestion(bytes: []const u8, out_qname_buf: []u8) ?Question {
     const qdcount = std.mem.readInt(u16, bytes[4..6], .big);
     if (qdcount == 0) return null;
 
-    const res = decompressQname(bytes, msg.HEADER_SIZE, out_qname_buf) orelse return null;
+    const res = decompressQnameBounded(bytes, msg.HEADER_SIZE, out_qname_buf, msg.HEADER_SIZE) orelse return null;
     if (res.next_pos + 4 > bytes.len) return null;
 
     const qtype = std.mem.readInt(u16, bytes[res.next_pos..][0..2], .big);
@@ -201,9 +220,17 @@ pub fn parseEcs(rdata: []const u8) ?EcsOption {
             if (opt_data.len < 4) return null;
 
             const family = std.mem.readInt(u16, opt_data[0..2], .big);
+            const limits: struct { max_bits: u8, max_bytes: usize } = switch (family) {
+                1 => .{ .max_bits = 32, .max_bytes = 4 },
+                2 => .{ .max_bits = 128, .max_bytes = 16 },
+                else => return null,
+            };
             const source_prefix_len = opt_data[2];
             const scope_prefix_len = opt_data[3];
+            if (source_prefix_len > limits.max_bits or scope_prefix_len > limits.max_bits) return null;
             const addr_slice = opt_data[4..];
+            const min_addr_bytes = (@as(usize, source_prefix_len) + 7) / 8;
+            if (addr_slice.len < min_addr_bytes or addr_slice.len > limits.max_bytes) return null;
 
             var address: [16]u8 = @splat(0);
             const copy_len = @min(addr_slice.len, address.len);
@@ -239,6 +266,7 @@ pub fn parseOpt(bytes: []const u8) ?OptRecord {
         pos = skipName(bytes, pos) orelse return null;
         if (pos + 10 > bytes.len) return null;
         const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) return null;
         pos += 10 + @as(usize, rdlen);
     }
 
@@ -246,6 +274,7 @@ pub fn parseOpt(bytes: []const u8) ?OptRecord {
     i = 0;
     while (i < ar_count) : (i += 1) {
         if (pos >= bytes.len) break;
+        const name_start = pos;
         pos = skipName(bytes, pos) orelse break;
         if (pos + 10 > bytes.len) break;
 
@@ -253,12 +282,12 @@ pub fn parseOpt(bytes: []const u8) ?OptRecord {
         const rclass = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .big); // UDP payload size in OPT
         const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
         const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) break;
         pos += 10;
 
-        if (pos + rdlen > bytes.len) break;
         const rdata = bytes[pos .. pos + rdlen];
 
-        if (rtype == msg.TYPE_OPT) {
+        if (rtype == msg.TYPE_OPT and name_start < bytes.len and bytes[name_start] == 0) {
             const extended_rcode: u8 = @intCast((ttl >> 24) & 0xFF);
             const version: u8 = @intCast((ttl >> 16) & 0xFF);
             const do_bit = (ttl & 0x8000) != 0;
@@ -280,17 +309,16 @@ pub fn parseOpt(bytes: []const u8) ?OptRecord {
     return null;
 }
 
-/// Check if the OPT record in the Additional section has a non-zero extended RCODE.
-/// Avoids parsing EDNS0 options (e.g. ECS) when only extended RCODE validation is needed.
-pub fn hasOptExtendedRcodeError(bytes: []const u8) bool {
-    if (bytes.len < msg.HEADER_SIZE) return false;
+/// Fast check whether an RFC 6891 EDNS0 OPT record (owner `.`, TYPE=41) exists in the Additional section
+/// starting after a known `q_end` offset, without parsing EDNS0 options.
+pub fn hasEdnsOptAt(bytes: []const u8, q_end: usize) bool {
+    if (bytes.len < msg.HEADER_SIZE or q_end < msg.HEADER_SIZE or q_end > bytes.len) return false;
     const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
     if (ar_count == 0) return false;
 
     const an_count = std.mem.readInt(u16, bytes[6..8], .big);
     const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
-
-    var pos = findQuestionEnd(bytes) orelse return false;
+    var pos = q_end;
 
     var i: usize = 0;
     const skip_count = @as(usize, an_count) + @as(usize, ns_count);
@@ -298,26 +326,77 @@ pub fn hasOptExtendedRcodeError(bytes: []const u8) bool {
         pos = skipName(bytes, pos) orelse return false;
         if (pos + 10 > bytes.len) return false;
         const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) return false;
         pos += 10 + @as(usize, rdlen);
     }
 
     i = 0;
     while (i < ar_count) : (i += 1) {
-        if (pos >= bytes.len) break;
-        pos = skipName(bytes, pos) orelse break;
-        if (pos + 10 > bytes.len) break;
+        if (pos >= bytes.len) return false;
+        const name_start = pos;
+        pos = skipName(bytes, pos) orelse return false;
+        if (pos + 10 > bytes.len) return false;
+
+        const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) return false;
+        if (rtype == msg.TYPE_OPT and name_start < bytes.len and bytes[name_start] == 0) {
+            return true;
+        }
+        pos += 10 + @as(usize, rdlen);
+    }
+    return false;
+}
+
+/// Fast check whether `bytes` contains an RFC 6891 EDNS0 OPT record in the Additional section.
+pub fn hasEdnsOpt(bytes: []const u8) bool {
+    const q_end = findQuestionEnd(bytes) orelse return false;
+    return hasEdnsOptAt(bytes, q_end);
+}
+
+/// Check if the OPT record in the Additional section has a non-zero extended RCODE.
+/// Avoids parsing EDNS0 options (e.g. ECS) when only extended RCODE validation is needed.
+pub fn hasOptExtendedRcodeError(bytes: []const u8) bool {
+    if (bytes.len < msg.HEADER_SIZE) return false;
+    const ar_count = std.mem.readInt(u16, bytes[10..12], .big);
+    if (ar_count == 0) return false;
+
+    const is_tc = (bytes[2] & 0x02) != 0;
+    const trunc_result = !is_tc;
+
+    const an_count = std.mem.readInt(u16, bytes[6..8], .big);
+    const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
+
+    var pos = findQuestionEnd(bytes) orelse return trunc_result;
+
+    var i: usize = 0;
+    const skip_count = @as(usize, an_count) + @as(usize, ns_count);
+    while (i < skip_count) : (i += 1) {
+        pos = skipName(bytes, pos) orelse return trunc_result;
+        if (pos + 10 > bytes.len) return trunc_result;
+        const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) return trunc_result;
+        pos += 10 + @as(usize, rdlen);
+    }
+
+    i = 0;
+    while (i < ar_count) : (i += 1) {
+        if (pos >= bytes.len) return trunc_result;
+        const name_start = pos;
+        pos = skipName(bytes, pos) orelse return trunc_result;
+        if (pos + 10 > bytes.len) return trunc_result;
 
         const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
         const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
         const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
+        if (pos + 10 + @as(usize, rdlen) > bytes.len) return trunc_result;
         pos += 10;
-        if (pos + rdlen > bytes.len) break;
 
-        if (rtype == msg.TYPE_OPT) {
+        if (rtype == msg.TYPE_OPT and name_start < bytes.len and bytes[name_start] == 0) {
             const extended_rcode: u8 = @intCast((ttl >> 24) & 0xFF);
             return extended_rcode != 0;
         }
-        pos += rdlen;
+        pos += @as(usize, rdlen);
     }
     return false;
 }
@@ -338,32 +417,55 @@ fn parseSoaMinimum(rdata_bounded: []const u8, rdata_start: usize) ?u32 {
 }
 
 /// Extract minimum TTL across Answer and Authority sections (ignoring OPT type 41 records).
-/// For SOA records in the Authority section, computes min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308.
+/// For negative responses (`ANCOUNT == 0` or CNAME-only Answer section), computes min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308.
 pub fn getMinTtl(bytes: []const u8) u32 {
     var pos = findQuestionEnd(bytes) orelse return 0;
+    const rcode: u4 = @intCast(bytes[3] & 0x0F);
+    const is_nxdomain = (rcode == msg.RCODE_NXDOMAIN);
     const an_count = std.mem.readInt(u16, bytes[6..8], .big);
     const ns_count = std.mem.readInt(u16, bytes[8..10], .big);
 
     var min_ttl: u32 = std.math.maxInt(u32);
     var found = false;
+    var all_answers_cname_chain = true;
+    var has_cname_or_dname = false;
 
     var i: usize = 0;
     const total_rrs = @as(usize, an_count) + @as(usize, ns_count);
     while (i < total_rrs) : (i += 1) {
-        pos = skipName(bytes, pos) orelse break;
-        if (pos + 10 > bytes.len) break;
+        pos = skipName(bytes, pos) orelse {
+            if (i >= an_count and found) break;
+            return 0;
+        };
+        if (pos + 10 > bytes.len) {
+            if (i >= an_count and found) break;
+            return 0;
+        }
 
         const rtype = std.mem.readInt(u16, bytes[pos..][0..2], .big);
-        const ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
+        const raw_ttl = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .big);
+        const ttl: u32 = if (raw_ttl > 0x7FFF_FFFF) 0 else raw_ttl;
         const rdlen = std.mem.readInt(u16, bytes[pos + 8 ..][0..2], .big);
         const rdata_start = pos + 10;
         const rdata_end = rdata_start + @as(usize, rdlen);
-        if (rdata_end > bytes.len) break;
+        if (rdata_end > bytes.len) {
+            if (i >= an_count and found) break;
+            return 0;
+        }
+
+        if (i < an_count) {
+            if (rtype == msg.TYPE_CNAME or rtype == 39) {
+                has_cname_or_dname = true;
+            } else if (rtype != 46) {
+                all_answers_cname_chain = false;
+            }
+        }
 
         if (rtype != msg.TYPE_OPT) {
             var effective_ttl = ttl;
-            if (rtype == msg.TYPE_SOA and i >= an_count) {
-                if (parseSoaMinimum(bytes[0..rdata_end], rdata_start)) |soa_min| {
+            if (i >= an_count and rtype == msg.TYPE_SOA and (an_count == 0 or is_nxdomain or (all_answers_cname_chain and has_cname_or_dname))) {
+                if (parseSoaMinimum(bytes[0..rdata_end], rdata_start)) |raw_soa_min| {
+                    const soa_min: u32 = if (raw_soa_min > 0x7FFF_FFFF) 0 else raw_soa_min;
                     effective_ttl = @min(ttl, soa_min);
                 }
             }
@@ -628,4 +730,65 @@ test "getMinTtl uses min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308" {
     // When SOA RR TTL (45) < SOA RDATA MINIMUM (120), result is 45
     std.mem.writeInt(u32, resp[35..39], 45, .big);
     try std.testing.expectEqual(@as(u32, 45), getMinTtl(&resp));
+}
+
+test "parser: hasEdnsOpt, OPT root-owner check, QNAME wire cap, and header ptr guard" {
+    // 1. Valid EDNS query with root owner OPT
+    var q_edns = [_]u8{
+        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+        0, 1, 0, 1,
+        0, // root owner name
+        0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0,
+    };
+    try std.testing.expect(hasEdnsOpt(&q_edns));
+    const qe = findQuestionEnd(&q_edns).?;
+    try std.testing.expect(hasEdnsOptAt(&q_edns, qe));
+
+    // Non-root OPT owner name must be rejected by both hasEdnsOpt and parseOpt
+    var q_nonroot_opt = [_]u8{
+        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+        0, 1, 0, 1,
+        1, 'x', 0, // non-root owner
+        0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0,
+    };
+    try std.testing.expect(!hasEdnsOpt(&q_nonroot_opt));
+    try std.testing.expect(parseOpt(&q_nonroot_opt) == null);
+
+    // 2. parseQuestion rejects compression pointer pointing into 12-byte header (< HEADER_SIZE)
+    const hdr_ptr_pkt = [_]u8{
+        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 0x04, 0, 1, 0, 1,
+    };
+    var qname_buf: [256]u8 = undefined;
+    try std.testing.expect(parseQuestion(&hdr_ptr_pkt, &qname_buf) == null);
+
+    // 3. Exact 253-char domain fits into 253-byte out_buf without spurious trailing dot overflow
+    // 3 labels of 63 + 1 label of 61 + 1 root zero = 3*64 + 62 + 1 = 255 wire bytes, 253 text characters.
+    var max_wire: [255]u8 = undefined;
+    var wpos: usize = 0;
+    inline for (0..3) |_| {
+        max_wire[wpos] = 63;
+        @memset(max_wire[wpos + 1 .. wpos + 64], 'a');
+        wpos += 64;
+    }
+    max_wire[wpos] = 61;
+    @memset(max_wire[wpos + 1 .. wpos + 62], 'b');
+    wpos += 62;
+    max_wire[wpos] = 0;
+    wpos += 1;
+    try std.testing.expectEqual(@as(usize, 255), wpos);
+    var exact_buf: [253]u8 = undefined;
+    const max_res = decompressQname(max_wire[0..wpos], 0, &exact_buf).?;
+    try std.testing.expectEqual(@as(usize, 253), max_res.name.len);
+
+    // 4. Truncated Authority section must not discard valid Answer TTL
+    const ans_plus_bad_ns = [_]u8{
+        0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 1, 0, 0,
+        3, 'w', 'w', 'w', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+        0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+        0xC0, 12, 0, 6, 0, 1, // truncated Authority RR
+    };
+    try std.testing.expectEqual(@as(u32, 60), getMinTtl(&ans_plus_bad_ns));
 }

@@ -20,6 +20,7 @@ const IfaceEvent = iface_watcher.IfaceEvent;
 const EventQueue = iface_watcher.EventQueue;
 const IFNAMSIZ = iface_watcher.IFNAMSIZ;
 const utils = @import("../utils.zig");
+const event_loop = @import("../event_loop.zig");
 
 const udp = @import("udp.zig");
 const tcp = @import("tcp.zig");
@@ -190,6 +191,8 @@ pub const TargetEntry = struct {
     state: ListenerState,
     handle: ?ServerHandle = null,
     drain_deadline_ms: u64 = 0,
+    is_dynamic: bool = false,
+    remove_on_drain: bool = false,
 };
 
 pub const QueryHandlerFn = *const fn (
@@ -219,9 +222,15 @@ fn freeStringSlice(allocator: std.mem.Allocator, src: [][]const u8) void {
     allocator.free(src);
 }
 
+pub const ProtoPortTemplate = struct {
+    proto: ProtocolKind,
+    port: u16,
+};
+
 pub const ListenerManager = struct {
     generation_counter: u64 = 1,
     targets: std.ArrayListUnmanaged(TargetEntry),
+    configured_proto_ports: std.ArrayListUnmanaged(ProtoPortTemplate) = .empty,
     queue: *EventQueue,
     handler: QueryHandlerFn,
     handler_ctx: *anyopaque,
@@ -244,6 +253,8 @@ pub const ListenerManager = struct {
     dyn_no_tls_ipv6_link_local: bool = false,
     dyn_allow_ipv4: bool = true,
     dyn_allow_ipv6: bool = true,
+    shared_worker_pool: ?*event_loop.TaskWorkerPool = null,
+    shared_resp_pool: udp.RespBufPool = .{},
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -261,6 +272,8 @@ pub const ListenerManager = struct {
         errdefer allocator.destroy(self);
         var targets = std.ArrayListUnmanaged(TargetEntry).empty;
         errdefer targets.deinit(allocator);
+        var configured_proto_ports = std.ArrayListUnmanaged(ProtoPortTemplate).empty;
+        errdefer configured_proto_ports.deinit(allocator);
         for (configured_targets) |key| {
             var fixed_key = key;
             if (fixed_key.scope_id == null and fixed_key.addr.scope_id != null) {
@@ -271,11 +284,30 @@ pub const ListenerManager = struct {
                 .state = .Unbound,
                 .handle = null,
             });
+            switch (fixed_key.protocol) {
+                .PlainUdp, .PlainTcp, .DoT, .DoH, .DoH3, .DoQ => {
+                    var found = false;
+                    for (configured_proto_ports.items) |item| {
+                        if (item.proto == fixed_key.protocol and item.port == fixed_key.addr.port) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        try configured_proto_ports.append(allocator, .{
+                            .proto = fixed_key.protocol,
+                            .port = fixed_key.addr.port,
+                        });
+                    }
+                },
+                else => {},
+            }
         }
 
         self.* = .{
             .generation_counter = 1,
             .targets = targets,
+            .configured_proto_ports = configured_proto_ports,
             .queue = queue,
             .handler = handler,
             .handler_ctx = handler_ctx,
@@ -298,14 +330,15 @@ pub const ListenerManager = struct {
 
     /// Configure dynamic interface/address filtering, link-local exclusions, and -L wildcard SO_BINDTODEVICE expansion.
     pub fn setDynamicConfig(self: *ListenerManager, cfg: DynamicConfig) !void {
+        var committed = false;
         const ifaces = try dupeStringSlice(self.allocator, cfg.interfaces);
-        errdefer freeStringSlice(self.allocator, ifaces);
+        errdefer if (!committed) freeStringSlice(self.allocator, ifaces);
         const excepts = try dupeStringSlice(self.allocator, cfg.except_interfaces);
-        errdefer freeStringSlice(self.allocator, excepts);
+        errdefer if (!committed) freeStringSlice(self.allocator, excepts);
         const tls_ifaces = try dupeStringSlice(self.allocator, cfg.tls_interfaces);
-        errdefer freeStringSlice(self.allocator, tls_ifaces);
+        errdefer if (!committed) freeStringSlice(self.allocator, tls_ifaces);
         const tls_excepts = try dupeStringSlice(self.allocator, cfg.tls_except_interfaces);
-        errdefer freeStringSlice(self.allocator, tls_excepts);
+        errdefer if (!committed) freeStringSlice(self.allocator, tls_excepts);
 
         freeStringSlice(self.allocator, self.dyn_interfaces);
         freeStringSlice(self.allocator, self.dyn_except_interfaces);
@@ -321,6 +354,7 @@ pub const ListenerManager = struct {
         self.dyn_except_interfaces = excepts;
         self.dyn_tls_interfaces = tls_ifaces;
         self.dyn_tls_except_interfaces = tls_excepts;
+        committed = true;
         self.dyn_no_ipv6_link_local = cfg.no_ipv6_link_local;
         self.dyn_no_tls_ipv6_link_local = cfg.no_tls_ipv6_link_local;
         self.dyn_allow_ipv4 = cfg.allow_ipv4;
@@ -372,10 +406,11 @@ pub const ListenerManager = struct {
                     // Skip glob patterns like "eth*" since SO_BINDTODEVICE requires a concrete device name
                     if (std.mem.indexOfScalar(u8, dev, '*') != null) continue;
                     const new_key = SocketKey.initIp(base_sa, proto, dev);
+                    if (self.hasTarget(new_key)) continue;
                     if (!replaced) {
                         self.targets.items[i].key = new_key;
                         replaced = true;
-                    } else if (!self.hasTarget(new_key)) {
+                    } else {
                         try self.targets.append(self.allocator, .{
                             .key = new_key,
                             .state = .Unbound,
@@ -388,10 +423,11 @@ pub const ListenerManager = struct {
                         if (utils.isInterfaceExcluded(entry.name, excepts)) continue;
                         if (!utils.isInterfaceAllowed(entry.name, ifaces)) continue;
                         const new_key = SocketKey.initIp(base_sa, proto, entry.name);
+                        if (self.hasTarget(new_key)) continue;
                         if (!replaced) {
                             self.targets.items[i].key = new_key;
                             replaced = true;
-                        } else if (!self.hasTarget(new_key)) {
+                        } else {
                             try self.targets.append(self.allocator, .{
                                 .key = new_key,
                                 .state = .Unbound,
@@ -418,6 +454,12 @@ pub const ListenerManager = struct {
             }
         }
         self.targets.deinit(self.allocator);
+        if (self.shared_worker_pool) |wp| {
+            wp.deinit();
+            self.shared_worker_pool = null;
+        }
+        self.shared_resp_pool.deinit(self.allocator);
+        self.configured_proto_ports.deinit(self.allocator);
         freeStringSlice(self.allocator, self.dyn_interfaces);
         freeStringSlice(self.allocator, self.dyn_except_interfaces);
         freeStringSlice(self.allocator, self.dyn_tls_interfaces);
@@ -428,15 +470,27 @@ pub const ListenerManager = struct {
     pub fn getNowMs() u64 {
         var ts: os_compat.posix.timespec = undefined;
         _ = os_compat.posix.system.clock_gettime(.MONOTONIC, &ts);
-        if (ts.sec < 0) return 0;
+        if (ts.sec < 0 or ts.nsec < 0) return 0;
         return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(@divTrunc(ts.nsec, 1_000_000)));
+    }
+
+    fn getOrCreateSharedPools(self: *ListenerManager) !udp.SharedPools {
+        const wp = if (self.shared_worker_pool) |pool| pool else blk: {
+            const pool = try event_loop.TaskWorkerPool.init(self.allocator, 0);
+            self.shared_worker_pool = pool;
+            break :blk pool;
+        };
+        return udp.SharedPools{
+            .worker_pool = wp,
+            .resp_pool = &self.shared_resp_pool,
+        };
     }
 
     pub fn isLoopbackTarget(key: SocketKey) bool {
         if (key.protocol == .UnixStream or key.protocol == .UnixDatagram) return true;
         if (key.addr.isLoopback()) return true;
         if (key.getIface()) |dev| {
-            if (std.mem.eql(u8, dev, "lo")) return true;
+            if (std.mem.eql(u8, dev, "lo") or std.mem.eql(u8, dev, "lo0")) return true;
         }
         return false;
     }
@@ -460,6 +514,7 @@ pub const ListenerManager = struct {
             target.state = .{ .Active = .{ .generation_id = self.generation_counter } };
             target.handle = handle;
             target.drain_deadline_ms = 0;
+            target.remove_on_drain = false;
         } else |err| {
             if (err == error.AddressInUse or err == error.AddressNotAvailable) {
                 var attempt: u32 = 0;
@@ -497,13 +552,15 @@ pub const ListenerManager = struct {
                 return ServerHandle{ .Udp = s };
             },
             .PlainTcp => {
-                const s = try tcp.TcpServer.init(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try tcp.TcpServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
                     self.reuse_port,
                     self.idle_timeout_ms,
                     self.max_client_connections,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -511,7 +568,8 @@ pub const ListenerManager = struct {
             },
             .DoT => {
                 if (!enable_server_dot) return error.TlsSupportDisabled;
-                const s = try tls_server.DotServer.init(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try tls_server.DotServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
@@ -519,6 +577,7 @@ pub const ListenerManager = struct {
                     self.idle_timeout_ms,
                     self.max_client_connections,
                     self.tls_config,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -526,7 +585,8 @@ pub const ListenerManager = struct {
             },
             .DoH => {
                 if (!enable_server_doh) return error.TlsSupportDisabled;
-                const s = try tls_server.DohServer.init(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try tls_server.DohServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
@@ -534,6 +594,7 @@ pub const ListenerManager = struct {
                     self.idle_timeout_ms,
                     self.max_client_connections,
                     self.tls_config,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -541,7 +602,8 @@ pub const ListenerManager = struct {
             },
             .DoH3 => {
                 if (!enable_server_h3) return error.QuicSupportDisabled;
-                const s = try quic_server.QuicServer.initWithCapacity(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try quic_server.QuicServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
@@ -551,6 +613,7 @@ pub const ListenerManager = struct {
                     self.max_client_connections,
                     self.tls_config,
                     .DoH3,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -558,7 +621,8 @@ pub const ListenerManager = struct {
             },
             .DoQ => {
                 if (!enable_server_h3) return error.QuicSupportDisabled;
-                const s = try quic_server.QuicServer.initWithCapacity(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try quic_server.QuicServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
@@ -568,6 +632,7 @@ pub const ListenerManager = struct {
                     self.max_client_connections,
                     self.tls_config,
                     .DoQ,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -575,11 +640,13 @@ pub const ListenerManager = struct {
             },
             .UnixStream => {
                 const path = key.getPath() orelse return error.InvalidPath;
-                const s = try unix.UnixStreamServer.init(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try unix.UnixStreamServer.initWithPools(
                     self.allocator,
                     path,
                     self.idle_timeout_ms,
                     self.max_client_connections,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );
@@ -598,6 +665,24 @@ pub const ListenerManager = struct {
         }
     }
 
+    fn targetMatchesAddrEvent(key: SocketKey, ip: IpAddr, ifname: []const u8, ifindex: u32) bool {
+        if (!key.addr.ip.eql(ip)) return false;
+        if (key.getIface()) |dev| {
+            if (!std.mem.eql(u8, dev, ifname)) return false;
+        }
+        if (key.getScopeName()) |sn| {
+            if (!std.mem.eql(u8, sn, ifname)) return false;
+        }
+        if (key.addr.ip.isIpv6LinkLocal()) {
+            if (key.scope_id orelse key.addr.scope_id) |sid| {
+                if (ifindex != 0 and sid != ifindex and key.getScopeName() == null) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /// Process network interface events from IfaceWatcher.
     pub fn dispatchEvent(self: *ListenerManager, event: IfaceEvent) void {
         const now = getNowMs();
@@ -606,39 +691,48 @@ pub const ListenerManager = struct {
             .AddressAdded => |add| {
                 const ifname = add.getIface();
                 for (self.targets.items) |*t| {
-                    if (t.key.addr.ip.eql(add.addr)) {
+                    const matches_iface_wildcard = !add.is_deprecated and
+                        t.key.addr.isUnspecified() and
+                        t.key.addr.ip.isIpv4() == add.addr.isIpv4() and
+                        std.mem.eql(u8, t.key.getIface() orelse "", ifname);
+                    if (targetMatchesAddrEvent(t.key, add.addr, ifname, add.ifindex) or matches_iface_wildcard) {
                         switch (t.state) {
                             .Debouncing => |deb| {
-                                if (t.key.addr.ip.isIpv6LinkLocal() and t.key.addr.scope_id != add.ifindex) {
-                                    t.key.addr.scope_id = add.ifindex;
-                                    t.key.scope_id = add.ifindex;
-                                    if (t.handle) |h| {
-                                        h.deinit();
-                                        t.handle = null;
+                                if (!add.is_deprecated) {
+                                    t.remove_on_drain = false;
+                                    if (t.key.addr.ip.isIpv6LinkLocal() and add.ifindex != 0 and t.key.addr.scope_id != add.ifindex) {
+                                        t.key.addr.scope_id = add.ifindex;
+                                        t.key.scope_id = add.ifindex;
+                                        if (t.handle) |h| {
+                                            h.deinit();
+                                            t.handle = null;
+                                        }
+                                        self.attemptBind(t);
+                                    } else if (t.handle != null) {
+                                        t.state = .{ .Active = .{ .generation_id = deb.generation_id } };
+                                    } else {
+                                        self.attemptBind(t);
                                     }
-                                    self.attemptBind(t);
-                                } else if (t.handle != null) {
-                                    t.state = .{ .Active = .{ .generation_id = deb.generation_id } };
-                                } else {
-                                    self.attemptBind(t);
                                 }
                             },
                             .GracefulDrain => {
-                                if (t.key.addr.ip.isIpv6LinkLocal()) {
+                                if (t.key.addr.ip.isIpv6LinkLocal() and add.ifindex != 0) {
                                     t.key.addr.scope_id = add.ifindex;
                                     t.key.scope_id = add.ifindex;
                                 }
-                                t.drain_deadline_ms = 0;
                                 if (!add.is_deprecated) {
+                                    t.drain_deadline_ms = 0;
+                                    t.remove_on_drain = false;
                                     self.attemptBind(t);
                                 }
                             },
                             .Unbound, .Pending, .Retrying => {
                                 if (!add.is_deprecated) {
-                                    if (t.key.addr.ip.isIpv6LinkLocal() and t.key.addr.scope_id == null) {
+                                    if (t.key.addr.ip.isIpv6LinkLocal() and add.ifindex != 0 and (t.key.addr.scope_id == null or t.key.getScopeName() != null)) {
                                         t.key.addr.scope_id = add.ifindex;
                                         t.key.scope_id = add.ifindex;
                                     }
+                                    t.remove_on_drain = false;
                                     self.attemptBind(t);
                                 }
                             },
@@ -652,48 +746,65 @@ pub const ListenerManager = struct {
                 }
             },
             .AddressRemoved => |rem| {
+                const ifname = rem.getIface();
                 // Address removed: begin 200ms debouncing window (loopback exempt)
-                for (self.targets.items) |*t| {
-                    if (isLoopbackTarget(t.key)) continue;
-                    if (t.state == .Active and t.key.addr.ip.eql(rem.addr)) {
-                        self.generation_counter += 1;
-                        t.state = .{ .Debouncing = .{
-                            .generation_id = self.generation_counter,
-                            .deadline_ms = now + IFACE_DEBOUNCE_DURATION_MS,
-                        } };
+                var i: usize = 0;
+                while (i < self.targets.items.len) {
+                    const t = &self.targets.items[i];
+                    if (isLoopbackTarget(t.key)) {
+                        i += 1;
+                        continue;
                     }
+                    if (targetMatchesAddrEvent(t.key, rem.addr, ifname, rem.ifindex)) {
+                        if (t.state == .Active) {
+                            self.generation_counter += 1;
+                            t.state = .{ .Debouncing = .{
+                                .generation_id = self.generation_counter,
+                                .deadline_ms = now + IFACE_DEBOUNCE_DURATION_MS,
+                            } };
+                            t.remove_on_drain = true;
+                        } else if (t.state == .Debouncing) {
+                            t.remove_on_drain = true;
+                        } else if (t.is_dynamic and t.handle == null) {
+                            _ = self.targets.swapRemove(i);
+                            continue;
+                        }
+                    }
+                    i += 1;
                 }
             },
             .InterfaceStateChanged => |chg| {
                 const ifname = chg.getIface();
                 if (chg.is_up) {
                     for (self.targets.items) |*t| {
-                        if (t.key.getIface()) |dev| {
-                            if (std.mem.eql(u8, dev, ifname)) {
-                                if (t.state == .Debouncing) {
-                                    const gen = t.state.Debouncing.generation_id;
-                                    if (t.handle != null) {
-                                        t.state = .{ .Active = .{ .generation_id = gen } };
-                                    } else {
-                                        self.attemptBind(t);
-                                    }
-                                } else if (t.state != .Active) {
+                        const matches_iface = if (t.key.getIface()) |dev| std.mem.eql(u8, dev, ifname) else false;
+                        const matches_scope = if (t.key.getScopeName()) |sn| std.mem.eql(u8, sn, ifname) else false;
+                        if (matches_iface or matches_scope) {
+                            if (t.remove_on_drain) continue;
+                            if (t.state == .Debouncing) {
+                                const gen = t.state.Debouncing.generation_id;
+                                if (t.handle != null) {
+                                    t.state = .{ .Active = .{ .generation_id = gen } };
+                                    t.remove_on_drain = false;
+                                } else {
                                     self.attemptBind(t);
                                 }
+                            } else if (t.state != .Active) {
+                                self.attemptBind(t);
                             }
                         }
                     }
                 } else {
                     for (self.targets.items) |*t| {
                         if (isLoopbackTarget(t.key)) continue;
-                        if (t.key.getIface()) |dev| {
-                            if (std.mem.eql(u8, dev, ifname) and t.state == .Active) {
-                                self.generation_counter += 1;
-                                t.state = .{ .Debouncing = .{
-                                    .generation_id = self.generation_counter,
-                                    .deadline_ms = now + IFACE_DEBOUNCE_DURATION_MS,
-                                } };
-                            }
+                        const matches_iface = if (t.key.getIface()) |dev| std.mem.eql(u8, dev, ifname) else false;
+                        const matches_scope = if (t.key.getScopeName()) |sn| std.mem.eql(u8, sn, ifname) else false;
+                        if ((matches_iface or matches_scope) and t.state == .Active) {
+                            self.generation_counter += 1;
+                            t.state = .{ .Debouncing = .{
+                                .generation_id = self.generation_counter,
+                                .deadline_ms = now + IFACE_DEBOUNCE_DURATION_MS,
+                            } };
                         }
                     }
                 }
@@ -703,7 +814,8 @@ pub const ListenerManager = struct {
                 for (self.targets.items) |*t| {
                     const matches_iface = if (t.key.getIface()) |dev| std.mem.eql(u8, dev, ifname) else false;
                     const matches_scope = if (t.key.getScopeName()) |sn| std.mem.eql(u8, sn, ifname) else false;
-                    if (matches_iface or matches_scope) {
+                    const matches_old_idx = t.key.addr.ip.isIpv6LinkLocal() and chg.old_ifindex != 0 and (t.key.scope_id orelse t.key.addr.scope_id) == chg.old_ifindex;
+                    if (matches_iface or matches_scope or matches_old_idx) {
                         if (t.key.addr.ip.isIpv6LinkLocal()) {
                             t.key.addr.scope_id = chg.new_ifindex;
                             t.key.scope_id = chg.new_ifindex;
@@ -713,6 +825,7 @@ pub const ListenerManager = struct {
                             t.handle = null;
                         }
                         t.state = .Unbound;
+                        t.remove_on_drain = false;
                         self.attemptBind(t);
                     }
                 }
@@ -732,7 +845,9 @@ pub const ListenerManager = struct {
 
         const now = getNowMs();
 
-        for (self.targets.items) |*t| {
+        var i: usize = 0;
+        while (i < self.targets.items.len) {
+            const t = &self.targets.items[i];
             switch (t.state) {
                 .Debouncing => |deb| {
                     if (now >= deb.deadline_ms) {
@@ -746,8 +861,17 @@ pub const ListenerManager = struct {
                 },
                 .GracefulDrain => {
                     if (now >= t.drain_deadline_ms) {
+                        if (t.is_dynamic and t.remove_on_drain) {
+                            if (t.handle) |h| {
+                                h.deinit();
+                                t.handle = null;
+                            }
+                            _ = self.targets.swapRemove(i);
+                            continue;
+                        }
                         t.state = .Pending;
                         t.drain_deadline_ms = 0;
+                        t.remove_on_drain = false;
                     }
                 },
                 .Retrying => |ret| {
@@ -757,13 +881,16 @@ pub const ListenerManager = struct {
                 },
                 else => {},
             }
+            i += 1;
         }
     }
 
-    fn hasWildcardTarget(self: *const ListenerManager, proto: ProtocolKind, port: u16, is_v4: bool) bool {
+    fn hasWildcardTarget(self: *const ListenerManager, proto: ProtocolKind, port: u16, is_v4: bool, ifname: []const u8) bool {
         for (self.targets.items) |t| {
+            const iface_matches = if (t.key.getIface()) |dev| std.mem.eql(u8, dev, ifname) else true;
             if (t.key.protocol == proto and t.key.addr.port == port and
-                t.key.addr.isUnspecified() and t.key.addr.ip.isIpv4() == is_v4)
+                t.key.addr.isUnspecified() and iface_matches and
+                t.key.addr.ip.isIpv4() == is_v4)
             {
                 return true;
             }
@@ -800,13 +927,15 @@ pub const ListenerManager = struct {
     }
 
     fn ensureDynamicTargetsForAddr(self: *ListenerManager, addr: IpAddr, ifname: []const u8, ifindex: u32) void {
-        const ProtoPort = struct {
-            proto: ProtocolKind,
-            port: u16,
-        };
-        var pp_buf: [32]ProtoPort = undefined;
+        var pp_buf: [32]ProtoPortTemplate = undefined;
         var pp_count: usize = 0;
 
+        for (self.configured_proto_ports.items) |item| {
+            if (pp_count < pp_buf.len) {
+                pp_buf[pp_count] = item;
+                pp_count += 1;
+            }
+        }
         for (self.targets.items) |t| {
             switch (t.key.protocol) {
                 .PlainUdp, .PlainTcp, .DoT, .DoH, .DoH3, .DoQ => {
@@ -831,8 +960,8 @@ pub const ListenerManager = struct {
 
         for (pp_buf[0..pp_count]) |item| {
             if (!self.isDynamicProtoAllowed(item.proto, addr, ifname)) continue;
-            // Wildcard deduplication: skip dynamic target if wildcard 0.0.0.0 / :: already covers this (proto, port, family)
-            if (self.hasWildcardTarget(item.proto, item.port, is_v4)) continue;
+            // Wildcard deduplication: skip dynamic target if wildcard 0.0.0.0 / :: already covers this (proto, port, family, iface)
+            if (self.hasWildcardTarget(item.proto, item.port, is_v4, ifname)) continue;
 
             const sa = SocketAddr{
                 .ip = addr,
@@ -843,15 +972,24 @@ pub const ListenerManager = struct {
             const iface_arg: ?[]const u8 = if (use_bind_dev) ifname else null;
             const k = SocketKey.initIpWithScope(sa, item.proto, iface_arg, ifname);
 
-            if (!self.hasTarget(k)) {
+            if (!self.hasTarget(k) and !self.hasCoveringTarget(item.proto, item.port, addr, ifname, ifindex)) {
                 self.targets.append(self.allocator, .{
                     .key = k,
                     .state = .Unbound,
                     .handle = null,
+                    .is_dynamic = true,
                 }) catch return;
                 self.attemptBind(&self.targets.items[self.targets.items.len - 1]);
             }
         }
+    }
+
+    fn hasCoveringTarget(self: *const ListenerManager, proto: ProtocolKind, port: u16, addr: IpAddr, ifname: []const u8, ifindex: u32) bool {
+        for (self.targets.items) |t| {
+            if (t.key.protocol != proto or t.key.addr.port != port) continue;
+            if (targetMatchesAddrEvent(t.key, addr, ifname, ifindex)) return true;
+        }
+        return false;
     }
 
     fn hasTarget(self: *ListenerManager, key: SocketKey) bool {

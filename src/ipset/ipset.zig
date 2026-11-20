@@ -4,6 +4,7 @@
 //! with --no-ipset-blacklist override, and self-learning family failure detection.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const os_compat = @import("../os_compat.zig");
 const build_info = @import("build_info");
 const RequestId = @import("../request_id.zig").RequestId;
@@ -11,6 +12,7 @@ const iface_watcher = @import("../iface_watcher.zig");
 const IpAddr = iface_watcher.IpAddr;
 const timer = @import("../timer.zig");
 const linux = os_compat.linux;
+const ipset_supported = build_info.enable_ipset and os_compat.is_linux;
 
 /// When true, the built-in IP blacklist is disabled (all IPs are allowed).
 var blacklist_disabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -80,9 +82,9 @@ pub const IpFamily = enum {
 pub const SetType = union(enum) {
     Ipset,
     Nftables: struct {
-        family: [16]u8,
+        family: [8]u8,
         family_len: u8,
-        table: [256]u8,
+        table: [64]u8,
         table_len: u16,
 
         pub fn getFamily(self: *const @This()) []const u8 {
@@ -97,7 +99,7 @@ pub const SetType = union(enum) {
 
 /// Target set definition for adding IP addresses.
 pub const SetTarget = struct {
-    name: [256]u8,
+    name: [64]u8,
     name_len: u16,
     set_type: SetType,
     family: IpFamily,
@@ -121,9 +123,10 @@ pub const SetTarget = struct {
     }
 
     fn initNftTarget(allocator: std.mem.Allocator, family_str: []const u8, table_str: []const u8, set_name: []const u8) ?SetTarget {
-        if (family_str.len == 0 or family_str.len > 15) return null;
-        if (table_str.len == 0 or table_str.len > 255) return null;
-        if (set_name.len == 0 or set_name.len > 255) return null;
+        if (family_str.len == 0 or family_str.len > 8) return null;
+        if (table_str.len == 0 or table_str.len > 64) return null;
+        if (set_name.len == 0 or set_name.len > 64) return null;
+        _ = nftFamilyToProto(family_str) catch return null;
 
         const family = if (std.mem.eql(u8, family_str, "ip"))
             IpFamily.IPv4
@@ -135,13 +138,13 @@ pub const SetTarget = struct {
         const fail_state_ptr = allocator.create(std.atomic.Value(u8)) catch return null;
         fail_state_ptr.* = std.atomic.Value(u8).init(0);
 
-        var f_buf: [16]u8 = std.mem.zeroes([16]u8);
+        var f_buf: [8]u8 = std.mem.zeroes([8]u8);
         @memcpy(f_buf[0..family_str.len], family_str);
 
-        var t_buf: [256]u8 = std.mem.zeroes([256]u8);
+        var t_buf: [64]u8 = std.mem.zeroes([64]u8);
         @memcpy(t_buf[0..table_str.len], table_str);
 
-        var n_buf: [256]u8 = std.mem.zeroes([256]u8);
+        var n_buf: [64]u8 = std.mem.zeroes([64]u8);
         @memcpy(n_buf[0..set_name.len], set_name);
 
         return SetTarget{
@@ -159,12 +162,12 @@ pub const SetTarget = struct {
     }
 
     fn initIpsetTarget(allocator: std.mem.Allocator, set_name: []const u8, family: IpFamily) ?SetTarget {
-        if (set_name.len == 0 or set_name.len > 255) return null;
+        if (set_name.len == 0 or set_name.len >= IPSET_MAXNAMELEN) return null;
 
         const fail_state_ptr = allocator.create(std.atomic.Value(u8)) catch return null;
         fail_state_ptr.* = std.atomic.Value(u8).init(0);
 
-        var n_buf: [256]u8 = std.mem.zeroes([256]u8);
+        var n_buf: [64]u8 = std.mem.zeroes([64]u8);
         @memcpy(n_buf[0..set_name.len], set_name);
 
         return SetTarget{
@@ -178,7 +181,7 @@ pub const SetTarget = struct {
 
     /// Parse a set target string and detect its family and backend type.
     pub fn parse(allocator: std.mem.Allocator, s_raw: []const u8) ?SetTarget {
-        if (!build_info.enable_ipset) return null;
+        if (comptime !ipset_supported) return null;
         const s = std.mem.trim(u8, s_raw, " \t\r\n");
         if (s.len == 0) return null;
 
@@ -224,7 +227,7 @@ pub const SetTarget = struct {
 };
 
 /// Detect the IP family of an ipset via name heuristic.
-fn detectIpsetFamily(name: []const u8) IpFamily {
+pub fn detectIpsetFamily(name: []const u8) IpFamily {
     var lower_buf: [256]u8 = undefined;
     const len = @min(name.len, lower_buf.len);
     for (name[0..len], 0..) |c, i| {
@@ -320,7 +323,7 @@ pub fn resolveIpsetPath() [:0]const u8 {
         saved[found.len] = 0;
         cached_ipset_bin = saved;
         cached_ipset_len = found.len;
-        return cached_ipset_bin.?[0..cached_ipset_len :0];
+        return (&cached_ipset_bin.?)[0..cached_ipset_len :0];
     }
 
     var fallback: [256:0]u8 = undefined;
@@ -328,7 +331,7 @@ pub fn resolveIpsetPath() [:0]const u8 {
     fallback[5] = 0;
     cached_ipset_bin = fallback;
     cached_ipset_len = 5;
-    return cached_ipset_bin.?[0..cached_ipset_len :0];
+    return (&cached_ipset_bin.?)[0..cached_ipset_len :0];
 }
 
 /// Dynamically resolve binary path for nft command.
@@ -347,7 +350,7 @@ pub fn resolveNftPath() [:0]const u8 {
         saved[found.len] = 0;
         cached_nft_bin = saved;
         cached_nft_len = found.len;
-        return cached_nft_bin.?[0..cached_nft_len :0];
+        return (&cached_nft_bin.?)[0..cached_nft_len :0];
     }
 
     var fallback: [256:0]u8 = undefined;
@@ -355,18 +358,20 @@ pub fn resolveNftPath() [:0]const u8 {
     fallback[3] = 0;
     cached_nft_bin = fallback;
     cached_nft_len = 3;
-    return cached_nft_bin.?[0..cached_nft_len :0];
+    return (&cached_nft_bin.?)[0..cached_nft_len :0];
 }
 
 const PosixExec = struct {
+    pub const WNOHANG: c_int = 1;
     extern "c" fn fork() c_int;
     extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+    extern "c" fn kill(pid: c_int, sig: c_int) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
 };
 
 fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
-    if (comptime os_compat.is_windows) return 0;
+    if (comptime !ipset_supported) return 0;
     const exe_path = argv[0] orelse return 0;
     const exe_slice = std.mem.span(exe_path);
     // Require pre-resolved path containing '/' so child uses async-signal-safe execve only.
@@ -390,8 +395,16 @@ fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
 
     if (pid == 0) {
         _ = linux.close(fds[0]);
-        _ = linux.dup2(fds[1], 1);
-        _ = linux.dup2(fds[1], 2);
+        if (fds[1] == 1) {
+            _ = linux.fcntl(fds[1], linux.F.SETFD, 0);
+        } else {
+            _ = linux.dup2(fds[1], 1);
+        }
+        if (fds[1] == 2) {
+            _ = linux.fcntl(fds[1], linux.F.SETFD, 0);
+        } else {
+            _ = linux.dup2(fds[1], 2);
+        }
         if (fds[1] > 2) _ = linux.close(fds[1]);
         _ = execve(exe_path, argv, envp);
         _exit(127);
@@ -410,8 +423,34 @@ fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
         total += @intCast(signed);
     }
     _ = linux.close(fds[0]);
+
     var status: c_int = 0;
-    _ = waitpid(pid, &status, 0);
+    var waited_ms: u32 = 0;
+    var exited = false;
+    while (waited_ms < 5000) : (waited_ms += 10) {
+        const wrc = waitpid(pid, &status, PosixExec.WNOHANG);
+        if (wrc > 0) {
+            exited = true;
+            break;
+        }
+        if (wrc < 0) {
+            const err = std.c._errno().*;
+            if (err == @intFromEnum(os_compat.posix.E.INTR)) continue;
+            exited = true;
+            break;
+        }
+        var req = os_compat.posix.timespec{ .sec = 0, .nsec = 10_000_000 };
+        var rem: os_compat.posix.timespec = undefined;
+        _ = os_compat.posix.system.nanosleep(&req, &rem);
+    }
+    if (!exited) {
+        _ = PosixExec.kill(pid, 9); // SIGKILL = 9
+        while (true) {
+            const wrc = waitpid(pid, &status, 0);
+            if (wrc >= 0) break;
+            if (std.c._errno().* != @intFromEnum(os_compat.posix.E.INTR)) break;
+        }
+    }
     return total;
 }
 
@@ -424,12 +463,13 @@ fn toCStr(buf: []u8, src: []const u8) ?[:0]const u8 {
 
 /// Execute system add command for a target set and IP address (direct execvp, no shell).
 pub fn executeAdd(target: *const SetTarget, ip: IpAddr) void {
+    if (comptime !ipset_supported) return;
     var ip_buf: [64]u8 = undefined;
     const ip_slice = std.fmt.bufPrint(&ip_buf, "{f}", .{ip}) catch return;
     var ip_z_buf: [65]u8 = undefined;
     const ip_z = toCStr(&ip_z_buf, ip_slice) orelse return;
 
-    var name_z_buf: [257]u8 = undefined;
+    var name_z_buf: [65]u8 = undefined;
     const name_z = toCStr(&name_z_buf, target.getName()) orelse return;
 
     var out_buf: [256]u8 = undefined;
@@ -443,9 +483,9 @@ pub fn executeAdd(target: *const SetTarget, ip: IpAddr) void {
         },
         .Nftables => |nft| {
             const bin = resolveNftPath();
-            var fam_z_buf: [17]u8 = undefined;
+            var fam_z_buf: [9]u8 = undefined;
             const fam_z = toCStr(&fam_z_buf, nft.getFamily()) orelse return;
-            var tbl_z_buf: [257]u8 = undefined;
+            var tbl_z_buf: [65]u8 = undefined;
             const tbl_z = toCStr(&tbl_z_buf, nft.getTable()) orelse return;
             var elem_buf: [80]u8 = undefined;
             const elem_slice = std.fmt.bufPrint(&elem_buf, "{{ {s} }}\x00", .{ip_slice}) catch return;
@@ -511,6 +551,7 @@ pub const IpsetQueue = struct {
             idx = (idx + 1) % QUEUE_CAPACITY;
         }
 
+        const need_wake = (self.count == 0);
         self.items[self.tail] = .{
             .target = target,
             .ip = ip,
@@ -518,8 +559,10 @@ pub const IpsetQueue = struct {
         self.tail = (self.tail + 1) % QUEUE_CAPACITY;
         self.count += 1;
 
-        const val: u64 = 1;
-        _ = os_compat.posix.system.write(self.wake_fd, std.mem.asBytes(&val).ptr, 8);
+        if (need_wake) {
+            const val: u64 = 1;
+            _ = os_compat.posix.system.write(self.wake_fd, std.mem.asBytes(&val).ptr, 8);
+        }
         return true;
     }
 
@@ -548,7 +591,7 @@ pub const IpsetQueue = struct {
         };
 
         while (self.running.load(.acquire)) {
-            const poll_res = os_compat.posix.poll(&pfd, 500) catch 0;
+            const poll_res = os_compat.posix.poll(&pfd, -1) catch 0;
             if (poll_res > 0 and (pfd[0].revents & os_compat.posix.POLL.IN != 0)) {
                 var drain_buf: [8]u8 = undefined;
                 _ = os_compat.posix.system.read(self.wake_fd, &drain_buf, 8);
@@ -562,14 +605,9 @@ pub const IpsetQueue = struct {
 };
 
 var global_queue: ?*IpsetQueue = null;
-var global_queue_lock: timer.SpinLock = .{};
+var global_queue_lock: BlockingMutex = .{};
 
-pub fn ensureWorkerStarted() void {
-    if (!build_info.enable_ipset) return;
-
-    global_queue_lock.lock();
-    defer global_queue_lock.unlock();
-
+fn ensureWorkerStartedLocked() void {
     if (global_queue == null) {
         const q_val = IpsetQueue.init() catch return;
         const q_ptr = std.heap.c_allocator.create(IpsetQueue) catch {
@@ -590,13 +628,22 @@ pub fn ensureWorkerStarted() void {
     }
 }
 
-pub fn enqueueAdd(target: SetTarget, ip: IpAddr) void {
-    if (!build_info.enable_ipset) return;
-    ensureWorkerStarted();
+pub fn ensureWorkerStarted() void {
+    if (comptime !ipset_supported) return;
 
     global_queue_lock.lock();
     defer global_queue_lock.unlock();
 
+    ensureWorkerStartedLocked();
+}
+
+pub fn enqueueAdd(target: SetTarget, ip: IpAddr) void {
+    if (comptime !ipset_supported) return;
+
+    global_queue_lock.lock();
+    defer global_queue_lock.unlock();
+
+    ensureWorkerStartedLocked();
     if (global_queue) |q| {
         _ = q.push(target, ip);
     }
@@ -611,7 +658,7 @@ fn sleepMs(ms: u64) void {
 }
 
 pub fn drainWorker() void {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     while (true) {
         global_queue_lock.lock();
         if (global_queue) |q| {
@@ -621,7 +668,7 @@ pub fn drainWorker() void {
             global_queue_lock.unlock();
             if (!pending) break;
             std.Thread.yield() catch {};
-            sleepMs(1);
+            sleepMs(5);
         } else {
             global_queue_lock.unlock();
             break;
@@ -630,9 +677,15 @@ pub fn drainWorker() void {
 }
 
 pub fn deinitWorker() void {
-    if (!build_info.enable_ipset) return;
-    global_queue_lock.lock();
-    if (global_queue) |q| {
+    if (comptime !ipset_supported) return;
+    const detached_q: ?*IpsetQueue = blk: {
+        global_queue_lock.lock();
+        defer global_queue_lock.unlock();
+        const q = global_queue;
+        global_queue = null;
+        break :blk q;
+    };
+    if (detached_q) |q| {
         if (q.running.load(.acquire)) {
             q.running.store(false, .release);
             const val: u64 = 1;
@@ -644,9 +697,7 @@ pub fn deinitWorker() void {
         }
         _ = os_compat.posix.system.close(q.wake_fd);
         std.heap.c_allocator.destroy(q);
-        global_queue = null;
     }
-    global_queue_lock.unlock();
 
     deinitNetlinkSocket();
 }
@@ -690,7 +741,7 @@ pub var force_netlink_fallback: bool = false;
 
 /// Encode a Netlink NETLINK_NETFILTER IPSET_CMD_ADD message
 pub fn encodeIpsetAddMsg(
-    buf: []u8,
+    buf: []align(4) u8,
     setname: []const u8,
     ip: IpAddr,
     seq: u32,
@@ -727,7 +778,7 @@ pub fn encodeIpsetAddMsg(
             .nla_len = 5,
             .nla_type = IPSET_ATTR_PROTOCOL,
         };
-        buf[offset + 4] = IPSET_PROTOCOL;
+        buf[offset + 4] = IPSET_PROTOCOL_MIN;
         buf[offset + 5] = 0;
         buf[offset + 6] = 0;
         buf[offset + 7] = 0;
@@ -803,7 +854,7 @@ pub fn encodeIpsetAddMsg(
             .nla_len = 8,
             .nla_type = IPSET_ATTR_LINENO,
         };
-        std.mem.writeInt(u32, buf[offset + 4 ..][0..4], 0, .little);
+        std.mem.writeInt(u32, buf[offset + 4 ..][0..4], 0, builtin.cpu.arch.endian());
         offset += 8;
     }
 
@@ -863,7 +914,7 @@ pub fn nftFamilyToProto(family_str: []const u8) !u8 {
     return error.InvalidNftFamily;
 }
 
-fn appendBatchControlMsg(buf: []u8, offset: *usize, msg_type: u16, flags: u16, seq: u32) !void {
+fn appendBatchControlMsg(buf: []align(4) u8, offset: *usize, msg_type: u16, flags: u16, seq: u32) !void {
     const msg_len = @sizeOf(linux.nlmsghdr) + @sizeOf(nfgenmsg);
     if (offset.* + msg_len > buf.len) return error.BufferTooSmall;
 
@@ -884,7 +935,7 @@ fn appendBatchControlMsg(buf: []u8, offset: *usize, msg_type: u16, flags: u16, s
     offset.* += msg_len;
 }
 
-fn appendNulStringAttr(buf: []u8, offset: *usize, attr_type: u16, s: []const u8) !void {
+fn appendNulStringAttr(buf: []align(4) u8, offset: *usize, attr_type: u16, s: []const u8) !void {
     const raw_len = 4 + s.len + 1;
     const aligned_len = (raw_len + 3) & ~@as(usize, 3);
     if (offset.* + aligned_len > buf.len) return error.BufferTooSmall;
@@ -902,7 +953,7 @@ fn appendNulStringAttr(buf: []u8, offset: *usize, attr_type: u16, s: []const u8)
 /// Encode a Netlink NETLINK_NETFILTER NFNL_SUBSYS_NFTABLES batch message
 /// (`NFNL_MSG_BATCH_BEGIN` + `NFT_MSG_NEWSETELEM` + `NFNL_MSG_BATCH_END`).
 pub fn encodeNftAddBatchMsg(
-    buf: []u8,
+    buf: []align(4) u8,
     nf_family: []const u8,
     table: []const u8,
     setname: []const u8,
@@ -984,9 +1035,11 @@ pub fn encodeNftAddBatchMsg(
         };
     }
 
+    const elems_len = offset - elems_attr_offset;
+    if (elems_len > std.math.maxInt(u16)) return error.BufferTooSmall;
     const elems_attr: *nlattr = @ptrCast(@alignCast(buf[elems_attr_offset..].ptr));
     elems_attr.* = .{
-        .nla_len = @intCast(offset - elems_attr_offset),
+        .nla_len = @intCast(elems_len),
         .nla_type = NFTA_SET_ELEM_LIST_ELEMENTS | NLA_F_NESTED,
     };
 
@@ -997,12 +1050,12 @@ pub fn encodeNftAddBatchMsg(
         .len = elem_msg_len,
         .type = @fromBackingInt(elem_msg_type),
         .flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK,
-        .seq = base_seq + 1,
+        .seq = base_seq +% 1,
         .pid = 0,
     };
 
-    // 3. NFNL_MSG_BATCH_END (with NLM_F_ACK so kernel signals completion of the entire batch)
-    try appendBatchControlMsg(buf, &offset, NFNL_MSG_BATCH_END, NLM_F_REQUEST | NLM_F_ACK, base_seq + 2);
+    // 3. NFNL_MSG_BATCH_END (omit NLM_F_ACK; Linux nfnetlink_rcv_batch only ACKs NFT_MSG_NEWSETELEM)
+    try appendBatchControlMsg(buf, &offset, NFNL_MSG_BATCH_END, NLM_F_REQUEST, base_seq +% 2);
 
     return offset;
 }
@@ -1067,7 +1120,7 @@ const PersistentNetlinkSocket = struct {
 
     /// Sends a single or batched Netlink message buffer and collects kernel ACK/NLMSG_ERROR up to `end_seq`.
     /// Returns positive kernel error code (0 on success).
-    fn transactLocked(self: *PersistentNetlinkSocket, msg: []const u8, end_seq: u32) !u32 {
+    fn transactLocked(self: *PersistentNetlinkSocket, msg: []const u8, start_seq: u32, end_seq: u32) !u32 {
         const fd = try self.ensureOpenLocked();
 
         var kernel_nl = std.mem.zeroes(linux.sockaddr.nl);
@@ -1085,6 +1138,7 @@ const PersistentNetlinkSocket = struct {
 
         var first_err: u32 = 0;
         var recv_buf: [4224]u8 align(4) = undefined;
+        var got_end = false;
         while (true) {
             var from_nl: linux.sockaddr.nl = undefined;
             var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
@@ -1094,6 +1148,7 @@ const PersistentNetlinkSocket = struct {
                 self.closeLocked();
                 return error.RecvFailed;
             }
+            if (from_nl.pid != 0) continue;
             const n: usize = @intCast(recv_rc);
             if (n < @sizeOf(linux.nlmsghdr)) {
                 self.closeLocked();
@@ -1101,26 +1156,42 @@ const PersistentNetlinkSocket = struct {
             }
 
             var off: usize = 0;
-            var got_end = false;
             while (off + @sizeOf(linux.nlmsghdr) <= n) {
                 const nlh: *const linux.nlmsghdr = @ptrCast(@alignCast(&recv_buf[off]));
-                if (nlh.len < @sizeOf(linux.nlmsghdr) or off + nlh.len > n) break;
+                if (nlh.len < @sizeOf(linux.nlmsghdr) or nlh.len > n - off) break;
 
-                const msg_type: u16 = @backingInt(nlh.type);
-                if (msg_type == NLMSG_ERROR and nlh.len >= @sizeOf(linux.nlmsghdr) + 4) {
-                    const err_code = std.mem.readInt(i32, recv_buf[off + @sizeOf(linux.nlmsghdr) ..][0..4], .little);
-                    if (err_code != 0 and first_err == 0) {
-                        first_err = @intCast(if (err_code < 0) -err_code else err_code);
+                if ((nlh.seq -% start_seq) <= (end_seq -% start_seq)) {
+                    const msg_type: u16 = @backingInt(nlh.type);
+                    if (msg_type == NLMSG_ERROR and nlh.len >= @sizeOf(linux.nlmsghdr) + 4) {
+                        const err_code = std.mem.readInt(i32, recv_buf[off + @sizeOf(linux.nlmsghdr) ..][0..4], builtin.cpu.arch.endian());
+                        if (err_code != 0) {
+                            if (first_err == 0) {
+                                first_err = @abs(err_code);
+                            }
+                            if (nlh.seq == start_seq and start_seq != end_seq) {
+                                got_end = true;
+                            }
+                        }
+                    }
+                    if (nlh.seq == end_seq) {
+                        got_end = true;
                     }
                 }
-                if (nlh.seq == end_seq) {
-                    got_end = true;
-                }
-                const aligned_msg_len = (nlh.len + 3) & ~@as(usize, 3);
+                const aligned_msg_len = (@as(usize, nlh.len) + 3) & ~@as(usize, 3);
                 if (aligned_msg_len == 0) break;
                 off += aligned_msg_len;
             }
             if (got_end) break;
+        }
+
+        if (got_end and start_seq != end_seq) {
+            // Drain any pending trailing message (e.g. BATCH_END response)
+            while (true) {
+                var from_nl: linux.sockaddr.nl = undefined;
+                var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
+                const rc = linux.recvfrom(fd, &recv_buf, recv_buf.len, os_compat.posix.MSG.DONTWAIT, @ptrCast(&from_nl), &from_len);
+                if (linux.errno(rc) != .SUCCESS) break;
+            }
         }
 
         return first_err;
@@ -1130,7 +1201,7 @@ const PersistentNetlinkSocket = struct {
 var global_nl_sock: PersistentNetlinkSocket = .{};
 
 pub fn deinitNetlinkSocket() void {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     global_nl_sock.lock.lock();
     defer global_nl_sock.lock.unlock();
     global_nl_sock.closeLocked();
@@ -1138,6 +1209,7 @@ pub fn deinitNetlinkSocket() void {
 
 /// Direct synchronous ipset addition via persistent Linux NETLINK_NETFILTER socket.
 pub fn addIpViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
+    if (comptime !ipset_supported) return;
     if (force_netlink_fallback) {
         return error.PermissionDenied;
     }
@@ -1149,7 +1221,7 @@ pub fn addIpViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
 
     const seq = global_nl_sock.allocSeqLocked(1);
     const msg_len = try encodeIpsetAddMsg(&buf, target.getName(), ip, seq);
-    const abs_err = try global_nl_sock.transactLocked(buf[0..msg_len], seq);
+    const abs_err = try global_nl_sock.transactLocked(buf[0..msg_len], seq, seq);
     if (abs_err == 0) return;
 
     // EPERM (1) or EACCES (13)
@@ -1174,10 +1246,56 @@ pub fn addIpViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
 
 /// Direct synchronous batched nftables addition via persistent Linux NETLINK_NETFILTER (NFNL_SUBSYS_NFTABLES) socket.
 pub fn addNftBatchViaNetlink(target: *const SetTarget, ips: []const IpAddr) !void {
+    if (comptime !ipset_supported) return;
     if (force_netlink_fallback) {
         return error.PermissionDenied;
     }
     if (ips.len == 0) return;
+
+    // Check if there is a mix of IPv4 and IPv6
+    var has_v4 = false;
+    var has_v6 = false;
+    for (ips) |ip| {
+        if (ip.isIpv4()) has_v4 = true else has_v6 = true;
+    }
+    if (has_v4 and has_v6) {
+        var v4_buf: [64]IpAddr = undefined;
+        var v6_buf: [64]IpAddr = undefined;
+        var v4_count: usize = 0;
+        var v6_count: usize = 0;
+        for (ips) |ip| {
+            if (ip.isIpv4()) {
+                v4_buf[v4_count] = ip;
+                v4_count += 1;
+                if (v4_count == v4_buf.len) {
+                    try addNftBatchViaNetlink(target, v4_buf[0..v4_count]);
+                    v4_count = 0;
+                }
+            } else {
+                v6_buf[v6_count] = ip;
+                v6_count += 1;
+                if (v6_count == v6_buf.len) {
+                    try addNftBatchViaNetlink(target, v6_buf[0..v6_count]);
+                    v6_count = 0;
+                }
+            }
+        }
+        if (v4_count > 0) try addNftBatchViaNetlink(target, v4_buf[0..v4_count]);
+        if (v6_count > 0) try addNftBatchViaNetlink(target, v6_buf[0..v6_count]);
+        return;
+    }
+
+    // Chunk in batches of at most 64 IPs to prevent stack buffer overflow
+    const CHUNK_SIZE = 64;
+    if (ips.len > CHUNK_SIZE) {
+        var start: usize = 0;
+        while (start < ips.len) {
+            const end = @min(start + CHUNK_SIZE, ips.len);
+            try addNftBatchViaNetlink(target, ips[start..end]);
+            start = end;
+        }
+        return;
+    }
 
     const nft = switch (target.set_type) {
         .Nftables => |n| n,
@@ -1191,7 +1309,7 @@ pub fn addNftBatchViaNetlink(target: *const SetTarget, ips: []const IpAddr) !voi
 
     const base_seq = global_nl_sock.allocSeqLocked(3);
     const msg_len = try encodeNftAddBatchMsg(&buf, nft.getFamily(), nft.getTable(), target.getName(), ips, base_seq);
-    const abs_err = try global_nl_sock.transactLocked(buf[0..msg_len], base_seq + 2);
+    const abs_err = try global_nl_sock.transactLocked(buf[0..msg_len], base_seq, base_seq +% 1);
     if (abs_err == 0) return;
 
     // EPERM (1) or EACCES (13)
@@ -1214,13 +1332,14 @@ pub fn addNftBatchViaNetlink(target: *const SetTarget, ips: []const IpAddr) !voi
 
 /// Direct synchronous single-IP nftables addition via NFNL_SUBSYS_NFTABLES Netlink.
 pub fn addNftViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
+    if (comptime !ipset_supported) return;
     const one = [_]IpAddr{ip};
     return addNftBatchViaNetlink(target, &one);
 }
 
 /// Synchronously insert one IP to a target (ipset or nftables via Netlink, falling back to async CLI worker).
 pub fn addIpSync(target: SetTarget, ip: IpAddr) void {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     switch (target.set_type) {
         .Ipset => {
             addIpViaNetlink(&target, ip) catch {
@@ -1237,6 +1356,7 @@ pub fn addIpSync(target: SetTarget, ip: IpAddr) void {
 
 /// Synchronously insert a slice of IPs into all matching targets before returning the DNS reply.
 pub fn addSync(targets: []const SetTarget, ips: []const IpAddr, req_id: RequestId) void {
+    if (comptime !ipset_supported) return;
     var ctx = IpsetAddCtx.init(targets, req_id) orelse return;
     for (ips) |ip| {
         ctx.add(ip);
@@ -1252,7 +1372,7 @@ pub const IpsetAddCtx = struct {
     req_id: RequestId,
 
     pub fn init(targets: []const SetTarget, req_id: RequestId) ?IpsetAddCtx {
-        if (!build_info.enable_ipset) return null;
+        if (comptime !ipset_supported) return null;
         if (targets.len == 0) return null;
         return IpsetAddCtx{
             .targets = targets,
@@ -1323,13 +1443,14 @@ pub const IpsetAddCtx = struct {
             switch (target.set_type) {
                 .Ipset => {
                     for (self.ips[0..self.ips_count]) |ip| {
+                        const cur_fail = target.fail_state.load(.monotonic);
                         const matches = switch (target.family) {
-                            .IPv4 => ip.isIpv4() and (fail_state & FAMILY_FAIL_V4) == 0,
-                            .IPv6 => ip.isIpv6() and (fail_state & FAMILY_FAIL_V6) == 0,
+                            .IPv4 => ip.isIpv4() and (cur_fail & FAMILY_FAIL_V4) == 0,
+                            .IPv6 => ip.isIpv6() and (cur_fail & FAMILY_FAIL_V6) == 0,
                             .Both => if (ip.isIpv4())
-                                (fail_state & FAMILY_FAIL_V4) == 0
+                                (cur_fail & FAMILY_FAIL_V4) == 0
                             else
-                                (fail_state & FAMILY_FAIL_V6) == 0,
+                                (cur_fail & FAMILY_FAIL_V6) == 0,
                         };
                         if (matches) {
                             if (target_failed or netlink_failed) {
@@ -1380,7 +1501,7 @@ pub const IpsetAddCtx = struct {
 // --------------------------------------------------------------------------------
 
 test "ipset: SetTarget parse" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     // Legacy ipset
@@ -1469,7 +1590,7 @@ test "ipset: isBlacklisted and override" {
 }
 
 test "ipset: async queue non-blocking additions and deduplication" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     const t = SetTarget.parse(allocator, "test_async_set").?;
@@ -1499,7 +1620,7 @@ test "ipset: async queue non-blocking additions and deduplication" {
 }
 
 test "ipset: dynamic binary path resolution" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const ipset_path = resolveIpsetPath();
     const nft_path = resolveNftPath();
     try std.testing.expect(ipset_path.len > 0);
@@ -1507,9 +1628,9 @@ test "ipset: dynamic binary path resolution" {
 }
 
 test "ipset: netlink attribute encoding for IPv4 and IPv6" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
 
-    var buf: [512]u8 = undefined;
+    var buf: [512]u8 align(4) = undefined;
 
     // 1. IPv4 encoding test
     const ip4 = IpAddr.parse("1.2.3.4").?;
@@ -1529,7 +1650,7 @@ test "ipset: netlink attribute encoding for IPv4 and IPv6" {
     const proto_attr: *const nlattr = @ptrCast(@alignCast(&buf[20]));
     try std.testing.expectEqual(@as(u16, 5), proto_attr.nla_len);
     try std.testing.expectEqual(@as(u16, IPSET_ATTR_PROTOCOL), proto_attr.nla_type);
-    try std.testing.expectEqual(@as(u8, IPSET_PROTOCOL), buf[24]);
+    try std.testing.expectEqual(@as(u8, IPSET_PROTOCOL_MIN), buf[24]);
 
     // IPSET_ATTR_SETNAME ("test_v4")
     const setname_attr: *const nlattr = @ptrCast(@alignCast(&buf[28]));
@@ -1554,7 +1675,7 @@ test "ipset: netlink attribute encoding for IPv4 and IPv6" {
 }
 
 test "ipset: netlink fallback to async queue for nft and unprivileged ipset" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     // Test 1: nftables target always routes to async worker queue
@@ -1602,7 +1723,7 @@ test "ipset: netlink fallback to async queue for nft and unprivileged ipset" {
 }
 
 test "ipset: SetTarget parse no-leak on malformed input and >64-char targets" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     // Malformed targets must return null without leaking fail_state
@@ -1625,7 +1746,7 @@ test "ipset: SetTarget parse no-leak on malformed input and >64-char targets" {
 }
 
 test "ipset: IpsetQueue deduplicates by (ip, family, table, set_name)" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     var q = try IpsetQueue.init();
@@ -1654,7 +1775,7 @@ test "ipset: IpsetQueue deduplicates by (ip, family, table, set_name)" {
 }
 
 test "ipset: NFNL_SUBSYS_NFTABLES batch netlink encoding and addSync" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     var buf: [1024]u8 align(4) = undefined;
@@ -1688,6 +1809,7 @@ test "ipset: NFNL_SUBSYS_NFTABLES batch netlink encoding and addSync" {
     const end_nlh: *const linux.nlmsghdr = @ptrCast(@alignCast(&buf[end_off]));
     try std.testing.expectEqual(@as(u32, 20), end_nlh.len);
     try std.testing.expectEqual(@as(u16, NFNL_MSG_BATCH_END), @backingInt(end_nlh.type));
+    try std.testing.expectEqual(@as(u16, NLM_F_REQUEST), end_nlh.flags);
     try std.testing.expectEqual(@as(u32, 12), end_nlh.seq);
 
     // 4. addSync helper exercises synchronous pre-reply path + fallback cleanly
@@ -1701,7 +1823,7 @@ test "ipset: NFNL_SUBSYS_NFTABLES batch netlink encoding and addSync" {
 }
 
 test "ipset: IpsetAddCtx.flush short-circuits remaining IPs and targets on netlink failure" {
-    if (!build_info.enable_ipset) return;
+    if (comptime !ipset_supported) return;
     const allocator = std.testing.allocator;
 
     const t1 = SetTarget.parse(allocator, "ipset:v4:sc_set1").?;
@@ -1731,4 +1853,50 @@ test "ipset: IpsetAddCtx.flush short-circuits remaining IPs and targets on netli
     try std.testing.expectEqual(@as(usize, 0), runCommandCapture(&argv, &cap_buf));
 
     deinitWorker();
+}
+
+test "ipset: enforce IPSET_MAXNAMELEN 32 characters on ipset target names" {
+    if (comptime !ipset_supported) return;
+    const allocator = std.testing.allocator;
+
+    // 31 characters: OK
+    const name31: [31]u8 = @splat('a');
+    var buf31: [64]u8 = undefined;
+    const s31 = try std.fmt.bufPrint(&buf31, "ipset:v4:{s}", .{name31});
+    const t31 = SetTarget.parse(allocator, s31);
+    try std.testing.expect(t31 != null);
+    if (t31) |t| allocator.destroy(t.fail_state);
+
+    // 32 characters: Must be rejected (< 32 required)
+    const name32: [32]u8 = @splat('a');
+    var buf32: [64]u8 = undefined;
+    const s32 = try std.fmt.bufPrint(&buf32, "ipset:v4:{s}", .{name32});
+    try std.testing.expect(SetTarget.parse(allocator, s32) == null);
+
+    // Default heuristic with 32 characters must also be rejected
+    try std.testing.expect(SetTarget.parse(allocator, &name32) == null);
+}
+
+test "ipset: addNftBatchViaNetlink chunks batches and splits mixed families" {
+    if (comptime !ipset_supported) return;
+    const allocator = std.testing.allocator;
+
+    const t = SetTarget.parse(allocator, "nft:inet:filter:test_chunk").?;
+    defer allocator.destroy(t.fail_state);
+
+    force_netlink_fallback = true;
+    defer force_netlink_fallback = false;
+
+    // 70 mixed IPs (35 v4 and 35 v6)
+    var ips: [70]IpAddr = undefined;
+    for (0..35) |i| {
+        ips[i] = IpAddr{ .v4 = .{ 10, 0, 0, @intCast(i + 1) } };
+    }
+    for (0..35) |i| {
+        var v6 = std.mem.zeroes([16]u8);
+        v6[15] = @intCast(i + 1);
+        ips[35 + i] = IpAddr{ .v6 = v6 };
+    }
+
+    try std.testing.expectError(error.PermissionDenied, addNftBatchViaNetlink(&t, &ips));
 }

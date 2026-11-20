@@ -4,7 +4,10 @@ const std = @import("std");
 const os_compat = @import("../os_compat.zig");
 const utils = @import("../utils.zig");
 const timer = @import("../timer.zig");
+const udp_mux = @import("udp_mux.zig");
 const net = utils.net;
+
+pub const CancelSignal = udp_mux.CancelSignal;
 
 pub const DEFAULT_MAX_CONNS_PER_UPSTREAM: usize = 16;
 pub const DEFAULT_TCP_IDLE_TIMEOUT_MS: u64 = 10000;
@@ -33,8 +36,8 @@ pub const TcpConnection = struct {
 
         const poll_res = os_compat.posix.poll(&pfd, 0) catch return true;
         if (poll_res > 0) {
-            // Connection reset or hangup
-            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) {
+            // Connection reset, hangup, or invalid fd
+            if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
                 return true;
             }
             // Readable: check if EOF or stray data
@@ -47,6 +50,7 @@ pub const TcpConnection = struct {
                     os_compat.posix.MSG.PEEK | os_compat.posix.MSG.DONTWAIT,
                 );
                 const err = os_compat.posix.errno(rc);
+                if (err == .AGAIN or err == .INTR) return false;
                 if (err != .SUCCESS) return true;
                 if (rc == 0) return true; // EOF received
                 if (rc > 0) return true; // Unexpected unread bytes on idle connection
@@ -94,46 +98,97 @@ pub fn connectNonBlocking(
     mark: ?u32,
     timeout_ms: u64,
 ) !TcpConnection {
+    return connectNonBlockingCancel(addr, mark, timeout_ms, true, null);
+}
+
+pub fn connectNonBlockingCancel(
+    addr: net.IpAddress,
+    mark: ?u32,
+    timeout_ms: u64,
+    enable_keepalive: bool,
+    cancel: ?CancelSignal,
+) !TcpConnection {
+    if (cancel) |c| {
+        if (c.isCancelled()) return error.Cancelled;
+    }
+
     const is_ipv6 = (addr == .ip6);
     const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
 
-    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.STREAM, 0);
+    const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.STREAM | os_compat.posix.SOCK.CLOEXEC, 0);
     if (os_compat.posix.errno(sock_rc) != .SUCCESS) return error.SocketCreateFailed;
     const fd: os_compat.posix.system.fd_t = @intCast(sock_rc);
     errdefer _ = os_compat.posix.system.close(fd);
 
-    try configureTcpSocket(fd, is_ipv6, mark, true);
+    try configureTcpSocket(fd, is_ipv6, mark, enable_keepalive);
 
     const sa_res = utils.toSockaddr(addr);
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
 
-    var conn_err: os_compat.posix.E = .SUCCESS;
-    while (true) {
-        const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
-        conn_err = os_compat.posix.errno(conn_rc);
-        if (conn_err == .INTR) {
-            if (timer.nowMs() >= deadline_ms) return error.ConnectionTimedOut;
-            continue;
-        }
-        break;
-    }
+    const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
+    const conn_err = os_compat.posix.errno(conn_rc);
 
-    if (conn_err != .SUCCESS) {
-        if (conn_err == .INPROGRESS or conn_err == .AGAIN) {
+    if (conn_err != .SUCCESS and conn_err != .ISCONN) {
+        if (conn_err == .INPROGRESS or conn_err == .AGAIN or conn_err == .INTR or conn_err == .ALREADY) {
             while (true) {
-                const rem = deadline_ms - timer.nowMs();
+                if (cancel) |c| {
+                    if (c.isCancelled()) return error.Cancelled;
+                }
+                const eff_dl = if (cancel) |c| c.effectiveDeadline(deadline_ms) else deadline_ms;
+                const rem = eff_dl - timer.nowMs();
                 if (rem <= 0) return error.ConnectionTimedOut;
 
-                // Await connection completion via poll for writeability
-                var pfd = [_]os_compat.posix.pollfd{
-                    .{ .fd = fd, .events = os_compat.posix.POLL.OUT, .revents = 0 },
-                };
+                const wait_ms: i32 = if (cancel != null)
+                    @intCast(@min(rem, 150))
+                else
+                    @intCast(@min(rem, std.math.maxInt(i32)));
 
-                const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(rem, std.math.maxInt(i32)))) catch |err| {
-                    if (err == error.Interrupted) continue;
-                    return err;
-                };
-                if (poll_res == 0) return error.ConnectionTimedOut;
+                // Await connection completion via poll for writeability
+                var poll_ev: i16 = 0;
+                if (cancel) |c| {
+                    if (c.cancel_fd >= 0) {
+                        var pfds = [_]os_compat.posix.pollfd{
+                            .{ .fd = fd, .events = os_compat.posix.POLL.OUT, .revents = 0 },
+                            .{ .fd = c.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                        };
+                        const poll_res = os_compat.posix.poll(&pfds, wait_ms) catch |err| {
+                            if (err == error.Interrupted) continue;
+                            return err;
+                        };
+                        if (c.isCancelled()) return error.Cancelled;
+                        if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                            return error.Cancelled;
+                        }
+                        if (poll_res == 0) {
+                            if (timer.nowMs() >= eff_dl) return error.ConnectionTimedOut;
+                            continue;
+                        }
+                        poll_ev = pfds[0].revents;
+                    } else {
+                        var pfd = [_]os_compat.posix.pollfd{
+                            .{ .fd = fd, .events = os_compat.posix.POLL.OUT, .revents = 0 },
+                        };
+                        const poll_res = os_compat.posix.poll(&pfd, wait_ms) catch |err| {
+                            if (err == error.Interrupted) continue;
+                            return err;
+                        };
+                        if (poll_res == 0) {
+                            if (timer.nowMs() >= eff_dl) return error.ConnectionTimedOut;
+                            continue;
+                        }
+                        poll_ev = pfd[0].revents;
+                    }
+                } else {
+                    var pfd = [_]os_compat.posix.pollfd{
+                        .{ .fd = fd, .events = os_compat.posix.POLL.OUT, .revents = 0 },
+                    };
+                    const poll_res = os_compat.posix.poll(&pfd, wait_ms) catch |err| {
+                        if (err == error.Interrupted) continue;
+                        return err;
+                    };
+                    if (poll_res == 0) return error.ConnectionTimedOut;
+                    poll_ev = pfd[0].revents;
+                }
 
                 // Read SO_ERROR first so pending socket errors are retrieved/cleared even on POLLERR/POLLHUP
                 var sock_err: c_int = 0;
@@ -148,7 +203,7 @@ pub fn connectNonBlocking(
                 if (os_compat.posix.errno(opt_rc) != .SUCCESS or sock_err != 0) {
                     return error.ConnectionRefused;
                 }
-                if (pfd[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP) != 0) {
+                if (poll_ev & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
                     return error.ConnectionRefused;
                 }
                 break;
@@ -168,6 +223,8 @@ pub fn connectNonBlocking(
 pub const SingleUpstreamPool = struct {
     max_conns: usize,
     active_leases: usize,
+    in_use_refs: usize = 0,
+    last_used_ms: i64 = 0,
     conns: std.ArrayList(TcpConnection),
     lock: timer.SpinLock,
     allocator: std.mem.Allocator,
@@ -182,6 +239,8 @@ pub const SingleUpstreamPool = struct {
         return .{
             .max_conns = max_conns,
             .active_leases = 0,
+            .in_use_refs = 0,
+            .last_used_ms = timer.nowMs(),
             .conns = .empty,
             .lock = .{},
             .allocator = allocator,
@@ -282,8 +341,9 @@ pub const SingleUpstreamPool = struct {
 
     /// Return a connection to the pool, or close it if the pool is full or dead.
     pub fn release(self: *SingleUpstreamPool, conn: TcpConnection, max_idle_ms: u64) void {
+        _ = max_idle_ms;
         const now = timer.nowMs();
-        const unusable = now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)) or conn.isDead();
+        const unusable = conn.isDead();
 
         var should_close = unusable;
         {
@@ -341,8 +401,24 @@ pub const SingleUpstreamPool = struct {
             }
         }
 
+        if (survivors.items.len == 0) {
+            self.lock.lock();
+            if (self.conns.items.len == 0 and self.conns.capacity > 0) {
+                self.conns.shrinkAndFree(self.allocator, 0);
+            }
+            self.lock.unlock();
+            return pruned;
+        }
+
         var excess: std.ArrayList(TcpConnection) = .empty;
         defer excess.deinit(self.allocator);
+        excess.ensureTotalCapacity(self.allocator, survivors.items.len) catch {
+            for (survivors.items) |conn| {
+                conn.close();
+                pruned += 1;
+            }
+            return pruned;
+        };
 
         {
             self.lock.lock();
@@ -350,10 +426,10 @@ pub const SingleUpstreamPool = struct {
             for (survivors.items) |conn| {
                 if (self.active_leases + self.conns.items.len < self.max_conns) {
                     self.conns.append(self.allocator, conn) catch {
-                        excess.append(self.allocator, conn) catch conn.close();
+                        excess.appendAssumeCapacity(conn);
                     };
                 } else {
-                    excess.append(self.allocator, conn) catch conn.close();
+                    excess.appendAssumeCapacity(conn);
                 }
             }
         }
@@ -370,8 +446,11 @@ pub const SingleUpstreamPool = struct {
 pub const ConnectionPool = struct {
     max_conns_per_upstream: usize,
     idle_timeout_ms: u64,
+    enable_keepalive: bool = true,
     pools: std.StringHashMapUnmanaged(*SingleUpstreamPool),
     lock: timer.SpinLock,
+    closing: bool = false,
+    active_pruners: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -379,17 +458,35 @@ pub const ConnectionPool = struct {
         max_conns: usize,
         idle_timeout_ms: u64,
     ) ConnectionPool {
+        return initWithOptions(allocator, max_conns, idle_timeout_ms, true);
+    }
+
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        max_conns: usize,
+        idle_timeout_ms: u64,
+        enable_keepalive: bool,
+    ) ConnectionPool {
         return .{
             .max_conns_per_upstream = if (max_conns > 0) max_conns else DEFAULT_MAX_CONNS_PER_UPSTREAM,
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else DEFAULT_TCP_IDLE_TIMEOUT_MS,
+            .enable_keepalive = enable_keepalive,
             .pools = .empty,
             .lock = .{},
+            .closing = false,
+            .active_pruners = 0,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *ConnectionPool) void {
         self.lock.lock();
+        self.closing = true;
+        while (self.active_pruners > 0) {
+            self.lock.unlock();
+            std.Thread.yield() catch {};
+            self.lock.lock();
+        }
         var pools = self.pools;
         self.pools = .empty;
         self.lock.unlock();
@@ -484,8 +581,10 @@ pub const ConnectionPool = struct {
 
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.closing) return error.PoolClosing;
 
         if (self.pools.get(key_str)) |pool| {
+            pool.last_used_ms = timer.nowMs();
             return pool;
         }
 
@@ -500,6 +599,64 @@ pub const ConnectionPool = struct {
         return new_pool;
     }
 
+    fn acquirePoolRef(self: *ConnectionPool, addr: net.IpAddress, mark: ?u32, create: bool) !?*SingleUpstreamPool {
+        var key_buf: [128]u8 = undefined;
+        const key_str = try formatKey(&key_buf, addr, mark);
+
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.closing) return error.PoolClosing;
+
+        if (self.pools.get(key_str)) |pool| {
+            pool.in_use_refs += 1;
+            pool.last_used_ms = timer.nowMs();
+            return pool;
+        }
+        if (!create) return null;
+
+        const new_pool = try self.allocator.create(SingleUpstreamPool);
+        errdefer self.allocator.destroy(new_pool);
+        new_pool.* = SingleUpstreamPool.init(self.allocator, self.max_conns_per_upstream);
+        new_pool.in_use_refs = 1;
+
+        const key_copy = try self.allocator.dupe(u8, key_str);
+        errdefer self.allocator.free(key_copy);
+
+        try self.pools.put(self.allocator, key_copy, new_pool);
+        return new_pool;
+    }
+
+    fn releasePoolRef(self: *ConnectionPool, pool: *SingleUpstreamPool) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (pool.in_use_refs > 0) pool.in_use_refs -= 1;
+        pool.last_used_ms = timer.nowMs();
+    }
+
+    /// Atomically acquire a pooled alive connection or reserve a slot for a new connection.
+    pub fn acquireOrReserve(
+        self: *ConnectionPool,
+        addr: net.IpAddress,
+        mark: ?u32,
+    ) !SingleUpstreamPool.AcquireResult {
+        const pool = (try self.acquirePoolRef(addr, mark, true)).?;
+        defer self.releasePoolRef(pool);
+        return pool.acquireOrReserve();
+    }
+
+    /// Release a reserved slot when establishing a new connection fails or before dialing a replacement.
+    pub fn releaseSlot(
+        self: *ConnectionPool,
+        addr: net.IpAddress,
+        mark: ?u32,
+    ) void {
+        const pool_opt = self.acquirePoolRef(addr, mark, false) catch return;
+        if (pool_opt) |pool| {
+            defer self.releasePoolRef(pool);
+            pool.releaseSlot();
+        }
+    }
+
     /// Lease an active connection to the destination, or create a new one.
     pub fn lease(
         self: *ConnectionPool,
@@ -507,14 +664,15 @@ pub const ConnectionPool = struct {
         mark: ?u32,
         connect_timeout_ms: u64,
     ) !TcpConnection {
-        const pool = try self.getOrCreatePool(addr, mark);
+        const pool = (try self.acquirePoolRef(addr, mark, true)).?;
+        defer self.releasePoolRef(pool);
 
         switch (pool.acquireOrReserve()) {
             .reused => |conn| return conn,
             .limit_reached => return error.ConnectionLimitReached,
             .create_slot => {
                 errdefer pool.releaseSlot();
-                return try connectNonBlocking(addr, mark, connect_timeout_ms);
+                return try connectNonBlockingCancel(addr, mark, connect_timeout_ms, self.enable_keepalive, null);
             },
         }
     }
@@ -526,19 +684,13 @@ pub const ConnectionPool = struct {
         mark: ?u32,
         conn: TcpConnection,
     ) void {
-        var key_buf: [128]u8 = undefined;
-        const key_str = formatKey(&key_buf, addr, mark) catch {
+        const pool_opt = self.acquirePoolRef(addr, mark, false) catch {
             conn.close();
             return;
         };
 
-        const pool_opt = p: {
-            self.lock.lock();
-            defer self.lock.unlock();
-            break :p self.pools.get(key_str);
-        };
-
         if (pool_opt) |pool| {
+            defer self.releasePoolRef(pool);
             pool.discard(conn);
         } else {
             conn.close();
@@ -552,19 +704,13 @@ pub const ConnectionPool = struct {
         mark: ?u32,
         conn: TcpConnection,
     ) void {
-        var key_buf: [128]u8 = undefined;
-        const key_str = formatKey(&key_buf, addr, mark) catch {
+        const pool_opt = self.acquirePoolRef(addr, mark, false) catch {
             conn.close();
             return;
         };
 
-        const pool_opt = p: {
-            self.lock.lock();
-            defer self.lock.unlock();
-            break :p self.pools.get(key_str);
-        };
-
         if (pool_opt) |pool| {
+            defer self.releasePoolRef(pool);
             pool.release(conn, self.idle_timeout_ms);
         } else {
             conn.close();
@@ -578,9 +724,17 @@ pub const ConnectionPool = struct {
         defer if (heap_pools) |hp| self.allocator.free(hp);
         var slice: []*SingleUpstreamPool = &.{};
 
+        var pruner_active = false;
+        defer if (pruner_active) {
+            self.lock.lock();
+            if (self.active_pruners > 0) self.active_pruners -= 1;
+            self.lock.unlock();
+        };
+
         {
             self.lock.lock();
             defer self.lock.unlock();
+            if (self.closing) return 0;
             const count = self.pools.count();
             if (count == 0) return 0;
 
@@ -596,12 +750,48 @@ pub const ConnectionPool = struct {
             while (it.next()) |p| : (idx += 1) {
                 slice[idx] = p.*;
             }
+            self.active_pruners += 1;
+            pruner_active = true;
         }
 
         var total_pruned: usize = 0;
         for (slice) |pool| {
             total_pruned += pool.pruneIdle(self.idle_timeout_ms);
         }
+
+        const now = timer.nowMs();
+        const evict_age: i64 = @intCast(self.idle_timeout_ms *| 2);
+        self.lock.lock();
+        if (pruner_active) {
+            if (self.active_pruners > 0) self.active_pruners -= 1;
+            pruner_active = false;
+        }
+        if (!self.closing and self.active_pruners == 0) {
+            var dead_keys: [64][]const u8 = undefined;
+            var dead_count: usize = 0;
+            var it = self.pools.iterator();
+            while (it.next()) |entry| {
+                const pool = entry.value_ptr.*;
+                pool.lock.lock();
+                const is_empty = (pool.conns.items.len == 0 and pool.active_leases == 0);
+                pool.lock.unlock();
+                if (is_empty and pool.in_use_refs == 0 and (now - pool.last_used_ms > evict_age)) {
+                    if (dead_count < dead_keys.len) {
+                        dead_keys[dead_count] = entry.key_ptr.*;
+                        dead_count += 1;
+                    }
+                }
+            }
+            for (dead_keys[0..dead_count]) |k| {
+                if (self.pools.fetchRemove(k)) |kv| {
+                    self.allocator.free(kv.key);
+                    kv.value.deinit();
+                    self.allocator.destroy(kv.value);
+                }
+            }
+        }
+        self.lock.unlock();
+
         return total_pruned;
     }
 };
@@ -803,4 +993,19 @@ test "connection_pool: formatKey distinguishes IPv6 scope_id" {
     const k1 = try ConnectionPool.formatKey(&b1, a1, null);
     const k2 = try ConnectionPool.formatKey(&b2, a2, null);
     try std.testing.expect(!std.mem.eql(u8, k1, k2));
+}
+
+test "connection_pool: initWithOptions enable_keepalive and immediate cancel" {
+    const allocator = std.testing.allocator;
+    var pool = ConnectionPool.initWithOptions(allocator, 4, 5000, false);
+    defer pool.deinit();
+    try std.testing.expect(!pool.enable_keepalive);
+
+    const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 53 } };
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    try std.testing.expectError(error.Cancelled, connectNonBlockingCancel(addr, null, 1000, false, .{
+        .cancelled = &cancelled,
+        .deadline_ms = &dl,
+    }));
 }

@@ -50,6 +50,9 @@ pub const QuicClientPool = struct {
     quic_idle_timeout_ms: u64 = DEFAULT_QUIC_IDLE_TIMEOUT_MS,
     host_resolver_ctx: ?*anyopaque = null,
     host_resolver_fn: ?HostResolverFn = null,
+    ctx_lock: timer.SpinLock = .{},
+    closing: bool = false,
+    ssl_ctxs: std.StringHashMapUnmanaged(*quic_c.WOLFSSL_CTX) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) !*QuicClientPool {
         return initWithLimits(allocator, H3ResourceLimits.balanced);
@@ -81,7 +84,88 @@ pub const QuicClientPool = struct {
     }
 
     pub fn deinit(self: *QuicClientPool) void {
+        self.ctx_lock.lock();
+        self.closing = true;
+        var ctxs = self.ssl_ctxs;
+        self.ssl_ctxs = .empty;
+        self.ctx_lock.unlock();
+        var it = ctxs.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            quic_c.polardns_quic_client_ctx_free(entry.value_ptr.*);
+        }
+        ctxs.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn getOrCreateCtx(self: *QuicClientPool, is_doh3: bool, cert_verify: bool, ca_certs: ?[]const u8) ?*quic_c.WOLFSSL_CTX {
+        if (!enable_upstream_quic) return null;
+        var key_buf: [1200]u8 = undefined;
+        const h3_u8: u8 = if (is_doh3) 1 else 0;
+        const ctx_key = if (!cert_verify)
+            (std.fmt.bufPrint(&key_buf, "h3={d}|noverify", .{h3_u8}) catch return null)
+        else if (ca_certs) |ca|
+            (std.fmt.bufPrint(&key_buf, "h3={d}|ca:{s}", .{ h3_u8, ca }) catch return null)
+        else
+            (std.fmt.bufPrint(&key_buf, "h3={d}|sys", .{h3_u8}) catch return null);
+
+        self.ctx_lock.lock();
+        if (self.closing) {
+            self.ctx_lock.unlock();
+            return null;
+        }
+        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            const up = quic_c.wolfSSL_CTX_up_ref(existing);
+            self.ctx_lock.unlock();
+            return if (up > 0) existing else null;
+        }
+        self.ctx_lock.unlock();
+
+        var ca_z_buf: [1024]u8 = undefined;
+        const ca_z: ?[*:0]const u8 = if (cert_verify) (if (ca_certs) |ca| blk: {
+            if (ca.len == 0) break :blk null;
+            if (ca.len >= ca_z_buf.len) return null;
+            @memcpy(ca_z_buf[0..ca.len], ca);
+            ca_z_buf[ca.len] = 0;
+            break :blk @ptrCast(&ca_z_buf);
+        } else null) else null;
+
+        const new_ctx = quic_c.polardns_quic_client_ctx_new(
+            if (is_doh3) 1 else 0,
+            if (cert_verify) 0 else 1,
+            ca_z,
+        ) orelse return null;
+
+        const key_dupe = self.allocator.dupe(u8, ctx_key) catch {
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            return null;
+        };
+
+        self.ctx_lock.lock();
+        defer self.ctx_lock.unlock();
+        if (self.closing) {
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            self.allocator.free(key_dupe);
+            return null;
+        }
+        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            const up = quic_c.wolfSSL_CTX_up_ref(existing);
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            self.allocator.free(key_dupe);
+            return if (up > 0) existing else null;
+        }
+        if (quic_c.wolfSSL_CTX_up_ref(new_ctx) <= 0) {
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            self.allocator.free(key_dupe);
+            return null;
+        }
+        self.ssl_ctxs.put(self.allocator, key_dupe, new_ctx) catch {
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            quic_c.polardns_quic_client_ctx_free(new_ctx);
+            self.allocator.free(key_dupe);
+            return null;
+        };
+        return new_ctx;
     }
 
     pub fn pruneIdle(self: *QuicClientPool, idle_timeout_ms: u64) void {
@@ -138,7 +222,7 @@ pub const QuicClientPool = struct {
         out_exchange_rtt_ms: ?*u32,
         cancel: ?CancelSignal,
     ) !?[]u8 {
-        _ = self;
+        if (!enable_upstream_quic) return error.QuicDisabled;
         if (cancel) |cs| {
             if (cs.isCancelled()) return null;
         }
@@ -155,27 +239,46 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&hostname_z_buf);
         } else null;
 
-        var resp_buf: [65536]u8 = undefined;
+        const resp_buf = try allocator.alloc(u8, 65536);
+        defer allocator.free(resp_buf);
         var resp_len: usize = 0;
         var rtt: u32 = 0;
 
-        var cancel_val: c_int = 0;
-        const cancel_fd: c_int = if (cancel) |cs| cs.cancel_fd else -1;
-        const p_cancel: ?*const volatile c_int = if (cancel) |cs| blk: {
+        const cancel_fd: c_int = if (comptime os_compat.is_windows)
+            -1
+        else if (cancel) |cs|
+            cs.cancel_fd
+        else
+            -1;
+        const p_cancel: ?*const volatile u8 = if (cancel) |cs| blk: {
             if (cs.isCancelled()) return null;
-            break :blk &cancel_val;
+            break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
+
+        var ca_z_buf: [1024]u8 = undefined;
+        const ca_z: ?[*:0]const u8 = if (opts.cert_verify) (if (opts.ca_certs) |ca| blk: {
+            if (ca.len == 0) break :blk null;
+            if (ca.len >= ca_z_buf.len) return null;
+            @memcpy(ca_z_buf[0..ca.len], ca);
+            ca_z_buf[ca.len] = 0;
+            break :blk @ptrCast(&ca_z_buf);
+        } else null) else null;
 
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
+        const shared_ctx = self.getOrCreateCtx(false, opts.cert_verify, opts.ca_certs) orelse return null;
+        defer quic_c.polardns_quic_client_ctx_free(shared_ctx);
+
         const rc = quic_c.polardns_quic_client_doq(
+            shared_ctx,
             @ptrCast(&storage),
             slen,
             hostname_z,
             insecure,
+            ca_z,
             query_bytes.ptr,
             query_bytes.len,
-            &resp_buf,
+            resp_buf.ptr,
             resp_buf.len,
             &resp_len,
             timeout_ms,
@@ -234,6 +337,7 @@ pub const QuicClientPool = struct {
         out_exchange_rtt_ms: ?*u32,
         cancel: ?CancelSignal,
     ) !?[]u8 {
+        if (!enable_upstream_quic) return error.QuicDisabled;
         if (cancel) |cs| {
             if (cs.isCancelled()) return null;
         }
@@ -286,20 +390,38 @@ pub const QuicClientPool = struct {
             break :blk null;
         } else null;
 
-        var resp_buf: [65536]u8 = undefined;
+        const resp_buf = try allocator.alloc(u8, 65536);
+        defer allocator.free(resp_buf);
         var resp_len: usize = 0;
         var rtt: u32 = 0;
 
-        var cancel_val: c_int = 0;
-        const cancel_fd: c_int = if (cancel) |cs| cs.cancel_fd else -1;
-        const p_cancel: ?*const volatile c_int = if (cancel) |cs| blk: {
+        const cancel_fd: c_int = if (comptime os_compat.is_windows)
+            -1
+        else if (cancel) |cs|
+            cs.cancel_fd
+        else
+            -1;
+        const p_cancel: ?*const volatile u8 = if (cancel) |cs| blk: {
             if (cs.isCancelled()) return null;
-            break :blk &cancel_val;
+            break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
+
+        var ca_z_buf: [1024]u8 = undefined;
+        const ca_z: ?[*:0]const u8 = if (opts.cert_verify) (if (opts.ca_certs) |ca| blk: {
+            if (ca.len == 0) break :blk null;
+            if (ca.len >= ca_z_buf.len) return null;
+            @memcpy(ca_z_buf[0..ca.len], ca);
+            ca_z_buf[ca.len] = 0;
+            break :blk @ptrCast(&ca_z_buf);
+        } else null) else null;
 
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
+        const shared_ctx = self.getOrCreateCtx(true, opts.cert_verify, opts.ca_certs) orelse return null;
+        defer quic_c.polardns_quic_client_ctx_free(shared_ctx);
+
         const rc = quic_c.polardns_quic_client_doh3(
+            shared_ctx,
             @ptrCast(&storage),
             slen,
             hostname_z,
@@ -307,9 +429,10 @@ pub const QuicClientPool = struct {
             path_z,
             ua_z,
             insecure,
+            ca_z,
             query_bytes.ptr,
             query_bytes.len,
-            &resp_buf,
+            resp_buf.ptr,
             resp_buf.len,
             &resp_len,
             timeout_ms,
@@ -352,6 +475,14 @@ pub fn resolveViaDoqCancel(
     var pool = QuicClientPool{
         .allocator = allocator,
     };
+    defer {
+        var it = pool.ssl_ctxs.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            quic_c.polardns_quic_client_ctx_free(entry.value_ptr.*);
+        }
+        pool.ssl_ctxs.deinit(allocator);
+    }
     return pool.resolveDoqMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, null, cancel);
 }
 
@@ -377,6 +508,14 @@ pub fn resolveViaDoh3Cancel(
     var pool = QuicClientPool{
         .allocator = allocator,
     };
+    defer {
+        var it = pool.ssl_ctxs.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            quic_c.polardns_quic_client_ctx_free(entry.value_ptr.*);
+        }
+        pool.ssl_ctxs.deinit(allocator);
+    }
     return pool.resolveDoh3MeasuredCancel(allocator, query_bytes, url, null, opts, timeout_ms, null, cancel);
 }
 

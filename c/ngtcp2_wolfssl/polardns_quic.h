@@ -3,7 +3,12 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <sys/socket.h>
+#endif
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include "ngtcp2/ngtcp2_crypto_wolfssl.h"
@@ -77,24 +82,35 @@ int polardns_nghttp3_server_new(
     void *user_data
 );
 
-// High-level client resolution routines
+// High-level client SSL_CTX cache helpers & resolution routines
+WOLFSSL_CTX *polardns_quic_client_ctx_new(
+    int is_doh3,
+    int insecure_skip_verify,
+    const char *ca_certs
+);
+
+void polardns_quic_client_ctx_free(WOLFSSL_CTX *ctx);
+
 int polardns_quic_client_doq(
+    WOLFSSL_CTX *shared_ctx,
     const struct sockaddr *remote_addr,
     socklen_t remote_addrlen,
     const char *hostname,
     int insecure_skip_verify,
+    const char *ca_certs,
     const uint8_t *query,
     size_t query_len,
     uint8_t *resp_buf,
     size_t resp_buf_cap,
     size_t *out_resp_len,
     uint64_t timeout_ms,
-    const volatile int *cancel_flag,
+    const volatile uint8_t *cancel_flag,
     int cancel_fd,
     uint32_t *out_rtt_ms
 );
 
 int polardns_quic_client_doh3(
+    WOLFSSL_CTX *shared_ctx,
     const struct sockaddr *remote_addr,
     socklen_t remote_addrlen,
     const char *hostname,
@@ -102,13 +118,14 @@ int polardns_quic_client_doh3(
     const char *path,
     const char *user_agent,
     int insecure_skip_verify,
+    const char *ca_certs,
     const uint8_t *query,
     size_t query_len,
     uint8_t *resp_buf,
     size_t resp_buf_cap,
     size_t *out_resp_len,
     uint64_t timeout_ms,
-    const volatile int *cancel_flag,
+    const volatile uint8_t *cancel_flag,
     int cancel_fd,
     uint32_t *out_rtt_ms
 );
@@ -174,6 +191,11 @@ int polardns_quic_server_send_response(
 int polardns_quic_server_drive(
     polardns_quic_server_t *server,
     int *out_timeout_ms
+);
+
+void polardns_quic_server_set_max_conns(
+    polardns_quic_server_t *server,
+    size_t max_conns
 );
 
 #ifdef __cplusplus

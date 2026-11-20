@@ -63,6 +63,7 @@ pub const QuicServer = if (enable_server_quic) struct {
     pending_worker_jobs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     resp_pool_ptr: *udp.RespBufPool,
     owned_resp_pool: udp.RespBufPool = .{},
+    recv_buf: []u8,
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -237,6 +238,8 @@ pub const QuicServer = if (enable_server_quic) struct {
         errdefer allocator.destroy(self);
         const iface_copy: ?[]const u8 = if (iface) |i| try allocator.dupe(u8, i) else null;
         errdefer if (iface_copy) |ic| allocator.free(ic);
+        const recv_buf = try allocator.alloc(u8, 65536);
+        errdefer allocator.free(recv_buf);
 
         self.* = .{
             .fd = fd,
@@ -261,6 +264,7 @@ pub const QuicServer = if (enable_server_quic) struct {
             .c_server = null,
             .resp_pool_ptr = if (shared_pools) |sp| sp.resp_pool else undefined,
             .owned_resp_pool = .{},
+            .recv_buf = recv_buf,
             .allocator = allocator,
         };
         if (shared_pools == null) {
@@ -269,14 +273,17 @@ pub const QuicServer = if (enable_server_quic) struct {
 
         quic_c.polardns_quic_server_set_sni_arg(default_ctx, self);
 
+        const native_fd = os_compat.nativeSocketForSsl(fd);
+        if (native_fd < 0) return error.QuicServerInitFailed;
         const c_server = quic_c.polardns_quic_server_new(
-            fd,
+            native_fd,
             is_doh3_c,
             default_ctx,
             self.idle_timeout_ms,
             onQueryCallback,
             self,
         ) orelse return error.QuicServerInitFailed;
+        quic_c.polardns_quic_server_set_max_conns(c_server, self.max_client_connections);
         self.c_server = c_server;
         errdefer {
             quic_c.polardns_quic_server_free(c_server);
@@ -323,11 +330,12 @@ pub const QuicServer = if (enable_server_quic) struct {
         _ = linux.close(self.fd);
         _ = linux.close(self.stop_fd);
         _ = linux.close(self.notify_fd);
+        self.allocator.free(self.recv_buf);
         if (self.iface) |i| self.allocator.free(i);
         self.allocator.destroy(self);
     }
 
-    fn quicSniCallback(ssl: ?*quic_c.WOLFSSL, ad: *c_int, arg: ?*anyopaque) callconv(.c) c_int {
+    fn quicSniCallback(ssl: ?*quic_c.WOLFSSL, ad: ?*c_int, arg: ?*anyopaque) callconv(.c) c_int {
         if (ssl == null or arg == null) return 3; // SSL_TLSEXT_ERR_NOACK
         const server: *QuicServer = @ptrCast(@alignCast(arg.?));
         const sni_c = quic_c.wolfSSL_get_servername(ssl.?, 0);
@@ -343,13 +351,13 @@ pub const QuicServer = if (enable_server_quic) struct {
                 return 0;
             }
             if (server.tls_config.strict_sni) {
-                ad.* = 112; // unrecognized_name alert
+                if (ad) |a| a.* = 112; // unrecognized_name alert
                 return 2; // SSL_TLSEXT_ERR_ALERT_FATAL
             }
             return 0;
         } else {
             if (server.tls_config.strict_sni) {
-                ad.* = 112;
+                if (ad) |a| a.* = 112;
                 return 2;
             }
             return 0;
@@ -498,13 +506,13 @@ pub const QuicServer = if (enable_server_quic) struct {
 
     fn handleIncomingDatagrams(self: *QuicServer) void {
         const cs = self.c_server orelse return;
-        var buf: [65536]u8 = undefined;
+        const buf = self.recv_buf;
         while (true) {
             var sa_storage: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
             var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
             const rc = linux.recvfrom(
                 self.fd,
-                &buf,
+                buf.ptr,
                 buf.len,
                 0,
                 @ptrCast(&sa_storage),
@@ -547,8 +555,7 @@ pub const QuicServer = if (enable_server_quic) struct {
                 }
             }
             self.completed_lock.lock();
-            while (self.completed_jobs.items.len > 0) {
-                const job = self.completed_jobs.orderedRemove(0);
+            while (self.completed_jobs.pop()) |job| {
                 if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
                 self.completed_lock.unlock();
                 self.freeQueryJob(job);

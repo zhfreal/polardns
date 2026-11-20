@@ -1,22 +1,203 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200112L
+#endif
 #include "polardns_quic.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <unistd.h>
-#include <poll.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#else
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#endif
 
 #define SERVER_MAX_SCIDS 8
+#define SERVER_DEFAULT_MAX_CONNS 1024
+#define SERVER_MAX_STREAMS_PER_CONN 64
+#define CLIENT_PKT_BUF_SIZE 16384
+
+static void pdns_ensure_wolfssl_init(void) {
+    static volatile int inited = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__sync_bool_compare_and_swap(&inited, 0, 1)) {
+        wolfSSL_Init();
+    }
+#else
+    if (!inited) {
+        wolfSSL_Init();
+        inited = 1;
+    }
+#endif
+}
 
 static uint64_t get_ts_ns(void) {
+#ifdef _WIN32
+    static volatile LONGLONG freq_val = 0;
+    LONGLONG f = freq_val;
+    if (f == 0) {
+        LARGE_INTEGER tmp;
+        if (QueryPerformanceFrequency(&tmp) && tmp.QuadPart > 0) {
+            freq_val = tmp.QuadPart;
+            f = tmp.QuadPart;
+        }
+    }
+    if (f <= 0) return 0;
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    uint64_t secs = (uint64_t)(counter.QuadPart / f);
+    uint64_t rem = (uint64_t)(counter.QuadPart % f);
+    return secs * 1000000000ULL + (rem * 1000000000ULL) / (uint64_t)f;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void pdns_close_sock(int fd) {
+    if (fd < 0) return;
+#ifdef _WIN32
+    closesocket((SOCKET)fd);
+#else
+    close(fd);
+#endif
+}
+
+static int pdns_socket_udp_nonblock(int domain) {
+#ifdef _WIN32
+    SOCKET s = socket(domain, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return -1;
+    u_long nb = 1;
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    return (int)s;
+#else
+    int fd = socket(domain, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        pdns_close_sock(fd);
+        return -1;
+    }
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) {
+        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    return fd;
+#endif
+}
+
+static int pdns_send(int fd, const uint8_t *buf, size_t len) {
+#ifdef _WIN32
+    return send((SOCKET)fd, (const char *)buf, (int)len, 0);
+#else
+    return (int)send(fd, buf, len, 0);
+#endif
+}
+
+static int pdns_sendto(int fd, const uint8_t *buf, size_t len, const struct sockaddr *addr, socklen_t addrlen) {
+#ifdef _WIN32
+    return sendto((SOCKET)fd, (const char *)buf, (int)len, 0, addr, addrlen);
+#else
+    return (int)sendto(fd, buf, len, 0, addr, addrlen);
+#endif
+}
+
+static int pdns_recv(int fd, uint8_t *buf, size_t len) {
+#ifdef _WIN32
+    return recv((SOCKET)fd, (char *)buf, (int)len, 0);
+#else
+    return (int)recv(fd, buf, len, 0);
+#endif
+}
+
+static int pdns_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+#ifdef _WIN32
+    return connect((SOCKET)fd, addr, (int)addrlen);
+#else
+    return connect(fd, addr, addrlen);
+#endif
+}
+
+static int pdns_getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+#ifdef _WIN32
+    int len = (int)(*addrlen);
+    int rc = getsockname((SOCKET)fd, addr, &len);
+    if (rc == 0) *addrlen = (socklen_t)len;
+    return rc;
+#else
+    return getsockname(fd, addr, addrlen);
+#endif
+}
+
+static int pdns_poll_client(int fd, int cancel_fd, int timeout_ms, int *out_cancelled, int *out_readable) {
+    *out_cancelled = 0;
+    *out_readable = 0;
+#ifdef _WIN32
+    (void)cancel_fd; /* On Windows cancel_flag atomic is polled instead of synthetic FD */
+    WSAPOLLFD pfd;
+    pfd.fd = (SOCKET)fd;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    int rc = WSAPoll(&pfd, 1, timeout_ms);
+    if (rc > 0 && (pfd.revents & (POLLRDNORM | POLLIN))) {
+        *out_readable = 1;
+    } else if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return -1;
+    }
+    return rc;
+#else
+    struct pollfd pfds[2];
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    nfds_t nfds = 1;
+    if (cancel_fd >= 0) {
+        pfds[1].fd = cancel_fd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        nfds = 2;
+    }
+    int rc = poll(pfds, nfds, timeout_ms);
+    if (cancel_fd >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+        *out_cancelled = 1;
+    }
+    if (rc > 0 && (pfds[0].revents & POLLIN)) {
+        *out_readable = 1;
+    } else if (rc > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return -1;
+    }
+    if (rc < 0 && errno == EINTR) return 0;
+    return rc;
+#endif
+}
+
+static void pdns_load_default_ca(WOLFSSL_CTX *ctx) {
+#ifdef _WIN32
+    HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT");
+    if (hStore) {
+        PCCERT_CONTEXT pCert = NULL;
+        while ((pCert = CertEnumCertificatesInStore(hStore, pCert)) != NULL) {
+            if ((pCert->dwCertEncodingType & X509_ASN_ENCODING) != 0 && pCert->cbCertEncoded > 0) {
+                (void)wolfSSL_CTX_load_verify_buffer(ctx, pCert->pbCertEncoded,
+                                                     (long)pCert->cbCertEncoded,
+                                                     WOLFSSL_FILETYPE_ASN1);
+            }
+        }
+        CertCloseStore(hStore, 0);
+    }
+#endif
+    (void)wolfSSL_CTX_set_default_verify_paths(ctx);
 }
 
 static int is_ip_address(const char *host) {
@@ -26,6 +207,30 @@ static int is_ip_address(const char *host) {
     if (inet_pton(AF_INET, host, &a4) == 1) return 1;
     if (inet_pton(AF_INET6, host, &a6) == 1) return 1;
     return 0;
+}
+
+static void pdns_configure_ssl_host(WOLFSSL *ssl, const char *hostname) {
+    if (!ssl || !hostname || !hostname[0]) return;
+    size_t hlen = strlen(hostname);
+    char unbracketed[64];
+    const char *eff = hostname;
+    if (hlen >= 3 && hostname[0] == '[' && hostname[hlen - 1] == ']' && (hlen - 2) < sizeof(unbracketed)) {
+        memcpy(unbracketed, hostname + 1, hlen - 2);
+        unbracketed[hlen - 2] = '\0';
+        eff = unbracketed;
+        hlen -= 2;
+    }
+    if (!is_ip_address(eff)) {
+        if (hlen > 0 && hlen <= 255) {
+            wolfSSL_set1_host(ssl, eff);
+            wolfSSL_UseSNI(ssl, 0, (void *)eff, (unsigned short)hlen);
+        }
+    } else {
+        WOLFSSL_X509_VERIFY_PARAM *param = wolfSSL_get0_param(ssl);
+        if (param) {
+            wolfSSL_X509_VERIFY_PARAM_set1_ip_asc(param, eff);
+        }
+    }
 }
 
 static void send_conn_close(int fd, ngtcp2_conn *conn, ngtcp2_path *path,
@@ -48,9 +253,9 @@ static void send_conn_close(int fd, ngtcp2_conn *conn, ngtcp2_path *path,
         conn, path, &pi, pkt, sizeof(pkt), &ccerr, get_ts_ns());
     if (nwrite > 0) {
         if (is_server && peer_addr) {
-            (void)sendto(fd, pkt, (size_t)nwrite, 0, peer_addr, peer_addrlen);
+            (void)pdns_sendto(fd, pkt, (size_t)nwrite, peer_addr, peer_addrlen);
         } else {
-            (void)send(fd, pkt, (size_t)nwrite, 0);
+            (void)pdns_send(fd, pkt, (size_t)nwrite);
         }
     }
 }
@@ -64,6 +269,7 @@ static int get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
                                     uint8_t *token, size_t cidlen, void *user_data) {
     (void)conn;
     (void)user_data;
+    if (cidlen > NGTCP2_MAX_CIDLEN) return NGTCP2_ERR_CALLBACK_FAILURE;
     if (wolfSSL_RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
     cid->datalen = cidlen;
     if (token) {
@@ -114,6 +320,8 @@ typedef struct server_conn_state server_conn_state_t;
 
 static int server_get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
                                            uint8_t *token, size_t cidlen, void *user_data);
+static int server_remove_connection_id_cb(ngtcp2_conn *conn, const ngtcp2_cid *cid,
+                                          void *user_data);
 
 void polardns_ngtcp2_init_server_callbacks(
     ngtcp2_callbacks *cb,
@@ -131,6 +339,7 @@ void polardns_ngtcp2_init_server_callbacks(
     cb->hp_mask = ngtcp2_crypto_hp_mask_cb;
     cb->rand = rand_cb;
     cb->get_new_connection_id = server_get_new_connection_id_cb;
+    cb->remove_connection_id = server_remove_connection_id_cb;
     cb->update_key = ngtcp2_crypto_update_key_cb;
     cb->delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cb->delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
@@ -214,6 +423,7 @@ typedef struct {
     int stream_err;
     int handshake_done;
     int alpn_checked;
+    int stream_opened;
 } client_doq_ctx_t;
 
 static ngtcp2_conn *client_doq_get_conn(ngtcp2_crypto_conn_ref *ref) {
@@ -238,7 +448,7 @@ static int client_doq_recv_stream_data(
             ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
             ngtcp2_conn_extend_max_offset(conn, datalen);
         }
-        if (flags & NGTCP2_WRITE_STREAM_FLAG_FIN) {
+        if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) {
             ctx->done = 1;
         }
     }
@@ -278,7 +488,12 @@ static void client_doq_write(int fd, client_doq_ctx_t *ctx, ngtcp2_path *path) {
     ngtcp2_pkt_info pi;
     uint8_t pkt[1452];
 
-    while (ctx->req_offset < ctx->req_len) {
+    if (!ctx->stream_opened && ctx->handshake_done) {
+        if (ngtcp2_conn_open_bidi_stream(ctx->conn, &ctx->stream_id, NULL) == 0) {
+            ctx->stream_opened = 1;
+        }
+    }
+    while (ctx->stream_opened && ctx->req_offset < ctx->req_len) {
         memset(&pi, 0, sizeof(pi));
         ngtcp2_vec vec;
         vec.base = (uint8_t *)(ctx->req_buf + ctx->req_offset);
@@ -293,7 +508,7 @@ static void client_doq_write(int fd, client_doq_ctx_t *ctx, ngtcp2_path *path) {
             ctx->req_offset += (size_t)pdatalen;
         }
         if (nwrite > 0) {
-            (void)send(fd, pkt, (size_t)nwrite, 0);
+            (void)pdns_send(fd, pkt, (size_t)nwrite);
         } else if (nwrite < 0) {
             break;
         }
@@ -305,22 +520,65 @@ static void client_doq_write(int fd, client_doq_ctx_t *ctx, ngtcp2_path *path) {
         uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(ctx->conn, path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
-        (void)send(fd, pkt, (size_t)nwrite, 0);
+        (void)pdns_send(fd, pkt, (size_t)nwrite);
+    }
+}
+
+WOLFSSL_CTX *polardns_quic_client_ctx_new(
+    int is_doh3,
+    int insecure_skip_verify,
+    const char *ca_certs
+) {
+    pdns_ensure_wolfssl_init();
+    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_client_method());
+    if (!ctx) return NULL;
+    if (ngtcp2_crypto_wolfssl_configure_client_context(ctx) != 0) {
+        wolfSSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (insecure_skip_verify) {
+        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    } else {
+        if (ca_certs && ca_certs[0]) {
+            if (wolfSSL_CTX_load_verify_locations(ctx, ca_certs, NULL) != WOLFSSL_SUCCESS) {
+                wolfSSL_CTX_free(ctx);
+                return NULL;
+            }
+        } else {
+            pdns_load_default_ca(ctx);
+        }
+        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    }
+    if (is_doh3) {
+        const unsigned char alpn[] = "\x02h3";
+        wolfSSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
+    } else {
+        const unsigned char alpn[] = "\x03doq";
+        wolfSSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
+    }
+    return ctx;
+}
+
+void polardns_quic_client_ctx_free(WOLFSSL_CTX *ctx) {
+    if (ctx) {
+        wolfSSL_CTX_free(ctx);
     }
 }
 
 int polardns_quic_client_doq(
+    WOLFSSL_CTX *shared_ctx,
     const struct sockaddr *remote_addr,
     socklen_t remote_addrlen,
     const char *hostname,
     int insecure_skip_verify,
+    const char *ca_certs,
     const uint8_t *query,
     size_t query_len,
     uint8_t *resp_buf,
     size_t resp_buf_cap,
     size_t *out_resp_len,
     uint64_t timeout_ms,
-    const volatile int *cancel_flag,
+    const volatile uint8_t *cancel_flag,
     int cancel_fd,
     uint32_t *out_rtt_ms
 ) {
@@ -331,53 +589,30 @@ int polardns_quic_client_doq(
     uint64_t deadline = t0 + timeout_ms * 1000000ULL;
 
     int domain = remote_addr->sa_family;
-    int fd = socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    pdns_ensure_wolfssl_init();
+    int fd = pdns_socket_udp_nonblock(domain);
     if (fd < 0) return -1;
 
-    if (connect(fd, remote_addr, remote_addrlen) != 0) {
-        close(fd);
+    if (pdns_connect(fd, remote_addr, remote_addrlen) != 0) {
+        pdns_close_sock(fd);
         return -1;
     }
 
-    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_client_method());
+    int owns_ctx = (shared_ctx == NULL);
+    WOLFSSL_CTX *ctx = shared_ctx ? shared_ctx : polardns_quic_client_ctx_new(0, insecure_skip_verify, ca_certs);
     if (!ctx) {
-        close(fd);
+        pdns_close_sock(fd);
         return -1;
     }
-    if (ngtcp2_crypto_wolfssl_configure_client_context(ctx) != 0) {
-        wolfSSL_CTX_free(ctx);
-        close(fd);
-        return -1;
-    }
-
-    if (insecure_skip_verify) {
-        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    } else {
-        wolfSSL_CTX_set_default_verify_paths(ctx);
-        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    }
-
-    const unsigned char alpn[] = "\x03doq";
-    wolfSSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
 
     WOLFSSL *ssl = wolfSSL_new(ctx);
     if (!ssl) {
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
     wolfSSL_set_connect_state(ssl);
-    if (hostname && hostname[0]) {
-        if (!is_ip_address(hostname)) {
-            wolfSSL_set1_host(ssl, hostname);
-            wolfSSL_UseSNI(ssl, 0, (void *)hostname, (unsigned short)strlen(hostname));
-        } else {
-            WOLFSSL_X509_VERIFY_PARAM *param = wolfSSL_get0_param(ssl);
-            if (param) {
-                wolfSSL_X509_VERIFY_PARAM_set1_ip_asc(param, hostname);
-            }
-        }
-    }
+    pdns_configure_ssl_host(ssl, hostname);
 
     client_doq_ctx_t doq_ctx;
     memset(&doq_ctx, 0, sizeof(doq_ctx));
@@ -389,8 +624,8 @@ int polardns_quic_client_doq(
     uint8_t *req_buf = (uint8_t *)malloc(query_len + 2);
     if (!req_buf) {
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
     req_buf[0] = (uint8_t)(query_len >> 8);
@@ -417,6 +652,7 @@ int polardns_quic_client_doq(
 
     ngtcp2_settings settings;
     polardns_ngtcp2_default_settings(&settings);
+    settings.initial_ts = t0;
 
     ngtcp2_transport_params params;
     polardns_ngtcp2_default_transport_params(&params);
@@ -431,13 +667,23 @@ int polardns_quic_client_doq(
     ngtcp2_cid dcid, scid;
     dcid.datalen = 16;
     scid.datalen = 16;
-    wolfSSL_RAND_bytes(dcid.data, (int)dcid.datalen);
-    wolfSSL_RAND_bytes(scid.data, (int)scid.datalen);
+    if (wolfSSL_RAND_bytes(dcid.data, (int)dcid.datalen) != 1 ||
+        wolfSSL_RAND_bytes(scid.data, (int)scid.datalen) != 1) {
+        free(req_buf);
+        wolfSSL_free(ssl);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
+        return -1;
+    }
 
     struct sockaddr_storage local_sa;
     socklen_t local_salen = sizeof(local_sa);
     memset(&local_sa, 0, sizeof(local_sa));
-    getsockname(fd, (struct sockaddr *)&local_sa, &local_salen);
+    if (pdns_getsockname(fd, (struct sockaddr *)&local_sa, &local_salen) != 0 || local_salen == 0) {
+        memset(&local_sa, 0, sizeof(local_sa));
+        local_sa.ss_family = remote_addr->sa_family;
+        local_salen = remote_addrlen;
+    }
 
     ngtcp2_path path;
     path.local.addr = (struct sockaddr *)&local_sa;
@@ -459,21 +705,21 @@ int polardns_quic_client_doq(
     if (rv != 0) {
         free(req_buf);
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
     ngtcp2_conn_set_tls_native_handle(doq_ctx.conn, ssl);
 
-    ngtcp2_conn_open_bidi_stream(doq_ctx.conn, &doq_ctx.stream_id, NULL);
+    doq_ctx.stream_id = -1;
 
-    uint8_t *pkt_buf = (uint8_t *)malloc(65536);
+    uint8_t *pkt_buf = (uint8_t *)malloc(CLIENT_PKT_BUF_SIZE);
     if (!pkt_buf) {
         free(req_buf);
         ngtcp2_conn_del(doq_ctx.conn);
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
 
@@ -512,21 +758,19 @@ int polardns_quic_client_doq(
         if (doq_ctx.done) {
             if (doq_ctx.resp_len >= 2) {
                 uint16_t wire_len = ((uint16_t)resp_buf[0] << 8) | resp_buf[1];
-                if (wire_len >= 12 && doq_ctx.resp_len >= (size_t)(2 + wire_len)) {
-                    if (wire_len <= resp_buf_cap) {
-                        memmove(resp_buf, resp_buf + 2, wire_len);
-                        // Restore original query ID
-                        resp_buf[0] = query[0];
-                        resp_buf[1] = query[1];
-                        *out_resp_len = wire_len;
-                        if (out_rtt_ms) {
-                            *out_rtt_ms = (uint32_t)((get_ts_ns() - t0) / 1000000ULL);
-                        }
-                        result = 0;
+                if (wire_len >= 12 && doq_ctx.resp_len >= (size_t)(2 + wire_len) && wire_len <= resp_buf_cap) {
+                    memmove(resp_buf, resp_buf + 2, wire_len);
+                    // Restore original query ID
+                    resp_buf[0] = query[0];
+                    resp_buf[1] = query[1];
+                    *out_resp_len = wire_len;
+                    if (out_rtt_ms) {
+                        *out_rtt_ms = (uint32_t)((get_ts_ns() - t0) / 1000000ULL);
                     }
-                    break;
+                    result = 0;
                 }
             }
+            break;
         }
 
         if (ngtcp2_conn_in_closing_period(doq_ctx.conn) ||
@@ -537,7 +781,9 @@ int polardns_quic_client_doq(
         now = get_ts_ns();
         uint64_t expiry = ngtcp2_conn_get_expiry(doq_ctx.conn);
         if (expiry != UINT64_MAX && expiry <= now) {
-            ngtcp2_conn_handle_expiry(doq_ctx.conn, now);
+            if (ngtcp2_conn_handle_expiry(doq_ctx.conn, now) != 0) {
+                break;
+            }
             client_doq_write(fd, &doq_ctx, &path);
             now = get_ts_ns();
             expiry = ngtcp2_conn_get_expiry(doq_ctx.conn);
@@ -555,33 +801,31 @@ int polardns_quic_client_doq(
         if (poll_timeout_ms < 1) poll_timeout_ms = 1;
         if (poll_timeout_ms > 100) poll_timeout_ms = 100;
 
-        struct pollfd pfds[2];
-        pfds[0].fd = fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        nfds_t nfds = 1;
-        if (cancel_fd >= 0) {
-            pfds[1].fd = cancel_fd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
-        }
-
-        int poll_res = poll(pfds, nfds, poll_timeout_ms);
-        if (cancel_fd >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+        int poll_cancelled = 0;
+        int poll_readable = 0;
+        int poll_res = pdns_poll_client(fd, cancel_fd, poll_timeout_ms, &poll_cancelled, &poll_readable);
+        if (poll_cancelled || (cancel_flag && *cancel_flag)) {
             result = -2;
             break;
         }
-        if (poll_res > 0 && (pfds[0].revents & POLLIN)) {
+        if (poll_readable) {
+            int fatal_read = 0;
             while (1) {
-                ssize_t nread = recv(fd, pkt_buf, 65536, 0);
+                int nread = pdns_recv(fd, pkt_buf, CLIENT_PKT_BUF_SIZE);
                 if (nread <= 0) break;
                 ngtcp2_pkt_info pi;
                 memset(&pi, 0, sizeof(pi));
                 int read_rc = ngtcp2_conn_read_pkt(doq_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, get_ts_ns());
-                if (read_rc != 0) break;
+                if (read_rc != 0) {
+                    if (read_rc == NGTCP2_ERR_DROP_CONN || read_rc == NGTCP2_ERR_DRAINING ||
+                        read_rc == NGTCP2_ERR_CLOSING || read_rc == NGTCP2_ERR_CRYPTO) {
+                        fatal_read = 1;
+                    }
+                    break;
+                }
             }
-        } else if (poll_res < 0 && errno != EINTR) {
+            if (fatal_read) break;
+        } else if (poll_res < 0) {
             break;
         }
     }
@@ -592,8 +836,8 @@ int polardns_quic_client_doq(
     free(req_buf);
     ngtcp2_conn_del(doq_ctx.conn);
     wolfSSL_free(ssl);
-    wolfSSL_CTX_free(ctx);
-    close(fd);
+    if (owns_ctx) wolfSSL_CTX_free(ctx);
+    pdns_close_sock(fd);
 
     return result;
 }
@@ -647,14 +891,14 @@ static nghttp3_ssize doh3_read_data_cb(
     vec[0].len = rem;
     ctx->query_sent = ctx->query_len;
     *pflags = NGHTTP3_DATA_FLAG_EOF;
-    return (nghttp3_ssize)rem;
+    return 1;
 }
 
 static int doh3_recv_data_cb(
     nghttp3_conn *conn, int64_t stream_id,
     const uint8_t *data, size_t datalen,
     void *user_data, void *stream_user_data) {
-    (void)conn; (void)stream_user_data;
+    (void)conn; (void)stream_id; (void)stream_user_data;
     client_doh3_ctx_t *ctx = (client_doh3_ctx_t *)user_data;
     if (datalen > 0) {
         if (ctx->resp_len + datalen <= ctx->resp_cap) {
@@ -663,8 +907,6 @@ static int doh3_recv_data_cb(
         } else {
             ctx->resp_overflow = 1;
         }
-        ngtcp2_conn_extend_max_stream_offset(ctx->conn, stream_id, datalen);
-        ngtcp2_conn_extend_max_offset(ctx->conn, datalen);
     }
     return 0;
 }
@@ -678,7 +920,11 @@ static int doh3_recv_header_cb(
     if (token == NGHTTP3_QPACK_TOKEN__STATUS) {
         nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
         if (v.len > 0) {
-            ctx->status_code = atoi((const char *)v.base);
+            int code = 0;
+            for (size_t i = 0; i < v.len && v.base[i] >= '0' && v.base[i] <= '9'; i++) {
+                code = code * 10 + (v.base[i] - '0');
+            }
+            ctx->status_code = code;
         }
     }
     return 0;
@@ -727,7 +973,7 @@ static int client_doh3_recv_stream_data(
     void *user_data, void *stream_user_data) {
     (void)offset; (void)stream_user_data;
     client_doh3_ctx_t *ctx = (client_doh3_ctx_t *)user_data;
-    int fin = (flags & NGTCP2_WRITE_STREAM_FLAG_FIN) ? 1 : 0;
+    int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) ? 1 : 0;
     nghttp3_ssize nconsumed = nghttp3_conn_read_stream(ctx->h3, stream_id, data, datalen, fin);
     if (nconsumed < 0) return NGTCP2_ERR_CALLBACK_FAILURE;
     ngtcp2_conn_extend_max_stream_offset(conn, stream_id, (size_t)nconsumed);
@@ -828,7 +1074,7 @@ static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path)
         int fin = 0;
         nghttp3_vec svec[16];
         nghttp3_ssize sveccnt = nghttp3_conn_writev_stream(ctx->h3, &stream_id, &fin, svec, 16);
-        if (sveccnt <= 0) break;
+        if (sveccnt < 0 || stream_id == -1 || (sveccnt == 0 && !fin)) break;
 
         ngtcp2_vec tvec[16];
         for (int i = 0; i < (int)sveccnt; i++) {
@@ -842,15 +1088,15 @@ static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path)
         ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
             ctx->conn, path, &pi, pkt, sizeof(pkt), &pdatalen,
             flags, stream_id, tvec, (size_t)sveccnt, ts);
-        if (pdatalen > 0) {
-            nghttp3_conn_add_write_offset(ctx->h3, stream_id, (size_t)pdatalen);
+        if (pdatalen > 0 || (sveccnt == 0 && fin && nwrite > 0)) {
+            nghttp3_conn_add_write_offset(ctx->h3, stream_id, (size_t)(pdatalen > 0 ? pdatalen : 0));
         }
         if (nwrite > 0) {
-            (void)send(fd, pkt, (size_t)nwrite, 0);
+            (void)pdns_send(fd, pkt, (size_t)nwrite);
         } else if (nwrite < 0) {
             break;
         }
-        if (pdatalen == 0 && nwrite <= 0) break;
+        if (pdatalen == 0 && !(sveccnt == 0 && fin && nwrite > 0)) break;
     }
 
     while (1) {
@@ -858,11 +1104,12 @@ static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path)
         uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(ctx->conn, path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
-        (void)send(fd, pkt, (size_t)nwrite, 0);
+        (void)pdns_send(fd, pkt, (size_t)nwrite);
     }
 }
 
 int polardns_quic_client_doh3(
+    WOLFSSL_CTX *shared_ctx,
     const struct sockaddr *remote_addr,
     socklen_t remote_addrlen,
     const char *hostname,
@@ -870,13 +1117,14 @@ int polardns_quic_client_doh3(
     const char *path_str,
     const char *user_agent,
     int insecure_skip_verify,
+    const char *ca_certs,
     const uint8_t *query,
     size_t query_len,
     uint8_t *resp_buf,
     size_t resp_buf_cap,
     size_t *out_resp_len,
     uint64_t timeout_ms,
-    const volatile int *cancel_flag,
+    const volatile uint8_t *cancel_flag,
     int cancel_fd,
     uint32_t *out_rtt_ms
 ) {
@@ -887,53 +1135,30 @@ int polardns_quic_client_doh3(
     uint64_t deadline = t0 + timeout_ms * 1000000ULL;
 
     int domain = remote_addr->sa_family;
-    int fd = socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    pdns_ensure_wolfssl_init();
+    int fd = pdns_socket_udp_nonblock(domain);
     if (fd < 0) return -1;
 
-    if (connect(fd, remote_addr, remote_addrlen) != 0) {
-        close(fd);
+    if (pdns_connect(fd, remote_addr, remote_addrlen) != 0) {
+        pdns_close_sock(fd);
         return -1;
     }
 
-    WOLFSSL_CTX *ctx = wolfSSL_CTX_new(wolfTLSv1_3_client_method());
+    int owns_ctx = (shared_ctx == NULL);
+    WOLFSSL_CTX *ctx = shared_ctx ? shared_ctx : polardns_quic_client_ctx_new(1, insecure_skip_verify, ca_certs);
     if (!ctx) {
-        close(fd);
+        pdns_close_sock(fd);
         return -1;
     }
-    if (ngtcp2_crypto_wolfssl_configure_client_context(ctx) != 0) {
-        wolfSSL_CTX_free(ctx);
-        close(fd);
-        return -1;
-    }
-
-    if (insecure_skip_verify) {
-        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    } else {
-        wolfSSL_CTX_set_default_verify_paths(ctx);
-        wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    }
-
-    const unsigned char alpn[] = "\x02h3";
-    wolfSSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn) - 1);
 
     WOLFSSL *ssl = wolfSSL_new(ctx);
     if (!ssl) {
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
     wolfSSL_set_connect_state(ssl);
-    if (hostname && hostname[0]) {
-        if (!is_ip_address(hostname)) {
-            wolfSSL_set1_host(ssl, hostname);
-            wolfSSL_UseSNI(ssl, 0, (void *)hostname, (unsigned short)strlen(hostname));
-        } else {
-            WOLFSSL_X509_VERIFY_PARAM *param = wolfSSL_get0_param(ssl);
-            if (param) {
-                wolfSSL_X509_VERIFY_PARAM_set1_ip_asc(param, hostname);
-            }
-        }
-    }
+    pdns_configure_ssl_host(ssl, hostname);
 
     client_doh3_ctx_t doh3_ctx;
     memset(&doh3_ctx, 0, sizeof(doh3_ctx));
@@ -959,6 +1184,7 @@ int polardns_quic_client_doh3(
 
     ngtcp2_settings settings;
     polardns_ngtcp2_default_settings(&settings);
+    settings.initial_ts = t0;
 
     ngtcp2_transport_params params;
     polardns_ngtcp2_default_transport_params(&params);
@@ -973,13 +1199,22 @@ int polardns_quic_client_doh3(
     ngtcp2_cid dcid, scid;
     dcid.datalen = 16;
     scid.datalen = 16;
-    wolfSSL_RAND_bytes(dcid.data, (int)dcid.datalen);
-    wolfSSL_RAND_bytes(scid.data, (int)scid.datalen);
+    if (wolfSSL_RAND_bytes(dcid.data, (int)dcid.datalen) != 1 ||
+        wolfSSL_RAND_bytes(scid.data, (int)scid.datalen) != 1) {
+        wolfSSL_free(ssl);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
+        return -1;
+    }
 
     struct sockaddr_storage local_sa;
     socklen_t local_salen = sizeof(local_sa);
     memset(&local_sa, 0, sizeof(local_sa));
-    getsockname(fd, (struct sockaddr *)&local_sa, &local_salen);
+    if (pdns_getsockname(fd, (struct sockaddr *)&local_sa, &local_salen) != 0 || local_salen == 0) {
+        memset(&local_sa, 0, sizeof(local_sa));
+        local_sa.ss_family = remote_addr->sa_family;
+        local_salen = remote_addrlen;
+    }
 
     ngtcp2_path path;
     path.local.addr = (struct sockaddr *)&local_sa;
@@ -1000,8 +1235,8 @@ int polardns_quic_client_doh3(
     );
     if (rv != 0) {
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
     ngtcp2_conn_set_tls_native_handle(doh3_ctx.conn, ssl);
@@ -1022,28 +1257,38 @@ int polardns_quic_client_doh3(
     if (rv != 0) {
         ngtcp2_conn_del(doh3_ctx.conn);
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
 
-    char authority_buf[256];
+    char authority_buf[288];
+    const char *h_str = hostname ? hostname : "";
+    int needs_brackets = (strchr(h_str, ':') != NULL && h_str[0] != '[');
     if (port == 443 || port == 0) {
-        snprintf(authority_buf, sizeof(authority_buf), "%s", hostname ? hostname : "");
+        if (needs_brackets) {
+            snprintf(authority_buf, sizeof(authority_buf), "[%s]", h_str);
+        } else {
+            snprintf(authority_buf, sizeof(authority_buf), "%s", h_str);
+        }
     } else {
-        snprintf(authority_buf, sizeof(authority_buf), "%s:%u", hostname ? hostname : "", port);
+        if (needs_brackets) {
+            snprintf(authority_buf, sizeof(authority_buf), "[%s]:%u", h_str, port);
+        } else {
+            snprintf(authority_buf, sizeof(authority_buf), "%s:%u", h_str, port);
+        }
     }
 
     const char *p = (path_str && path_str[0]) ? path_str : "/dns-query";
     const char *ua = (user_agent && user_agent[0]) ? user_agent : "PolarDNS/1.0";
 
-    uint8_t *pkt_buf = (uint8_t *)malloc(65536);
+    uint8_t *pkt_buf = (uint8_t *)malloc(CLIENT_PKT_BUF_SIZE);
     if (!pkt_buf) {
         nghttp3_conn_del(doh3_ctx.h3);
         ngtcp2_conn_del(doh3_ctx.conn);
         wolfSSL_free(ssl);
-        wolfSSL_CTX_free(ctx);
-        close(fd);
+        if (owns_ctx) wolfSSL_CTX_free(ctx);
+        pdns_close_sock(fd);
         return -1;
     }
 
@@ -1096,7 +1341,7 @@ int polardns_quic_client_doh3(
         }
 
         if (doh3_ctx.done) {
-            if ((doh3_ctx.status_code == 200 || doh3_ctx.status_code == 0) &&
+            if (doh3_ctx.status_code == 200 &&
                 doh3_ctx.resp_len >= 12 && doh3_ctx.resp_len <= resp_buf_cap) {
                 *out_resp_len = doh3_ctx.resp_len;
                 if (out_rtt_ms) {
@@ -1117,7 +1362,9 @@ int polardns_quic_client_doh3(
         now = get_ts_ns();
         uint64_t expiry = ngtcp2_conn_get_expiry(doh3_ctx.conn);
         if (expiry != UINT64_MAX && expiry <= now) {
-            ngtcp2_conn_handle_expiry(doh3_ctx.conn, now);
+            if (ngtcp2_conn_handle_expiry(doh3_ctx.conn, now) != 0) {
+                break;
+            }
             client_doh3_write(fd, &doh3_ctx, &path);
             now = get_ts_ns();
             expiry = ngtcp2_conn_get_expiry(doh3_ctx.conn);
@@ -1135,33 +1382,31 @@ int polardns_quic_client_doh3(
         if (poll_timeout_ms < 1) poll_timeout_ms = 1;
         if (poll_timeout_ms > 100) poll_timeout_ms = 100;
 
-        struct pollfd pfds[2];
-        pfds[0].fd = fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        nfds_t nfds = 1;
-        if (cancel_fd >= 0) {
-            pfds[1].fd = cancel_fd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
-        }
-
-        int poll_res = poll(pfds, nfds, poll_timeout_ms);
-        if (cancel_fd >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+        int poll_cancelled = 0;
+        int poll_readable = 0;
+        int poll_res = pdns_poll_client(fd, cancel_fd, poll_timeout_ms, &poll_cancelled, &poll_readable);
+        if (poll_cancelled || (cancel_flag && *cancel_flag)) {
             result = -2;
             break;
         }
-        if (poll_res > 0 && (pfds[0].revents & POLLIN)) {
+        if (poll_readable) {
+            int fatal_read = 0;
             while (1) {
-                ssize_t nread = recv(fd, pkt_buf, 65536, 0);
+                int nread = pdns_recv(fd, pkt_buf, CLIENT_PKT_BUF_SIZE);
                 if (nread <= 0) break;
                 ngtcp2_pkt_info pi;
                 memset(&pi, 0, sizeof(pi));
                 int read_rc = ngtcp2_conn_read_pkt(doh3_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, get_ts_ns());
-                if (read_rc != 0) break;
+                if (read_rc != 0) {
+                    if (read_rc == NGTCP2_ERR_DROP_CONN || read_rc == NGTCP2_ERR_DRAINING ||
+                        read_rc == NGTCP2_ERR_CLOSING || read_rc == NGTCP2_ERR_CRYPTO) {
+                        fatal_read = 1;
+                    }
+                    break;
+                }
             }
-        } else if (poll_res < 0 && errno != EINTR) {
+            if (fatal_read) break;
+        } else if (poll_res < 0) {
             break;
         }
     }
@@ -1172,8 +1417,8 @@ int polardns_quic_client_doh3(
     nghttp3_conn_del(doh3_ctx.h3);
     ngtcp2_conn_del(doh3_ctx.conn);
     wolfSSL_free(ssl);
-    wolfSSL_CTX_free(ctx);
-    close(fd);
+    if (owns_ctx) wolfSSL_CTX_free(ctx);
+    pdns_close_sock(fd);
 
     return result;
 }
@@ -1248,6 +1493,7 @@ WOLFSSL_CTX *polardns_quic_server_ctx_new(
     void *user_arg,
     CallbackSniRecv sni_cb
 ) {
+    pdns_ensure_wolfssl_init();
     const WOLFSSL_METHOD *meth = wolfTLSv1_3_server_method();
     if (!meth) return NULL;
     WOLFSSL_CTX *ctx = wolfSSL_CTX_new((WOLFSSL_METHOD *)meth);
@@ -1307,13 +1553,17 @@ void polardns_quic_server_set_sni_arg(
 
 typedef struct server_stream {
     int64_t stream_id;
-    uint8_t req_buf[8192];
+    uint8_t req_buf[4100];
     size_t req_len;
+    int is_get;
+    int method_invalid;
+    int req_overflow;
     int dispatched;
 
     uint8_t *resp_buf;
     size_t resp_len;
     size_t resp_off;
+    size_t resp_acked;
     int resp_ready;
 
     struct server_stream *next;
@@ -1339,12 +1589,16 @@ struct server_conn_state {
     int64_t qdec_stream_id;
 
     server_stream_t *streams;
+    size_t num_streams;
     struct server_conn_state *next;
 };
 
 struct polardns_quic_server {
     int fd;
     int is_doh3;
+    struct sockaddr_storage local_sa;
+    socklen_t local_salen;
+    int has_local_sa;
     WOLFSSL_CTX *default_ctx;
     uint64_t idle_timeout_ns;
     polardns_quic_server_query_cb query_cb;
@@ -1355,11 +1609,14 @@ struct polardns_quic_server {
     nghttp3_callbacks h3callbacks;
 
     server_conn_state_t *conns;
+    size_t num_conns;
+    size_t max_conns;
 };
 
 static int server_get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
                                            uint8_t *token, size_t cidlen, void *user_data) {
     (void)conn;
+    if (cidlen > NGTCP2_MAX_CIDLEN) return NGTCP2_ERR_CALLBACK_FAILURE;
     if (wolfSSL_RAND_bytes(cid->data, (int)cidlen) != 1) return NGTCP2_ERR_CALLBACK_FAILURE;
     cid->datalen = cidlen;
     if (token) {
@@ -1369,6 +1626,22 @@ static int server_get_new_connection_id_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
         server_conn_state_t *cs = (server_conn_state_t *)user_data;
         if (cs->num_scids < SERVER_MAX_SCIDS) {
             cs->scids[cs->num_scids++] = *cid;
+        }
+    }
+    return 0;
+}
+
+static int server_remove_connection_id_cb(ngtcp2_conn *conn, const ngtcp2_cid *cid,
+                                          void *user_data) {
+    (void)conn;
+    if (!cid || !user_data) return 0;
+    server_conn_state_t *cs = (server_conn_state_t *)user_data;
+    for (size_t i = 0; i < cs->num_scids; i++) {
+        if (cs->scids[i].datalen == cid->datalen &&
+            memcmp(cs->scids[i].data, cid->data, cid->datalen) == 0) {
+            cs->scids[i] = cs->scids[cs->num_scids - 1];
+            cs->num_scids--;
+            break;
         }
     }
     return 0;
@@ -1386,11 +1659,13 @@ static server_stream_t *server_find_stream(server_conn_state_t *cs, int64_t stre
 static server_stream_t *server_find_or_create_stream(server_conn_state_t *cs, int64_t stream_id) {
     server_stream_t *st = server_find_stream(cs, stream_id);
     if (st) return st;
+    if (cs->num_streams >= SERVER_MAX_STREAMS_PER_CONN) return NULL;
     st = (server_stream_t *)calloc(1, sizeof(server_stream_t));
     if (!st) return NULL;
     st->stream_id = stream_id;
     st->next = cs->streams;
     cs->streams = st;
+    cs->num_streams++;
     return st;
 }
 
@@ -1405,6 +1680,7 @@ static void server_remove_stream(server_conn_state_t *cs, int64_t stream_id) {
             }
             if (st->resp_buf) free(st->resp_buf);
             free(st);
+            if (cs->num_streams > 0) cs->num_streams--;
             return;
         }
         pst = &st->next;
@@ -1447,17 +1723,22 @@ static void server_free_conn(server_conn_state_t *cs) {
 
 static void server_init_path(
     ngtcp2_path *path,
-    int fd,
+    const polardns_quic_server_t *server,
     const struct sockaddr *remote_addr,
     socklen_t remote_addrlen,
     struct sockaddr_storage *local_sa
 ) {
     socklen_t local_salen = sizeof(*local_sa);
-    memset(local_sa, 0, sizeof(*local_sa));
-    if (getsockname(fd, (struct sockaddr *)local_sa, &local_salen) != 0) {
+    if (server && server->has_local_sa) {
+        memcpy(local_sa, &server->local_sa, (size_t)server->local_salen);
+        local_salen = server->local_salen;
+    } else {
         memset(local_sa, 0, sizeof(*local_sa));
-        local_sa->ss_family = remote_addr->sa_family;
-        local_salen = remote_addrlen;
+        if (!server || pdns_getsockname(server->fd, (struct sockaddr *)local_sa, &local_salen) != 0) {
+            memset(local_sa, 0, sizeof(*local_sa));
+            local_sa->ss_family = remote_addr->sa_family;
+            local_salen = remote_addrlen;
+        }
     }
 
     path->local.addr = (struct sockaddr *)local_sa;
@@ -1484,7 +1765,7 @@ static int server_recv_stream_data(
 
     if (server->is_doh3) {
         if (cs->h3conn) {
-            int fin = (flags & NGTCP2_WRITE_STREAM_FLAG_FIN) ? 1 : 0;
+            int fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) ? 1 : 0;
             nghttp3_ssize nconsumed = nghttp3_conn_read_stream(cs->h3conn, stream_id, data, datalen, fin);
             if (nconsumed < 0) {
                 return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -1499,17 +1780,26 @@ static int server_recv_stream_data(
     if (!st) return 0;
 
     if (datalen > 0) {
-        if (st->req_len + datalen <= sizeof(st->req_buf)) {
+        if (!st->req_overflow && st->req_len + datalen <= sizeof(st->req_buf)) {
             memcpy(st->req_buf + st->req_len, data, datalen);
             st->req_len += datalen;
+        } else {
+            st->req_overflow = 1;
+            st->dispatched = 1;
+            ngtcp2_conn_shutdown_stream_read(conn, 0, stream_id, 0x01);
         }
         ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
         ngtcp2_conn_extend_max_offset(conn, datalen);
     }
 
-    if (!st->dispatched && st->req_len >= 2) {
+    if (!st->dispatched && !st->req_overflow && st->req_len >= 2) {
         uint16_t qlen = ((uint16_t)st->req_buf[0] << 8) | st->req_buf[1];
-        if (qlen >= 12 && st->req_len >= (size_t)(2 + qlen)) {
+        if (qlen < 12 || qlen > sizeof(st->req_buf) - 2) {
+            st->req_overflow = 1;
+            st->dispatched = 1;
+            ngtcp2_conn_shutdown_stream_read(conn, 0, stream_id, 0x01);
+            ngtcp2_conn_shutdown_stream_write(conn, 0, stream_id, 0x01);
+        } else if (st->req_len >= (size_t)(2 + qlen)) {
             st->dispatched = 1;
             server->query_cb(
                 cs->id,
@@ -1528,10 +1818,23 @@ static int server_recv_stream_data(
 static int server_acked_stream_data_offset(
     ngtcp2_conn *conn, int64_t stream_id, uint64_t offset,
     uint64_t datalen, void *user_data, void *stream_user_data) {
-    (void)conn; (void)offset; (void)stream_user_data;
+    (void)conn; (void)stream_user_data;
     server_conn_state_t *cs = (server_conn_state_t *)user_data;
     if (cs->server->is_doh3 && cs->h3conn) {
         nghttp3_conn_add_ack_offset(cs->h3conn, stream_id, (size_t)datalen);
+    } else if (!cs->server->is_doh3) {
+        server_stream_t *st = server_find_stream(cs, stream_id);
+        if (st && st->resp_buf) {
+            uint64_t ack_end = offset + datalen;
+            if (ack_end > st->resp_acked) {
+                st->resp_acked = (size_t)ack_end;
+            }
+            if (st->resp_off >= st->resp_len && st->resp_acked >= st->resp_len) {
+                free(st->resp_buf);
+                st->resp_buf = NULL;
+                st->resp_ready = 0;
+            }
+        }
     }
     return 0;
 }
@@ -1569,6 +1872,73 @@ static int server_handshake_completed(ngtcp2_conn *conn, void *user_data) {
     return 0;
 }
 
+static int pdns_b64url_val(uint8_t ch) {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '-' || ch == '+') return 62;
+    if (ch == '_' || ch == '/') return 63;
+    return -1;
+}
+
+static size_t pdns_b64url_decode(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap) {
+    while (srclen > 0 && src[srclen - 1] == '=') srclen--;
+    if (srclen == 0 || (srclen % 4) == 1) return 0;
+    size_t out = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < srclen; i++) {
+        uint8_t ch = src[i];
+        if (ch == '=') break;
+        int v = pdns_b64url_val(ch);
+        if (v < 0) return 0;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out >= dstcap) return 0;
+            dst[out++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    return out;
+}
+
+static int server_h3_recv_header(
+    nghttp3_conn *conn, int64_t stream_id,
+    int32_t token, nghttp3_rcbuf *name, nghttp3_rcbuf *value,
+    uint8_t flags, void *user_data, void *stream_user_data) {
+    (void)conn; (void)name; (void)flags; (void)stream_user_data;
+    server_conn_state_t *cs = (server_conn_state_t *)user_data;
+    server_stream_t *st = server_find_or_create_stream(cs, stream_id);
+    if (!st) return 0;
+    nghttp3_vec v = nghttp3_rcbuf_get_buf(value);
+    if (token == NGHTTP3_QPACK_TOKEN__METHOD) {
+        if (v.len == 3 && memcmp(v.base, "GET", 3) == 0) {
+            st->is_get = 1;
+        } else if (!(v.len == 4 && memcmp(v.base, "POST", 4) == 0)) {
+            st->method_invalid = 1;
+        }
+    } else if (token == NGHTTP3_QPACK_TOKEN__PATH && v.len > 0) {
+        /* Look for ?dns= or &dns= query parameter for RFC 8484 DoH GET */
+        for (size_t i = 0; i + 5 <= v.len; i++) {
+            if ((v.base[i] == '?' || v.base[i] == '&') &&
+                memcmp(v.base + i + 1, "dns=", 4) == 0) {
+                size_t start = i + 5;
+                size_t end = start;
+                while (end < v.len && v.base[end] != '&') end++;
+                if (end > start && st->req_len == 0) {
+                    size_t decoded = pdns_b64url_decode(v.base + start, end - start, st->req_buf, sizeof(st->req_buf));
+                    if (decoded >= 12) {
+                        st->req_len = decoded;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 static int server_h3_recv_data(
     nghttp3_conn *conn, int64_t stream_id,
     const uint8_t *data, size_t datalen,
@@ -1576,14 +1946,14 @@ static int server_h3_recv_data(
     (void)conn; (void)stream_user_data;
     server_conn_state_t *cs = (server_conn_state_t *)user_data;
     server_stream_t *st = server_find_or_create_stream(cs, stream_id);
-    if (!st) return 0;
+    if (!st || st->is_get) return 0;
     if (datalen > 0) {
-        if (st->req_len + datalen <= sizeof(st->req_buf)) {
+        if (!st->req_overflow && st->req_len + datalen <= sizeof(st->req_buf)) {
             memcpy(st->req_buf + st->req_len, data, datalen);
             st->req_len += datalen;
+        } else {
+            st->req_overflow = 1;
         }
-        ngtcp2_conn_extend_max_stream_offset(cs->conn, stream_id, datalen);
-        ngtcp2_conn_extend_max_offset(cs->conn, datalen);
     }
     return 0;
 }
@@ -1623,7 +1993,7 @@ static int server_h3_end_stream(
     server_conn_state_t *cs = (server_conn_state_t *)user_data;
     server_stream_t *st = server_find_or_create_stream(cs, stream_id);
     if (!st || st->dispatched) return 0;
-    if (st->req_len >= 12) {
+    if (!st->method_invalid && !st->req_overflow && st->req_len >= 12) {
         st->dispatched = 1;
         cs->server->query_cb(
             cs->id,
@@ -1634,6 +2004,21 @@ static int server_h3_end_stream(
             cs->peer_addrlen,
             cs->server->user_data
         );
+    } else {
+        st->dispatched = 1;
+        const char *st_str = st->method_invalid ? "405" : (st->req_overflow ? "413" : "400");
+        nghttp3_nv nva[2];
+        nva[0].name = (uint8_t *)":status";
+        nva[0].namelen = 7;
+        nva[0].value = (uint8_t *)st_str;
+        nva[0].valuelen = 3;
+        nva[0].flags = NGHTTP3_NV_FLAG_NONE;
+        nva[1].name = (uint8_t *)"content-length";
+        nva[1].namelen = 14;
+        nva[1].value = (uint8_t *)"0";
+        nva[1].valuelen = 1;
+        nva[1].flags = NGHTTP3_NV_FLAG_NONE;
+        (void)nghttp3_conn_submit_response(conn, stream_id, nva, 2, NULL);
     }
     return 0;
 }
@@ -1649,13 +2034,20 @@ static nghttp3_ssize server_h3_read_data(
         server_conn_state_t *cs = (server_conn_state_t *)user_data;
         st = server_find_stream(cs, stream_id);
     }
-    if (!st || !st->resp_ready || !st->resp_buf) return 0;
+    if (!st || !st->resp_ready || !st->resp_buf) {
+        *pflags = NGHTTP3_DATA_FLAG_EOF;
+        return 0;
+    }
     size_t rem = st->resp_len - st->resp_off;
+    if (rem == 0) {
+        *pflags = NGHTTP3_DATA_FLAG_EOF;
+        return 0;
+    }
     vec[0].base = st->resp_buf + st->resp_off;
     vec[0].len = rem;
     st->resp_off += rem;
     *pflags = NGHTTP3_DATA_FLAG_EOF;
-    return (nghttp3_ssize)rem;
+    return 1;
 }
 
 static void server_conn_write(polardns_quic_server_t *server, server_conn_state_t *cs) {
@@ -1663,7 +2055,7 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
     uint8_t pkt[1452];
     struct sockaddr_storage local_sa;
     ngtcp2_path path;
-    server_init_path(&path, server->fd, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen, &local_sa);
+    server_init_path(&path, server, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen, &local_sa);
 
     if (server->is_doh3 && !cs->streams_opened && (cs->handshake_done || ngtcp2_conn_get_handshake_completed(cs->conn))) {
         server_setup_h3_streams(cs);
@@ -1675,7 +2067,7 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
             int fin = 0;
             nghttp3_vec svec[16];
             nghttp3_ssize sveccnt = nghttp3_conn_writev_stream(cs->h3conn, &stream_id, &fin, svec, 16);
-            if (sveccnt <= 0) break;
+            if (sveccnt < 0 || stream_id == -1 || (sveccnt == 0 && !fin)) break;
 
             ngtcp2_vec tvec[16];
             for (int i = 0; i < (int)sveccnt; i++) {
@@ -1689,15 +2081,15 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
             ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
                 cs->conn, &path, &pi, pkt, sizeof(pkt), &pdatalen,
                 flags, stream_id, tvec, (size_t)sveccnt, ts);
-            if (pdatalen > 0) {
-                nghttp3_conn_add_write_offset(cs->h3conn, stream_id, (size_t)pdatalen);
+            if (pdatalen > 0 || (sveccnt == 0 && fin && nwrite > 0)) {
+                nghttp3_conn_add_write_offset(cs->h3conn, stream_id, (size_t)(pdatalen > 0 ? pdatalen : 0));
             }
             if (nwrite > 0) {
-                (void)sendto(server->fd, pkt, (size_t)nwrite, 0, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
+                (void)pdns_sendto(server->fd, pkt, (size_t)nwrite, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
             } else if (nwrite < 0) {
                 break;
             }
-            if (pdatalen == 0 && nwrite <= 0) break;
+            if (pdatalen == 0 && !(sveccnt == 0 && fin && nwrite > 0)) break;
         }
     } else if (!server->is_doh3) {
         server_stream_t *st = cs->streams;
@@ -1717,11 +2109,15 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
                     st->resp_off += (size_t)pdatalen;
                 }
                 if (nwrite > 0) {
-                    (void)sendto(server->fd, pkt, (size_t)nwrite, 0, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
+                    (void)pdns_sendto(server->fd, pkt, (size_t)nwrite, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
                 } else if (nwrite < 0) {
                     break;
                 }
                 if (pdatalen == 0 && nwrite <= 0) break;
+            }
+            if (st->resp_ready && st->resp_buf && st->resp_off >= st->resp_len) {
+                /* Keep st->resp_buf alive until server_acked_stream_data_offset or stream close for ngtcp2 retransmissions. */
+                st->resp_ready = 0;
             }
             st = st->next;
         }
@@ -1732,7 +2128,7 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
         uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(cs->conn, &path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
-        (void)sendto(server->fd, pkt, (size_t)nwrite, 0, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
+        (void)pdns_sendto(server->fd, pkt, (size_t)nwrite, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
     }
 }
 
@@ -1742,16 +2138,36 @@ static server_conn_state_t *server_create_conn(
     const struct sockaddr *peer_addr,
     socklen_t peer_addrlen
 ) {
+    if (!peer_addr || peer_addrlen == 0 || (size_t)peer_addrlen > sizeof(struct sockaddr_storage)) {
+        return NULL;
+    }
+    if (server->max_conns > 0 && server->num_conns >= server->max_conns && server->conns) {
+        server_conn_state_t **oldest_pp = &server->conns;
+        server_conn_state_t **cur_pp = &server->conns;
+        while (*cur_pp) {
+            if ((*cur_pp)->last_activity_ts < (*oldest_pp)->last_activity_ts) {
+                oldest_pp = cur_pp;
+            }
+            cur_pp = &(*cur_pp)->next;
+        }
+        server_conn_state_t *victim = *oldest_pp;
+        *oldest_pp = victim->next;
+        server_free_conn(victim);
+        if (server->num_conns > 0) server->num_conns--;
+    }
     server_conn_state_t *cs = (server_conn_state_t *)calloc(1, sizeof(server_conn_state_t));
     if (!cs) return NULL;
     cs->id = ++server->next_conn_id;
     cs->server = server;
-    memcpy(&cs->peer_addr, peer_addr, peer_addrlen);
+    memcpy(&cs->peer_addr, peer_addr, (size_t)peer_addrlen);
     cs->peer_addrlen = peer_addrlen;
     cs->odcid = hd->dcid;
 
     cs->scids[0].datalen = 8;
-    wolfSSL_RAND_bytes(cs->scids[0].data, 8);
+    if (wolfSSL_RAND_bytes(cs->scids[0].data, 8) != 1) {
+        free(cs);
+        return NULL;
+    }
     cs->num_scids = 1;
 
     cs->ssl = wolfSSL_new(server->default_ctx);
@@ -1782,7 +2198,7 @@ static server_conn_state_t *server_create_conn(
 
     struct sockaddr_storage local_sa;
     ngtcp2_path path;
-    server_init_path(&path, server->fd, peer_addr, peer_addrlen, &local_sa);
+    server_init_path(&path, server, peer_addr, peer_addrlen, &local_sa);
 
     int rv = polardns_ngtcp2_server_new(
         &cs->conn,
@@ -1817,6 +2233,7 @@ static server_conn_state_t *server_create_conn(
     cs->last_activity_ts = get_ts_ns();
     cs->next = server->conns;
     server->conns = cs;
+    server->num_conns++;
     return cs;
 }
 
@@ -1828,10 +2245,15 @@ polardns_quic_server_t *polardns_quic_server_new(
     polardns_quic_server_query_cb query_cb,
     void *user_data
 ) {
+    if (fd < 0 || !default_ctx || !query_cb) return NULL;
     polardns_quic_server_t *s = (polardns_quic_server_t *)calloc(1, sizeof(polardns_quic_server_t));
     if (!s) return NULL;
     s->fd = fd;
     s->is_doh3 = is_doh3;
+    s->local_salen = sizeof(s->local_sa);
+    if (pdns_getsockname(fd, (struct sockaddr *)&s->local_sa, &s->local_salen) == 0 && s->local_salen > 0) {
+        s->has_local_sa = 1;
+    }
     s->default_ctx = default_ctx;
     s->idle_timeout_ns = (uint64_t)idle_timeout_ms * 1000000ULL;
     if (s->idle_timeout_ns == 0) s->idle_timeout_ns = 30000000000ULL;
@@ -1847,8 +2269,11 @@ polardns_quic_server_t *polardns_quic_server_new(
         server_handshake_completed
     );
 
+    s->max_conns = SERVER_DEFAULT_MAX_CONNS;
+
     if (is_doh3) {
         memset(&s->h3callbacks, 0, sizeof(s->h3callbacks));
+        s->h3callbacks.recv_header = server_h3_recv_header;
         s->h3callbacks.recv_data = server_h3_recv_data;
         s->h3callbacks.deferred_consume = server_h3_deferred_consume;
         s->h3callbacks.stop_sending = server_h3_stop_sending;
@@ -1878,7 +2303,7 @@ int polardns_quic_server_process_datagram(
     const struct sockaddr *peer_addr,
     socklen_t peer_addrlen
 ) {
-    if (!server || !data || datalen == 0 || !peer_addr) return -1;
+    if (!server || !data || datalen == 0 || !peer_addr || peer_addrlen == 0 || (size_t)peer_addrlen > sizeof(struct sockaddr_storage)) return -1;
 
     ngtcp2_version_cid vc;
     memset(&vc, 0, sizeof(vc));
@@ -1926,7 +2351,7 @@ int polardns_quic_server_process_datagram(
 
     struct sockaddr_storage local_sa;
     ngtcp2_path path;
-    server_init_path(&path, server->fd, peer_addr, peer_addrlen, &local_sa);
+    server_init_path(&path, server, peer_addr, peer_addrlen, &local_sa);
 
     ngtcp2_pkt_info pi;
     memset(&pi, 0, sizeof(pi));
@@ -1935,6 +2360,19 @@ int polardns_quic_server_process_datagram(
     int read_rc = ngtcp2_conn_read_pkt(matched->conn, &path, &pi, data, datalen, now);
     matched->last_activity_ts = now;
 
+    if (read_rc == NGTCP2_ERR_DROP_CONN) {
+        server_conn_state_t **pcs = &server->conns;
+        while (*pcs) {
+            if (*pcs == matched) {
+                *pcs = matched->next;
+                server_free_conn(matched);
+                if (server->num_conns > 0) server->num_conns--;
+                break;
+            }
+            pcs = &(*pcs)->next;
+        }
+        return read_rc;
+    }
     if (read_rc != 0 && read_rc != NGTCP2_ERR_DRAINING) {
         if (!ngtcp2_conn_in_closing_period(matched->conn) &&
             !ngtcp2_conn_in_draining_period(matched->conn)) {
@@ -1946,7 +2384,7 @@ int polardns_quic_server_process_datagram(
             ngtcp2_ssize nwrite = ngtcp2_conn_write_connection_close(
                 matched->conn, &path, &cpi, close_pkt, sizeof(close_pkt), &ccerr, now);
             if (nwrite > 0) {
-                (void)sendto(server->fd, close_pkt, (size_t)nwrite, 0,
+                (void)pdns_sendto(server->fd, close_pkt, (size_t)nwrite,
                              (struct sockaddr *)&matched->peer_addr, matched->peer_addrlen);
             }
         }
@@ -1963,9 +2401,10 @@ int polardns_quic_server_send_response(
     const uint8_t *resp,
     size_t resp_len
 ) {
-    if (!server || !resp || resp_len == 0) return -1;
+    if (!server || !resp || resp_len == 0 || resp_len > 65535) return -1;
     server_conn_state_t *cs = server_find_conn_by_id(server, conn_id);
-    if (!cs) return -1;
+    if (!cs || !cs->conn) return -1;
+    if (ngtcp2_conn_in_closing_period(cs->conn) || ngtcp2_conn_in_draining_period(cs->conn)) return -1;
     server_stream_t *st = server_find_or_create_stream(cs, stream_id);
     if (!st) return -1;
 
@@ -2010,6 +2449,10 @@ int polardns_quic_server_send_response(
         nghttp3_conn_set_stream_user_data(cs->h3conn, stream_id, st);
         int rv = nghttp3_conn_submit_response(cs->h3conn, stream_id, nva, 3, &dr);
         if (rv != 0) {
+            free(st->resp_buf);
+            st->resp_buf = NULL;
+            st->resp_len = 0;
+            st->resp_ready = 0;
             return -1;
         }
     } else {
@@ -2020,6 +2463,7 @@ int polardns_quic_server_send_response(
         memcpy(st->resp_buf + 2, resp, resp_len);
         st->resp_len = 2 + resp_len;
         st->resp_off = 0;
+        st->resp_acked = 0;
         st->resp_ready = 1;
     }
 
@@ -2043,12 +2487,14 @@ int polardns_quic_server_drive(
     while (*pcs) {
         server_conn_state_t *cs = *pcs;
 
-        if (now >= cs->last_activity_ts && (now - cs->last_activity_ts >= server->idle_timeout_ns)) {
+        uint64_t elapsed = (now >= cs->last_activity_ts) ? (now - cs->last_activity_ts) : 0;
+        if (elapsed >= server->idle_timeout_ns) {
             *pcs = cs->next;
             server_free_conn(cs);
+            if (server->num_conns > 0) server->num_conns--;
             continue;
         } else {
-            uint64_t idle_rem = server->idle_timeout_ns - (now - cs->last_activity_ts);
+            uint64_t idle_rem = server->idle_timeout_ns - elapsed;
             if (idle_rem < min_timeout_ns) {
                 min_timeout_ns = idle_rem;
             }
@@ -2060,6 +2506,7 @@ int polardns_quic_server_drive(
             if (expiry <= now) {
                 *pcs = cs->next;
                 server_free_conn(cs);
+                if (server->num_conns > 0) server->num_conns--;
                 continue;
             } else if (expiry != UINT64_MAX) {
                 uint64_t diff = expiry - now;
@@ -2075,7 +2522,12 @@ int polardns_quic_server_drive(
         uint64_t expiry = ngtcp2_conn_get_expiry(cs->conn);
         if (expiry != UINT64_MAX) {
             if (expiry <= now) {
-                ngtcp2_conn_handle_expiry(cs->conn, now);
+                if (ngtcp2_conn_handle_expiry(cs->conn, now) != 0) {
+                    *pcs = cs->next;
+                    server_free_conn(cs);
+                    if (server->num_conns > 0) server->num_conns--;
+                    continue;
+                }
                 server_conn_write(server, cs);
                 now = get_ts_ns();
                 expiry = ngtcp2_conn_get_expiry(cs->conn);
@@ -2096,4 +2548,12 @@ int polardns_quic_server_drive(
     if (t_ms > 1000) t_ms = 1000;
     if (out_timeout_ms) *out_timeout_ms = t_ms;
     return 0;
+}
+
+void polardns_quic_server_set_max_conns(
+    polardns_quic_server_t *server,
+    size_t max_conns
+) {
+    if (!server) return;
+    server->max_conns = (max_conns > 0) ? max_conns : SERVER_DEFAULT_MAX_CONNS;
 }

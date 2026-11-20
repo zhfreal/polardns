@@ -1,4 +1,4 @@
-//! C bindings for wolfSSL, ngtcp2, and nghttp3 when build_options.crypto_backend == .wolfssl.
+//! C bindings for wolfSSL, ngtcp2, and nghttp3.
 
 const std = @import("std");
 const os_compat = @import("os_compat.zig");
@@ -235,6 +235,7 @@ pub extern "c" fn wolfSSL_Cleanup() void;
 pub extern "c" fn wolfTLSv1_3_client_method() ?*const WOLFSSL_METHOD;
 pub extern "c" fn wolfTLSv1_3_server_method() ?*const WOLFSSL_METHOD;
 pub extern "c" fn wolfSSL_CTX_new(meth: ?*const WOLFSSL_METHOD) ?*WOLFSSL_CTX;
+pub extern "c" fn wolfSSL_CTX_up_ref(ctx: *WOLFSSL_CTX) c_int;
 pub extern "c" fn wolfSSL_CTX_free(ctx: *WOLFSSL_CTX) void;
 pub extern "c" fn wolfSSL_new(ctx: *WOLFSSL_CTX) ?*WOLFSSL;
 pub extern "c" fn wolfSSL_free(ssl: *WOLFSSL) void;
@@ -385,25 +386,36 @@ pub extern "c" fn nghttp3_conn_submit_response(
 pub extern "c" fn nghttp3_conn_close_stream(conn: *nghttp3_conn, stream_id: i64, app_error_code: u64) c_int;
 pub extern "c" fn nghttp3_strerror(liberr: c_int) [*:0]const u8;
 
-pub const CallbackSniRecv = ?*const fn (ssl: ?*WOLFSSL, ret: *c_int, exArg: ?*anyopaque) callconv(.c) c_int;
+pub const CallbackSniRecv = ?*const fn (ssl: ?*WOLFSSL, ret: ?*c_int, exArg: ?*anyopaque) callconv(.c) c_int;
+
+pub extern "c" fn polardns_quic_client_ctx_new(
+    is_doh3: c_int,
+    insecure_skip_verify: c_int,
+    ca_certs: ?[*:0]const u8,
+) ?*WOLFSSL_CTX;
+
+pub extern "c" fn polardns_quic_client_ctx_free(ctx: ?*WOLFSSL_CTX) void;
 
 pub extern "c" fn polardns_quic_client_doq(
+    shared_ctx: ?*WOLFSSL_CTX,
     remote_addr: *const posix.sockaddr,
     remote_addrlen: posix.socklen_t,
     hostname: ?[*:0]const u8,
     insecure_skip_verify: c_int,
+    ca_certs: ?[*:0]const u8,
     query: [*]const u8,
     query_len: usize,
     resp_buf: [*]u8,
     resp_buf_cap: usize,
     out_resp_len: *usize,
     timeout_ms: u64,
-    cancel_flag: ?*const volatile c_int,
+    cancel_flag: ?*const volatile u8,
     cancel_fd: c_int,
     out_rtt_ms: ?*u32,
 ) c_int;
 
 pub extern "c" fn polardns_quic_client_doh3(
+    shared_ctx: ?*WOLFSSL_CTX,
     remote_addr: *const posix.sockaddr,
     remote_addrlen: posix.socklen_t,
     hostname: ?[*:0]const u8,
@@ -411,13 +423,14 @@ pub extern "c" fn polardns_quic_client_doh3(
     path: ?[*:0]const u8,
     user_agent: ?[*:0]const u8,
     insecure_skip_verify: c_int,
+    ca_certs: ?[*:0]const u8,
     query: [*]const u8,
     query_len: usize,
     resp_buf: [*]u8,
     resp_buf_cap: usize,
     out_resp_len: *usize,
     timeout_ms: u64,
-    cancel_flag: ?*const volatile c_int,
+    cancel_flag: ?*const volatile u8,
     cancel_fd: c_int,
     out_rtt_ms: ?*u32,
 ) c_int;
@@ -482,6 +495,11 @@ pub extern "c" fn polardns_quic_server_drive(
     server: *polardns_quic_server_t,
     out_timeout_ms: *c_int,
 ) c_int;
+
+pub extern "c" fn polardns_quic_server_set_max_conns(
+    server: *polardns_quic_server_t,
+    max_conns: usize,
+) void;
 
 pub extern "c" fn wolfSSL_get_servername(ssl: *WOLFSSL, @"type": u8) ?[*:0]const u8;
 pub extern "c" fn wolfSSL_set_SSL_CTX(ssl: *WOLFSSL, ctx: *WOLFSSL_CTX) ?*WOLFSSL_CTX;

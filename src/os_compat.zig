@@ -423,7 +423,7 @@ pub fn toWinSocket(fd: i32) usize {
     return winSocketFromFd(fd);
 }
 
-/// Returns the native OS socket descriptor suitable for OpenSSL `SSL_set_fd`.
+/// Returns the native OS socket descriptor suitable for `SSL_set_fd`.
 /// On Windows, maps synthetic Winsock FDs back to the underlying Winsock SOCKET handle.
 pub fn nativeSocketForSsl(fd: posix.system.fd_t) c_int {
     if (is_windows) {
@@ -489,17 +489,23 @@ pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnm
     var buf = try allocator.alloc(u8, buf_len);
     defer allocator.free(buf);
 
+    var ok = false;
     var attempt: usize = 0;
     while (attempt < 4) : (attempt += 1) {
         const rc = WinC.GetAdaptersAddresses(0, flags, null, buf.ptr, &buf_len);
-        if (rc == 0) break;
+        if (rc == 0) {
+            ok = true;
+            break;
+        }
         if (rc == 111 and buf_len > buf.len and buf_len <= 16 * 1024 * 1024) { // ERROR_BUFFER_OVERFLOW
+            const new_buf = try allocator.alloc(u8, buf_len);
             allocator.free(buf);
-            buf = try allocator.alloc(u8, buf_len);
+            buf = new_buf;
             continue;
         }
         return error.Unexpected;
     }
+    if (!ok) return error.Unexpected;
 
     var cur_opt: ?*const WinC.IP_ADAPTER_ADDRESSES_LH = @ptrCast(@alignCast(buf.ptr));
     if (buf_len < @sizeOf(WinC.IP_ADAPTER_ADDRESSES_LH)) cur_opt = null;

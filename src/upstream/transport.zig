@@ -2359,7 +2359,7 @@ const SingleDohPool = struct {
 };
 
 /// Thread-safe client pool for DNS-over-HTTPS (DoH, RFC 8484) supporting HTTP/1.1, HTTP/2,
-/// isolated OpenSSL TLS verification, SO_MARK, bootstrap IPs, and HTTP CONNECT / SOCKS5 proxies.
+/// isolated TLS verification, SO_MARK, bootstrap IPs, and HTTP CONNECT / SOCKS5 proxies.
 pub const DohClientPool = struct {
     pub const HostResolverFn = *const fn (ctx: ?*anyopaque, host: []const u8, port: u16, bootstrap: ?[]const u8, timeout_ms: u64) ?net.IpAddress;
 
@@ -2617,8 +2617,17 @@ pub const DohClientPool = struct {
             "sys";
 
         self.lock.lock();
-        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+        if (self.closing) {
             self.lock.unlock();
+            return error.PoolClosing;
+        }
+        if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            const up_rc = tls.c.SSL_CTX_up_ref(existing);
+            self.lock.unlock();
+            if (up_rc <= 0) {
+                tls.c.ERR_clear_error();
+                return error.SslInitFailed;
+            }
             return existing;
         }
         self.lock.unlock();
@@ -2633,11 +2642,23 @@ pub const DohClientPool = struct {
 
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.closing) {
+            return error.PoolClosing;
+        }
         if (self.ssl_ctxs.get(ctx_key)) |existing| {
+            if (tls.c.SSL_CTX_up_ref(existing) <= 0) {
+                tls.c.ERR_clear_error();
+                return error.SslInitFailed;
+            }
             tls.c.SSL_CTX_free(new_ctx);
             self.allocator.free(key_dupe);
             return existing;
         }
+        if (tls.c.SSL_CTX_up_ref(new_ctx) <= 0) {
+            tls.c.ERR_clear_error();
+            return error.SslInitFailed;
+        }
+        errdefer tls.c.SSL_CTX_free(new_ctx);
         try self.ssl_ctxs.put(self.allocator, key_dupe, new_ctx);
         return new_ctx;
     }
@@ -2701,6 +2722,7 @@ pub const DohClientPool = struct {
         self.lock.lock();
         defer self.lock.unlock();
 
+        if (self.closing) return error.PoolClosing;
         if (self.pools.get(key)) |p| return p;
         const key_dupe = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_dupe);
@@ -2767,6 +2789,7 @@ pub const DohClientPool = struct {
         const pool_opt = blk: {
             self.lock.lock();
             defer self.lock.unlock();
+            if (self.closing) break :blk null;
             break :blk self.pools.get(key);
         };
         if (pool_opt) |p| {
@@ -2808,6 +2831,10 @@ pub const DohClientPool = struct {
     fn getCachedSession(self: *DohClientPool, key: []const u8) ?*tls.c.SSL_SESSION {
         if (!build_options.enable_tls) return null;
         self.lock.lock();
+        if (self.closing) {
+            self.lock.unlock();
+            return null;
+        }
         const p = self.pools.get(key) orelse {
             self.lock.unlock();
             return null;
@@ -2816,13 +2843,27 @@ pub const DohClientPool = struct {
 
         p.lock.lock();
         defer p.lock.unlock();
-        return p.cached_session;
+        if (p.cached_session) |sess| {
+            if (tls.c.SSL_SESSION_up_ref(sess) == 1) {
+                return sess;
+            }
+        }
+        return null;
     }
 
     fn cacheSession(self: *DohClientPool, key: []const u8, ssl: *tls.c.SSL) void {
         if (!build_options.enable_tls) return;
         const sess = tls.c.SSL_get1_session(ssl) orelse return;
+        if (tls.c.SSL_SESSION_is_resumable(sess) != 1) {
+            tls.c.SSL_SESSION_free(sess);
+            return;
+        }
         self.lock.lock();
+        if (self.closing) {
+            self.lock.unlock();
+            tls.c.SSL_SESSION_free(sess);
+            return;
+        }
         const p = self.pools.get(key) orelse {
             self.lock.unlock();
             tls.c.SSL_SESSION_free(sess);
@@ -2886,6 +2927,7 @@ pub const DohClientPool = struct {
         var is_h2 = false;
         if (url.is_https and build_options.enable_tls) {
             const ctx = try self.getOrCreateSslCtx(opts.cert_verify, opts.ca_certs);
+            defer tls.c.SSL_CTX_free(ctx);
             const ssl = tls.c.SSL_new(ctx) orelse return null;
             var ssl_handed_off = false;
             defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
@@ -2896,6 +2938,7 @@ pub const DohClientPool = struct {
             if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) return null;
 
             if (self.getCachedSession(key)) |cached| {
+                defer tls.c.SSL_SESSION_free(cached);
                 _ = tls.c.SSL_set_session(ssl, cached);
             }
 

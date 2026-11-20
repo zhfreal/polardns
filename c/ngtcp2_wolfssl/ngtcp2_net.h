@@ -52,6 +52,10 @@
 #  include <sys/endian.h>
 #endif /* defined(HAVE_SYS_ENDIAN_H) */
 
+#ifdef WIN32
+#  include <stdlib.h>
+#endif /* defined(WIN32) */
+
 #ifdef __APPLE__
 #  include <libkern/OSByteOrder.h>
 #endif /* defined(__APPLE__) */

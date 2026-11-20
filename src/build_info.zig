@@ -24,6 +24,7 @@ pub const enable_yaml: bool = build_options.enable_yaml;
 pub const enable_regex: bool = if (@hasDecl(build_options, "enable_regex")) build_options.enable_regex else true;
 pub const enable_aho_corasick: bool = if (@hasDecl(build_options, "enable_aho_corasick")) build_options.enable_aho_corasick else true;
 pub const lean: bool = build_options.lean;
+pub const is_wolfssl: bool = if (@hasDecl(build_options, "is_wolfssl")) build_options.is_wolfssl else true;
 
 pub fn main() void {
     std.debug.print("PolarDNS {s}\n", .{VERSION});
@@ -50,4 +51,5 @@ test "build_info" {
     _ = enable_regex;
     _ = enable_aho_corasick;
     _ = lean;
+    _ = is_wolfssl;
 }

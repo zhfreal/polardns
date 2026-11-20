@@ -843,12 +843,14 @@ pub const UpstreamPoolManager = struct {
                     @memcpy(state.inline_targets[0..t_slice.len], t_slice);
                     state.targets_copy = state.inline_targets[0..t_slice.len];
                 }
+                errdefer if (state.heap_targets) allocator.free(state.targets_copy);
 
                 if (state.heap_results) {
                     state.results = try allocator.alloc(WorkerResult, worker_count);
                 } else {
                     state.results = state.inline_results[0..worker_count];
                 }
+                errdefer if (state.heap_results) allocator.free(state.results);
                 for (state.results) |*r| r.* = .{};
 
                 if (state.heap_target_states) {

@@ -197,8 +197,15 @@ const TimeoutWatchdog = struct {
     timeout_ms: u64 = 0,
 
     fn lock(self: *TimeoutWatchdog) void {
+        var spins: usize = 0;
         while (!self.mutex.tryLock()) {
-            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins >= 64) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+            }
         }
     }
 
@@ -407,9 +414,12 @@ fn wrappedNetConnectIp(
                     .{ .fd = ctx.cancel_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
                 };
                 const nfds: os_compat.linux.nfds_t = if (ctx.cancel_fd >= 0) 2 else 1;
-                const poll_timeout: i32 = if (ctx.deadline_ms > 0) @intCast(@min(rem_ms, @as(u64, std.math.maxInt(i32)))) else -1;
-
                 while (true) {
+                    const poll_timeout: i32 = if (ctx.deadline_ms > 0) blk_to: {
+                        const r = ctx.deadline_ms - nowMonotonicMs();
+                        if (r <= 0) return error.Timeout;
+                        break :blk_to @intCast(@min(r, @as(i64, std.math.maxInt(i32))));
+                    } else -1;
                     pfds[0].revents = 0;
                     if (nfds == 2) pfds[1].revents = 0;
                     const prc = os_compat.linux.poll(&pfds, nfds, poll_timeout);

@@ -16,12 +16,7 @@ const enable_doh_feature: bool = if (@hasDecl(build_options, "enable_server_doh"
 const enable_tls12_feature: bool = if (@hasDecl(build_options, "enable_tls12")) build_options.enable_tls12 else build_options.enable_tls;
 const enable_shared_codecs: bool = build_options.enable_tls or build_options.enable_quic;
 const enable_server_tls: bool = enable_dot_feature or enable_doh_feature;
-const is_wolfssl: bool = if (@hasDecl(build_options, "crypto_backend"))
-    build_options.crypto_backend == .wolfssl
-else if (@hasDecl(build_options, "is_wolfssl"))
-    build_options.is_wolfssl
-else
-    false;
+const is_wolfssl: bool = true;
 const iface_watcher = @import("../iface_watcher.zig");
 const SocketAddr = iface_watcher.SocketAddr;
 const IpAddr = iface_watcher.IpAddr;
@@ -766,14 +761,14 @@ pub const decodeHpackHeaders = if (enable_doh_feature) DohCodecs.decodeHpackHead
 pub const appendH2DnsResponseFrames = if (enable_doh_feature) DohCodecs.appendH2DnsResponseFrames else struct {};
 
 // --------------------------------------------------------------------------------
-// OpenSSL C Declarations
+// TLS C Declarations (wolfSSL)
 // --------------------------------------------------------------------------------
 
 pub const c = if (!enable_server_tls) struct {
     pub const SSL = struct {};
     pub const SSL_CTX = struct {};
     pub fn ERR_clear_error() void {}
-} else if (is_wolfssl) struct {
+} else struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
@@ -808,9 +803,11 @@ pub const c = if (!enable_server_tls) struct {
     pub extern "c" fn wolfSSL_CTX_use_certificate_chain_file(ctx: *SSL_CTX, file: [*:0]const u8) c_int;
     pub extern "c" fn wolfSSL_CTX_use_PrivateKey_file(ctx: *SSL_CTX, file: [*:0]const u8, @"type": c_int) c_int;
     pub extern "c" fn wolfSSL_CTX_check_private_key(ctx: *const SSL_CTX) c_int;
-    pub extern "c" fn wolfSSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
-    pub extern "c" fn wolfSSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64;
-    pub extern "c" fn wolfSSL_CTX_set_tlsext_servername_callback(
+    pub extern "c" fn wolfSSL_CTX_set_min_proto_version(ctx: *SSL_CTX, version: c_int) c_int;
+    pub extern "c" fn wolfSSL_CTX_set_mode(ctx: *SSL_CTX, mode: c_long) c_long;
+    pub extern "c" fn wolfSSL_CTX_sess_set_cache_size(ctx: *SSL_CTX, sz: c_long) c_long;
+    pub extern "c" fn wolfSSL_CTX_set_options(ctx: *SSL_CTX, op: c_long) c_long;
+    pub extern "c" fn wolfSSL_CTX_set_servername_callback(
         ctx: *SSL_CTX,
         cb: ?*const fn (ssl: ?*SSL, ad: ?*c_int, arg: ?*anyopaque) callconv(.c) c_int,
     ) c_int;
@@ -837,7 +834,7 @@ pub const c = if (!enable_server_tls) struct {
     pub extern "c" fn wolfSSL_pending(ssl: *const SSL) c_int;
     pub extern "c" fn wolfSSL_shutdown(ssl: *SSL) c_int;
     pub extern "c" fn wolfSSL_get_error(ssl: *const SSL, ret: c_int) c_int;
-    pub extern "c" fn wolfSSL_get_servername(ssl: *const SSL, @"type": c_int) ?[*:0]const u8;
+    pub extern "c" fn wolfSSL_get_servername(ssl: *const SSL, @"type": u8) ?[*:0]const u8;
     pub extern "c" fn wolfSSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
     pub extern "c" fn wolfSSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
     pub extern "c" fn wolfSSL_ERR_clear_error() void;
@@ -848,7 +845,11 @@ pub const c = if (!enable_server_tls) struct {
     pub const SSL_CTX_use_certificate_chain_file = wolfSSL_CTX_use_certificate_chain_file;
     pub const SSL_CTX_use_PrivateKey_file = wolfSSL_CTX_use_PrivateKey_file;
     pub const SSL_CTX_check_private_key = wolfSSL_CTX_check_private_key;
-    pub const SSL_CTX_set_options = wolfSSL_CTX_set_options;
+    pub fn SSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64 {
+        if (op == 0) return 0;
+        const rc = wolfSSL_CTX_set_options(ctx, @intCast(op));
+        return if (rc < 0) 0 else @intCast(rc);
+    }
     pub const SSL_CTX_set_alpn_select_cb = wolfSSL_CTX_set_alpn_select_cb;
 
     pub const SSL_new = wolfSSL_new;
@@ -860,7 +861,9 @@ pub const c = if (!enable_server_tls) struct {
     pub const SSL_pending = wolfSSL_pending;
     pub const SSL_shutdown = wolfSSL_shutdown;
     pub const SSL_get_error = wolfSSL_get_error;
-    pub const SSL_get_servername = wolfSSL_get_servername;
+    pub fn SSL_get_servername(ssl: *const SSL, @"type": c_int) ?[*:0]const u8 {
+        return wolfSSL_get_servername(ssl, @intCast(@"type"));
+    }
     pub const SSL_set_SSL_CTX = wolfSSL_set_SSL_CTX;
     pub const SSL_get0_alpn_selected = wolfSSL_get0_alpn_selected;
     pub const ERR_clear_error = wolfSSL_ERR_clear_error;
@@ -868,7 +871,7 @@ pub const c = if (!enable_server_tls) struct {
     pub fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, cb: ?*const fn () callconv(.c) void) c_long {
         if (cmd == SSL_CTRL_SET_TLSEXT_SERVERNAME_CB) {
             const sni_cb: ?*const fn (?*SSL, ?*c_int, ?*anyopaque) callconv(.c) c_int = @ptrCast(cb);
-            return wolfSSL_CTX_set_tlsext_servername_callback(ctx, sni_cb);
+            return wolfSSL_CTX_set_servername_callback(ctx, sni_cb);
         }
         return 0;
     }
@@ -877,71 +880,17 @@ pub const c = if (!enable_server_tls) struct {
         if (cmd == SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG) {
             return wolfSSL_CTX_set_servername_arg(ctx, parg);
         }
-        return wolfSSL_CTX_ctrl(ctx, cmd, larg, parg);
+        if (cmd == SSL_CTRL_SET_MIN_PROTO_VERSION) {
+            return wolfSSL_CTX_set_min_proto_version(ctx, @intCast(larg));
+        }
+        if (cmd == SSL_CTRL_MODE) {
+            return wolfSSL_CTX_set_mode(ctx, larg);
+        }
+        if (cmd == SSL_CTRL_SET_SESS_CACHE_SIZE) {
+            return wolfSSL_CTX_sess_set_cache_size(ctx, larg);
+        }
+        return 1;
     }
-} else struct {
-    pub const SSL_CTX = opaque {};
-    pub const SSL = opaque {};
-    pub const SSL_METHOD = opaque {};
-
-    pub const SSL_FILETYPE_PEM: c_int = 1;
-    pub const SSL_CTRL_MODE: c_int = 33;
-    pub const SSL_CTRL_SET_SESS_CACHE_SIZE: c_int = 42;
-    pub const SSL_MODE_ENABLE_PARTIAL_WRITE: c_long = 1;
-    pub const SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER: c_long = 2;
-    pub const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = @as(u64, 1) << 7;
-    pub const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
-    pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
-    pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG: c_int = 54;
-    pub const TLSEXT_NAMETYPE_host_name: c_int = 0;
-
-    pub const SSL_TLSEXT_ERR_OK: c_int = 0;
-    pub const SSL_TLSEXT_ERR_ALERT_WARNING: c_int = 1;
-    pub const SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2;
-    pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
-
-    pub const SSL_ERROR_NONE: c_int = 0;
-    pub const SSL_ERROR_SSL: c_int = 1;
-    pub const SSL_ERROR_WANT_READ: c_int = 2;
-    pub const SSL_ERROR_WANT_WRITE: c_int = 3;
-    pub const SSL_ERROR_SYSCALL: c_int = 5;
-    pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
-
-    pub extern "c" fn TLS_server_method() ?*const SSL_METHOD;
-    pub extern "c" fn SSL_CTX_new(meth: ?*const SSL_METHOD) ?*SSL_CTX;
-    pub extern "c" fn SSL_CTX_free(ctx: *SSL_CTX) void;
-    pub extern "c" fn SSL_CTX_use_certificate_chain_file(ctx: *SSL_CTX, file: [*:0]const u8) c_int;
-    pub extern "c" fn SSL_CTX_use_PrivateKey_file(ctx: *SSL_CTX, file: [*:0]const u8, @"type": c_int) c_int;
-    pub extern "c" fn SSL_CTX_check_private_key(ctx: *const SSL_CTX) c_int;
-    pub extern "c" fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
-    pub extern "c" fn SSL_CTX_set_options(ctx: *SSL_CTX, op: u64) u64;
-    pub extern "c" fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, cb: ?*const fn () callconv(.c) void) c_long;
-    pub extern "c" fn SSL_CTX_set_alpn_select_cb(
-        ctx: *SSL_CTX,
-        cb: ?*const fn (
-            ssl: ?*SSL,
-            out: [*c][*c]const u8,
-            outlen: [*c]u8,
-            in: [*c]const u8,
-            inlen: c_uint,
-            arg: ?*anyopaque,
-        ) callconv(.c) c_int,
-        arg: ?*anyopaque,
-    ) void;
-
-    pub extern "c" fn SSL_new(ctx: *SSL_CTX) ?*SSL;
-    pub extern "c" fn SSL_free(ssl: *SSL) void;
-    pub extern "c" fn SSL_set_fd(ssl: *SSL, fd: c_int) c_int;
-    pub extern "c" fn SSL_accept(ssl: *SSL) c_int;
-    pub extern "c" fn SSL_read(ssl: *SSL, buf: [*]u8, num: c_int) c_int;
-    pub extern "c" fn SSL_write(ssl: *SSL, buf: [*]const u8, num: c_int) c_int;
-    pub extern "c" fn SSL_pending(ssl: *const SSL) c_int;
-    pub extern "c" fn SSL_shutdown(ssl: *SSL) c_int;
-    pub extern "c" fn SSL_get_error(ssl: *const SSL, ret: c_int) c_int;
-    pub extern "c" fn SSL_get_servername(ssl: *const SSL, @"type": c_int) ?[*:0]const u8;
-    pub extern "c" fn SSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
-    pub extern "c" fn SSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
-    pub extern "c" fn ERR_clear_error() void;
 };
 
 // --------------------------------------------------------------------------------
@@ -1249,22 +1198,24 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         c.SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, null);
     }
 
+    var wolfssl_server_inited = std.atomic.Value(bool).init(false);
+
     pub fn setupTlsContexts(
         allocator: std.mem.Allocator,
         tls_config: TlsServerConfig,
         alpn_cb: AlpnSelectFn,
     ) !struct { default_ctx: *c.SSL_CTX, default_domains: std.ArrayListUnmanaged([]const u8), sni_entries: std.ArrayListUnmanaged(SniContextEntry) } {
-        if (is_wolfssl) {
+        if (wolfssl_server_inited.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
             _ = c.wolfSSL_Init();
         }
         c.ERR_clear_error();
         const meth = c.TLS_server_method() orelse {
             c.ERR_clear_error();
-            return error.OpenSslInitFailed;
+            return error.TlsInitFailed;
         };
         const default_ctx = c.SSL_CTX_new(meth) orelse {
             c.ERR_clear_error();
-            return error.OpenSslInitFailed;
+            return error.TlsInitFailed;
         };
         errdefer c.SSL_CTX_free(default_ctx);
 

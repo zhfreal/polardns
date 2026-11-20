@@ -632,8 +632,15 @@ pub const DnsCache = struct {
         if (self.shards.len == 0) return;
 
         if (wait_for_turn) {
+            var spins: usize = 0;
             while (self.evicting_global.cmpxchgWeak(false, true, .seq_cst, .seq_cst) != null) {
-                std.atomic.spinLoopHint();
+                spins += 1;
+                if (spins >= 64) {
+                    std.Thread.yield() catch {};
+                    spins = 0;
+                } else {
+                    std.atomic.spinLoopHint();
+                }
             }
         } else {
             if (self.evicting_global.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {
@@ -660,8 +667,15 @@ pub const DnsCache = struct {
             if (check_target == 0 or self.memory_bytes.load(.seq_cst) <= check_target) break;
 
             if (wait_for_turn) {
+                var spins: usize = 0;
                 while (self.evicting_global.cmpxchgWeak(false, true, .seq_cst, .seq_cst) != null) {
-                    std.atomic.spinLoopHint();
+                    spins += 1;
+                    if (spins >= 64) {
+                        std.Thread.yield() catch {};
+                        spins = 0;
+                    } else {
+                        std.atomic.spinLoopHint();
+                    }
                 }
             } else {
                 if (self.evicting_global.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {

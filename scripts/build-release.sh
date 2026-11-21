@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# PolarDNS Release Build Script
+# PolarDNS Release Build & Cross-Compilation Script
 #
-# Builds 100% statically linked, stripped release binaries and distribution
-# packages (.tar.gz) using musl libc and embedded wolfSSL.
-# Dynamic linking is not supported.
+# Builds optimized, stripped production binaries and release distribution
+# packages across Linux (static musl), Windows (.exe, .zip), and macOS (Mach-O, .tar.gz).
+# Links embedded wolfSSL statically across platforms (dynamic linking is not used).
 # ==============================================================================
 set -euo pipefail
 
@@ -37,34 +37,92 @@ fi
 VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.1")"
 COMMIT="$(cd "${POLAR_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
-# Embedded static musl presets (dynamic linking is deprecated/not supported)
+# Target Presets
 MUSL_PRESETS=(
     "linux-amd64v3-musl"
     "linux-amd64-musl"
     "linux-arm64-musl"
 )
 
-ALL_PRESETS=("${MUSL_PRESETS[@]}")
+WINDOWS_PRESETS=(
+    "windows-amd64v3"
+    "windows-amd64"
+    "windows-arm64"
+)
+
+DARWIN_PRESETS=(
+    "darwin-arm64"
+    "darwin-amd64v3"
+    "darwin-amd64"
+)
+
+ALL_PRESETS=(
+    "${MUSL_PRESETS[@]}"
+    "${WINDOWS_PRESETS[@]}"
+    "${DARWIN_PRESETS[@]}"
+)
 
 # ------------------------------------------------------------------------------
-# Embedded wolfSSL Builder (Merged into release script)
+# Embedded wolfSSL Cross-Platform Builder
 # ------------------------------------------------------------------------------
 build_embedded_wolfssl() {
     local target_abi="${1:-x86_64-linux-musl}"
     local target_dir="${2:-}"
 
-    if [ -z "${target_dir}" ]; then
-        if [[ "${target_abi}" =~ ^(aarch64|arm64) ]]; then
-            target_dir="${POLAR_ROOT}/c/wolfssl-embedded-aarch64"
-        else
-            target_dir="${POLAR_ROOT}/c/wolfssl-embedded"
-        fi
-    fi
-
     local wolfssl_version="v5.9.1-stable"
     local work_dir="${POLAR_ROOT}/.zig-cache/wolfssl-src"
 
+    local host_triplet="${target_abi}"
+    local extra_configure_flags=()
+    local env_vars=()
+
+    if [[ "${target_abi}" == *"windows"* ]] || [[ "${target_abi}" == *"mingw"* ]]; then
+        if [[ "${target_abi}" =~ ^(aarch64|arm64) ]]; then
+            host_triplet="aarch64-w64-mingw32"
+            target_abi="aarch64-windows-gnu"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-aarch64"
+        else
+            host_triplet="x86_64-w64-mingw32"
+            target_abi="x86_64-windows-gnu"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86_64"
+        fi
+        extra_configure_flags+=(
+            "--disable-sp-asm"
+        )
+        env_vars+=("ax_cv_check_cflags___Werror=no" "ax_cv_check_ldflags___Werror=no")
+    elif [[ "${target_abi}" == *"macos"* ]] || [[ "${target_abi}" == *"darwin"* ]]; then
+        if [[ "${target_abi}" =~ ^(aarch64|arm64) ]]; then
+            host_triplet="aarch64-apple-darwin"
+            target_abi="aarch64-macos"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-macos-aarch64"
+        else
+            host_triplet="x86_64-apple-darwin"
+            target_abi="x86_64-macos"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-macos-x86_64"
+        fi
+        extra_configure_flags+=(
+            "--disable-sys-ca-certs"
+            "--disable-sp-asm"
+        )
+    else
+        # Linux musl
+        if [[ "${target_abi}" =~ ^(aarch64|arm64) ]]; then
+            host_triplet="aarch64-linux-musl"
+            target_abi="aarch64-linux-musl"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-aarch64"
+        else
+            host_triplet="x86_64-linux-musl"
+            target_abi="x86_64-linux-musl"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded"
+        fi
+        extra_configure_flags+=(
+            "--enable-sp-asm"
+        )
+    fi
+
     echo "===> Building embedded wolfSSL (${wolfssl_version}) for ${target_abi}..."
+    echo "     Host:   ${host_triplet}"
+    echo "     Target: ${target_dir}"
 
     # 1. Clone or locate source
     if [ -d "${work_dir}/.git" ]; then
@@ -86,24 +144,27 @@ build_embedded_wolfssl() {
         ./autogen.sh
     fi
 
-    echo "Using compiler: ${ZIG_BIN} cc -target ${target_abi}"
     mkdir -p "${target_dir}"
 
-    CC="${ZIG_BIN} cc -target ${target_abi}" \
-    AR="${ZIG_BIN} ar" \
-    RANLIB="${ZIG_BIN} ranlib" \
-    CFLAGS="-O2 -DRSA_LOW_MEM -DCURVE25519_SMALL -DED25519_SMALL \
-            -DWOLFSSL_SMALL_CERT_VERIFY -DWOLFSSL_NO_ASYNC_IO -DGCM_SMALL \
-            -DWOLFSSL_AES_NO_UNROLL -DWOLFSSL_AES_SMALL_TABLES" \
-    ./configure \
-        --host="${target_abi}" \
-        --prefix="${target_dir}" \
-        --enable-static --disable-shared \
-        --enable-quic --enable-tls13 --enable-alpn --enable-sni --enable-session-ticket \
-        --enable-opensslextra --enable-opensslall \
-        --enable-sp-math-all --enable-sp-asm \
-        --enable-smallstack --enable-smallcache \
-        --enable-maxfragment
+    make clean 2>/dev/null || true
+
+    env "${env_vars[@]:-}" \
+        CC="${ZIG_BIN} cc -target ${target_abi}" \
+        AR="${ZIG_BIN} ar" \
+        RANLIB="${ZIG_BIN} ranlib" \
+        CFLAGS="-O2 -DRSA_LOW_MEM -DCURVE25519_SMALL -DED25519_SMALL \
+                -DWOLFSSL_SMALL_CERT_VERIFY -DWOLFSSL_NO_ASYNC_IO -DGCM_SMALL \
+                -DWOLFSSL_AES_NO_UNROLL -DWOLFSSL_AES_SMALL_TABLES" \
+        ./configure \
+            --host="${host_triplet}" \
+            --prefix="${target_dir}" \
+            --enable-static --disable-shared \
+            --enable-quic --enable-tls13 --enable-alpn --enable-sni --enable-session-ticket \
+            --enable-opensslextra --enable-opensslall \
+            --enable-sp-math-all \
+            --enable-smallstack --enable-smallcache \
+            --enable-maxfragment \
+            "${extra_configure_flags[@]}"
 
     make -j"$(nproc)"
     make install
@@ -112,7 +173,7 @@ build_embedded_wolfssl() {
     cd "${POLAR_ROOT}"
 }
 
-# Handle standalone embedded wolfSSL build invocations (e.g. from `zig build build-embedded-wolfssl`)
+# Standalone embedded wolfSSL build invocation
 if [ "${1:-}" = "--wolfssl-only" ] || [ "${1:-}" = "--build-wolfssl" ]; then
     build_embedded_wolfssl "${2:-x86_64-linux-musl}" "${3:-}"
     exit 0
@@ -120,20 +181,34 @@ fi
 
 show_help() {
     cat << EOF
-PolarDNS Static Musl Release Build & Packaging Script
+PolarDNS Cross-Platform Release Build & Packaging Script
 Version: ${VERSION} (${COMMIT})
-Configuration: Static musl libc + Embedded wolfSSL (Zero dynamic linkers)
+Platforms: Linux (static musl), Windows (PE32+), macOS (Mach-O)
+Crypto: Embedded wolfSSL static linking
 
 Usage: $(basename "$0") [OPTIONS] [TARGETS...]
 
 Target Groups:
-  -m, --musl, --all, -a      Build all static musl targets (amd64v3, amd64, arm64) [default]
-  -l, --linux                Build all static Linux musl targets
+  -m, --musl                 Build all static Linux musl targets [default]
+  -w, --windows              Build all Windows targets (.zip packages)
+  -d, --darwin, --macos      Build all macOS targets (Apple Silicon + Intel)
+  -a, --all                  Build all targets across Linux, Windows, and macOS
 
 Individual Presets:
-  linux-amd64v3-musl, v3     Linux x86_64-v3 (AVX2/FMA) static musl (ultra-low RSS, embedded wolfSSL)
-  linux-amd64-musl, amd64    Linux x86_64 baseline static musl (embedded wolfSSL)
-  linux-arm64-musl, arm64    Linux aarch64 static musl (embedded wolfSSL)
+  Linux (Static musl):
+    linux-amd64v3-musl, v3     Linux x86_64-v3 (AVX2/FMA) static musl (ultra-low RSS, embedded wolfSSL)
+    linux-amd64-musl, amd64    Linux x86_64 baseline static musl (embedded wolfSSL)
+    linux-arm64-musl, arm64    Linux aarch64 static musl (embedded wolfSSL)
+
+  Windows:
+    windows-amd64v3            Windows x86_64-v3 (.exe)
+    windows-amd64              Windows x86_64 baseline (.exe)
+    windows-arm64              Windows ARM64 (.exe)
+
+  macOS / Darwin:
+    darwin-arm64               macOS Apple Silicon (M1/M2/M3/M4)
+    darwin-amd64v3             macOS Intel x86_64-v3
+    darwin-amd64               macOS Intel baseline
 
 Build Options:
   -O, --optimize <mode>      Optimization mode: ReleaseFast (default), ReleaseSmall, ReleaseSafe, Debug
@@ -141,9 +216,9 @@ Build Options:
   --no-tls                   Disable TLS (DoT, DoH) support
   --no-quic                  Disable QUIC (DoH3, DoQ) support
   --no-strip                 Do not strip debug symbols
-  --no-archive, --no-package Skip creating .tar.gz packages (raw binaries only)
+  --no-archive, --no-package Skip creating .tar.gz / .zip packages (raw binaries only)
   --no-checksum              Skip creating SHA256SUMS.txt
-  --skip-wolfssl             Do not auto-build embedded wolfSSL for musl targets
+  --skip-wolfssl             Do not auto-build embedded wolfSSL
   --dist-dir <path>          Output directory for release packages (default: polardns/release)
   --clean                    Clean dist directory and zig-out before building
   --wolfssl-only [ABI] [DIR] Build embedded wolfSSL only and exit
@@ -151,9 +226,10 @@ Build Options:
 
 Examples:
   $(basename "$0")                                 # Build all static musl release targets
-  $(basename "$0") linux-amd64v3-musl              # Build single x86_64-v3 target
-  $(basename "$0") --lean linux-amd64v3-musl       # Build ultra-lean musl binary
-  $(basename "$0") --wolfssl-only aarch64-linux-musl # Build embedded wolfSSL for ARM64 only
+  $(basename "$0") --windows                       # Cross-build all Windows targets
+  $(basename "$0") --darwin                        # Cross-build all macOS targets
+  $(basename "$0") --all                           # Cross-build all Linux, Windows, and macOS targets
+  $(basename "$0") darwin-arm64 windows-amd64v3    # Cross-build specific targets
 EOF
     exit 0
 }
@@ -166,8 +242,20 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             show_help
             ;;
-        -m|--musl|-l|--linux|-a|--all)
+        -m|--musl)
             SELECTED_TARGETS+=("${MUSL_PRESETS[@]}")
+            shift
+            ;;
+        -w|--windows)
+            SELECTED_TARGETS+=("${WINDOWS_PRESETS[@]}")
+            shift
+            ;;
+        -d|--darwin|--macos)
+            SELECTED_TARGETS+=("${DARWIN_PRESETS[@]}")
+            shift
+            ;;
+        -a|--all)
+            SELECTED_TARGETS+=("${ALL_PRESETS[@]}")
             shift
             ;;
         -O|--optimize)
@@ -246,8 +334,16 @@ while [[ $# -gt 0 ]]; do
             SELECTED_TARGETS+=("linux-arm64-musl")
             shift
             ;;
-        musl)
+        musl|linux)
             SELECTED_TARGETS+=("${MUSL_PRESETS[@]}")
+            shift
+            ;;
+        win|windows)
+            SELECTED_TARGETS+=("${WINDOWS_PRESETS[@]}")
+            shift
+            ;;
+        mac|macos|darwin)
+            SELECTED_TARGETS+=("${DARWIN_PRESETS[@]}")
             shift
             ;;
         *)
@@ -261,8 +357,7 @@ while [[ $# -gt 0 ]]; do
                 fi
             done
             if [ "$matched" = false ]; then
-                echo "Error: Unknown argument or non-musl preset '$1'" >&2
-                echo "PolarDNS now strictly supports static musl targets: ${ALL_PRESETS[*]}" >&2
+                echo "Error: Unknown argument or preset '$1'" >&2
                 echo "Run '$(basename "$0") --help' for available options." >&2
                 exit 1
             fi
@@ -301,9 +396,8 @@ fi
 cd "${POLAR_ROOT}"
 
 echo "======================================================================"
-echo " PolarDNS Static Release Build: v${VERSION} (${COMMIT})"
+echo " PolarDNS Cross-Platform Release Build: v${VERSION} (${COMMIT})"
 echo " Compiler:   $("${ZIG_BIN}" version)"
-echo " Linkage:    100% Static (musl + embedded wolfSSL)"
 echo " Optimize:   ${OPTIMIZE}"
 echo " Lean Mode:  ${LEAN_BUILD}"
 echo " TLS/QUIC:   TLS=${ENABLE_TLS}, QUIC=${ENABLE_QUIC}"
@@ -318,18 +412,41 @@ ensure_wolfssl_for_target() {
         return 0
     fi
 
-    local arch="x86_64"
-    local target_abi="x86_64-linux-musl"
-    local lib_path="${POLAR_ROOT}/c/wolfssl-embedded/lib/libwolfssl.a"
+    local target_abi=""
+    local lib_path=""
 
-    if [[ "${preset}" == *"arm64"* ]]; then
-        arch="aarch64"
-        target_abi="aarch64-linux-musl"
-        lib_path="${POLAR_ROOT}/c/wolfssl-embedded-aarch64/lib/libwolfssl.a"
-    fi
+    case "${preset}" in
+        linux-amd64*musl)
+            target_abi="x86_64-linux-musl"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded/lib/libwolfssl.a"
+            ;;
+        linux-arm64*musl)
+            target_abi="aarch64-linux-musl"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-aarch64/lib/libwolfssl.a"
+            ;;
+        windows-amd64*)
+            target_abi="x86_64-windows-gnu"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86_64/lib/libwolfssl.a"
+            ;;
+        windows-arm64*)
+            target_abi="aarch64-windows-gnu"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-windows-aarch64/lib/libwolfssl.a"
+            ;;
+        darwin-arm64*)
+            target_abi="aarch64-macos"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-macos-aarch64/lib/libwolfssl.a"
+            ;;
+        darwin-amd64*)
+            target_abi="x86_64-macos"
+            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-macos-x86_64/lib/libwolfssl.a"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
 
     if [ ! -f "${lib_path}" ]; then
-        echo "===> Embedded wolfSSL (${arch}) static library missing at ${lib_path}."
+        echo "===> Embedded wolfSSL static library missing at ${lib_path}."
         echo "===> Automatically building embedded wolfSSL for ${target_abi}..."
         build_embedded_wolfssl "${target_abi}"
     fi
@@ -348,14 +465,18 @@ build_target() {
     ensure_wolfssl_for_target "${preset}"
 
     # Target-specific QUIC handling:
-    # Static ngtcp2/nghttp3 are available natively on host (x86_64).
-    # If cross-compiling to arm64 without non-native static ngtcp2 libs,
+    # On cross-compilation targets (windows/darwin/arm64 without cross ngtcp2 static libs),
     # build with TLS (DoT/DoH) enabled and QUIC disabled.
     local target_quic="${ENABLE_QUIC}"
     local host_arch="$(uname -m)"
-    if [ "${target_quic}" = true ] && [[ "${preset}" == *"arm64"* ]] && [ "${host_arch}" != "aarch64" ]; then
-        if [ ! -f "/usr/lib/aarch64-linux-gnu/libngtcp2.a" ]; then
-            echo "Notice: Non-native static ngtcp2 not detected for ${preset}; building with TLS (DoT/DoH) enabled, QUIC disabled."
+    if [ "${target_quic}" = true ]; then
+        if [[ "${preset}" == *"arm64"* ]] && [ "${host_arch}" != "aarch64" ]; then
+            if [ ! -f "/usr/lib/aarch64-linux-gnu/libngtcp2.a" ]; then
+                echo "Notice: Non-native static ngtcp2 not detected for ${preset}; building with TLS (DoT/DoH) enabled, QUIC disabled."
+                target_quic=false
+            fi
+        elif [[ "${preset}" == *"windows"* ]] || [[ "${preset}" == *"darwin"* ]]; then
+            echo "Notice: Cross-platform QUIC libraries not present for ${preset}; building with TLS (DoT/DoH) enabled, QUIC disabled."
             target_quic=false
         fi
     fi
@@ -385,23 +506,28 @@ build_target() {
         return 1
     fi
 
-    local built_bin="${POLAR_ROOT}/zig-out/bin/polardns"
+    local ext=""
+    if [[ "${preset}" == *"windows"* ]]; then
+        ext=".exe"
+    fi
+
+    local built_bin="${POLAR_ROOT}/zig-out/bin/polardns${ext}"
     if [ ! -f "${built_bin}" ]; then
         echo "Error: Built executable not found at ${built_bin}" >&2
         FAILED_TARGETS+=("${preset}")
         return 1
     fi
 
-    local out_bin_name="polardns-${preset}"
+    local out_bin_name="polardns-${preset}${ext}"
     if [ "${LEAN_BUILD}" = true ]; then
-        out_bin_name="polardns-lean-${preset}"
+        out_bin_name="polardns-lean-${preset}${ext}"
     fi
 
     local dest_bin="${DIST_DIR}/${out_bin_name}"
     cp "${built_bin}" "${dest_bin}"
     echo "Copied binary to: ${dest_bin}"
 
-    # Package archive (.tar.gz)
+    # Package archive (.tar.gz for Unix/macOS, .zip for Windows)
     if [ "${MAKE_ARCHIVE}" = true ]; then
         local archive_name="polardns-v${VERSION}-${preset}"
         if [ "${LEAN_BUILD}" = true ]; then
@@ -413,18 +539,26 @@ build_target() {
         mkdir -p "${temp_pkg_dir}"
 
         # Copy executable with clean name inside archive
-        cp "${built_bin}" "${temp_pkg_dir}/polardns"
+        cp "${built_bin}" "${temp_pkg_dir}/polardns${ext}"
 
         # Copy accompanying documentation and sample configs if present
         [ -f "${POLAR_ROOT}/LICENSE" ] && cp "${POLAR_ROOT}/LICENSE" "${temp_pkg_dir}/"
         [ -f "${POLAR_ROOT}/README.md" ] && cp "${POLAR_ROOT}/README.md" "${temp_pkg_dir}/"
         [ -f "${POLAR_ROOT}/examples/config.toml" ] && cp "${POLAR_ROOT}/examples/config.toml" "${temp_pkg_dir}/"
         [ -f "${POLAR_ROOT}/examples/config.yaml" ] && cp "${POLAR_ROOT}/examples/config.yaml" "${temp_pkg_dir}/"
-        [ -f "${POLAR_ROOT}/examples/polardns.service" ] && cp "${POLAR_ROOT}/examples/polardns.service" "${temp_pkg_dir}/"
+        if [[ "${preset}" == *"linux"* ]]; then
+            [ -f "${POLAR_ROOT}/examples/polardns.service" ] && cp "${POLAR_ROOT}/examples/polardns.service" "${temp_pkg_dir}/"
+        fi
 
-        local tar_out="${DIST_DIR}/${archive_name}.tar.gz"
-        tar -czf "${tar_out}" -C "${temp_pkg_dir}" .
-        echo "Packaged: ${tar_out}"
+        if [[ "${preset}" == *"windows"* ]]; then
+            local zip_out="${DIST_DIR}/${archive_name}.zip"
+            (cd "${temp_pkg_dir}" && zip -q -9 -r "${zip_out}" ./*)
+            echo "Packaged: ${zip_out}"
+        else
+            local tar_out="${DIST_DIR}/${archive_name}.tar.gz"
+            tar -czf "${tar_out}" -C "${temp_pkg_dir}" .
+            echo "Packaged: ${tar_out}"
+        fi
 
         rm -rf "${temp_pkg_dir}"
     fi
@@ -453,7 +587,7 @@ fi
 # Print final summary table
 echo ""
 echo "======================================================================"
-echo " RELEASE BUILD SUMMARY (STATIC MUSL ONLY)"
+echo " RELEASE BUILD SUMMARY"
 echo "======================================================================"
 echo "Version: ${VERSION} (${COMMIT})"
 echo "Output:  ${DIST_DIR}"
@@ -462,11 +596,16 @@ printf "%-26s | %-10s | %-10s | %-10s\n" "Preset" "Status" "Binary Size" "Archiv
 printf "%-26s-+-%-10s-+-%-10s-+-%-10s\n" "--------------------------" "----------" "----------" "----------"
 
 for p in "${SELECTED_TARGETS[@]}"; do
-    bin_name="polardns-${p}"
-    [ "${LEAN_BUILD}" = true ] && bin_name="polardns-lean-${p}"
+    ext=""
+    [[ "${p}" == *"windows"* ]] && ext=".exe"
+
+    bin_name="polardns-${p}${ext}"
+    [ "${LEAN_BUILD}" = true ] && bin_name="polardns-lean-${p}${ext}"
 
     arch_name="polardns-v${VERSION}-${p}.tar.gz"
+    [[ "${p}" == *"windows"* ]] && arch_name="polardns-v${VERSION}-${p}.zip"
     [ "${LEAN_BUILD}" = true ] && arch_name="polardns-lean-v${VERSION}-${p}.tar.gz"
+    [[ "${p}" == *"windows"* ]] && [ "${LEAN_BUILD}" = true ] && arch_name="polardns-lean-v${VERSION}-${p}.zip"
 
     if [ -f "${DIST_DIR}/${bin_name}" ]; then
         bsize="$(ls -lh "${DIST_DIR}/${bin_name}" | awk '{print $5}')"
@@ -483,6 +622,6 @@ if [ ${#FAILED_TARGETS[@]} -gt 0 ]; then
     echo "Warning: ${#FAILED_TARGETS[@]} target(s) failed to build: ${FAILED_TARGETS[*]}" >&2
     exit 1
 else
-    echo "All ${#SUCCESS_TARGETS[@]} static musl target(s) built and packaged successfully."
+    echo "All ${#SUCCESS_TARGETS[@]} target(s) built and packaged successfully."
     exit 0
 fi

@@ -17,6 +17,8 @@ zig-out/
 /c/wolfssl-embedded*/share/
 /c/wolfssl-embedded-aarch64/
 /c/wolfssl-embedded-x86_64/
+/c/wolfssl-embedded-windows-*/
+/c/wolfssl-embedded-macos-*/
 /release/
 
 # Build output

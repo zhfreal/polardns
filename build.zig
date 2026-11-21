@@ -414,13 +414,19 @@ pub fn build(b: *std.Build) void {
             }
             if (with_crypto) {
                 const arch_name = if (mod.resolved_target) |rt| @tagName(rt.result.cpu.arch) else "native";
+                const os_name = if (mod.resolved_target) |rt| @tagName(rt.result.os.tag) else "linux";
+                const plat_embedded_lib = builder.fmt("c/wolfssl-embedded-{s}-{s}/lib/libwolfssl.a", .{ os_name, arch_name });
+                const plat_embedded_inc = builder.fmt("c/wolfssl-embedded-{s}-{s}/include", .{ os_name, arch_name });
                 const arch_embedded_lib = builder.fmt("c/wolfssl-embedded-{s}/lib/libwolfssl.a", .{arch_name});
                 const arch_embedded_inc = builder.fmt("c/wolfssl-embedded-{s}/include", .{arch_name});
+                const has_plat_embedded = fileExists(builder, plat_embedded_lib);
                 const has_arch_embedded = fileExists(builder, arch_embedded_lib);
                 const has_default_embedded = fileExists(builder, "c/wolfssl-embedded/lib/libwolfssl.a");
 
                 if (crypto.wolfssl_include_dir) |inc_dir| {
                     mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                } else if (has_plat_embedded) {
+                    mod.addIncludePath(builder.path(plat_embedded_inc));
                 } else if (has_arch_embedded) {
                     mod.addIncludePath(builder.path(arch_embedded_inc));
                 } else if (has_default_embedded) {
@@ -429,6 +435,8 @@ pub fn build(b: *std.Build) void {
 
                 if (crypto.wolfssl_lib_dir) |lib_dir| {
                     mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{lib_dir}) });
+                } else if (has_plat_embedded) {
+                    mod.addObjectFile(builder.path(plat_embedded_lib));
                 } else if (has_arch_embedded) {
                     mod.addObjectFile(builder.path(arch_embedded_lib));
                 } else if (has_default_embedded) {
@@ -436,10 +444,12 @@ pub fn build(b: *std.Build) void {
                 } else {
                     mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = .static });
                 }
-                mod.addCSourceFile(.{
-                    .file = builder.path("c/glibc_musl_compat.c"),
-                    .flags = &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
-                });
+                if (mod.resolved_target != null and mod.resolved_target.?.result.abi.isMusl()) {
+                    mod.addCSourceFile(.{
+                        .file = builder.path("c/glibc_musl_compat.c"),
+                        .flags = &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
+                    });
+                }
                 if (os_tag == .windows) {
                     mod.linkSystemLibrary("bcrypt", .{});
                 }
@@ -519,11 +529,12 @@ pub fn build(b: *std.Build) void {
     configureModule(b, polardns_mod, build_options_mod, toml_lib, need_crypto, any_quic, crypto_opts, is_small_mode, target.result.os.tag);
     polardns_mod.addImport("build_info", build_info_mod);
 
-    // Binary artifact step: 'polardns' - always static
+    // Binary artifact step: 'polardns' - static on Linux/Windows, dynamic on Darwin (macOS libSystem)
+    const is_darwin = target.result.os.tag == .macos;
     const exe = b.addExecutable(.{
         .name = "polardns",
         .root_module = polardns_mod,
-        .linkage = .static,
+        .linkage = if (is_darwin) null else .static,
     });
     exe.link_function_sections = true;
     exe.link_data_sections = true;

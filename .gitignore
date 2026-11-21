@@ -12,7 +12,12 @@ zig-out/
 *.dylib
 *.dll
 *.la
-/c/wolfssl-embedded/lib/
+/c/wolfssl-embedded*/lib/
+/c/wolfssl-embedded*/bin/
+/c/wolfssl-embedded*/share/
+/c/wolfssl-embedded-aarch64/
+/c/wolfssl-embedded-x86_64/
+/release/
 
 # Build output
 /target/

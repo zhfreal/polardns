@@ -6,11 +6,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TARGET_DIR="${POLAR_ROOT}/c/wolfssl-embedded"
-WOLFSSL_VERSION="v5.9.1-stable"
-WORK_DIR="${POLAR_ROOT}/.zig-cache/wolfssl-src"
-
 TARGET_ABI="${1:-x86_64-linux-musl}"
+
+# Auto-detect target directory based on ABI if not explicitly supplied
+if [ -n "${2:-}" ]; then
+    TARGET_DIR="$2"
+elif [[ "${TARGET_ABI}" =~ ^(aarch64|arm64) ]]; then
+    TARGET_DIR="${POLAR_ROOT}/c/wolfssl-embedded-aarch64"
+else
+    TARGET_DIR="${POLAR_ROOT}/c/wolfssl-embedded"
+fi
 
 echo "===> Building embedded wolfSSL (${WOLFSSL_VERSION}) for ${TARGET_ABI}..."
 

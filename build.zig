@@ -126,7 +126,7 @@ pub fn build(b: *std.Build) void {
     const crypto_backend = b.option(
         CryptoBackend,
         "crypto-backend",
-        "Crypto backend provider: wolfssl",
+        "Crypto backend provider: wolfssl (wolfssl + ngtcp2 + nghttp3 + ngtcp2_crypto_wolfssl)",
     ) orelse .wolfssl;
     const wolfssl_include_dir = b.option([]const u8, "wolfssl-include-dir", "Optional custom wolfSSL header include directory");
     const wolfssl_lib_dir = b.option([]const u8, "wolfssl-lib-dir", "Optional custom wolfSSL library search directory");
@@ -246,6 +246,8 @@ pub fn build(b: *std.Build) void {
                 features_count += 1;
                 if (self.any_quic) {
                     features_buf[features_count] = "ngtcp2";
+                    features_count += 1;
+                    features_buf[features_count] = "ngtcp2_crypto_wolfssl";
                     features_count += 1;
                     features_buf[features_count] = "nghttp3";
                     features_count += 1;

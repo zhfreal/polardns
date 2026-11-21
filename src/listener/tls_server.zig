@@ -37,6 +37,10 @@ pub const INITIAL_DOT_BUF_SIZE: usize = 4096;
 pub const INITIAL_DOH_BUF_SIZE: usize = 8192;
 pub const DOH_HTTP_BUF_SIZE: usize = 65535 + 8192;
 pub const MAX_H2_CONCURRENT_STREAMS: usize = 128;
+pub const MAX_H2_HEADER_BLOCK_BYTES: usize = 16384;
+pub const MAX_H2_CONTINUATION_DISCARD_FRAMES: usize = 64;
+pub const MAX_ASN1_DER_DEPTH: usize = 16;
+pub const MAX_CERT_FILE_BYTES: usize = 1024 * 1024;
 pub const DOT_WRITE_HIGH_WATER: usize = 512 * 1024;
 pub const MAX_DOT_WRITE_BUF: usize = 2 * 1024 * 1024;
 pub const DOH_WRITE_HIGH_WATER: usize = 512 * 1024;
@@ -987,7 +991,7 @@ const CertCodecs = struct {
         out_list: *std.ArrayListUnmanaged([]const u8),
         depth: usize,
     ) !void {
-        if (depth >= 16) return;
+        if (depth >= MAX_ASN1_DER_DEPTH) return;
         const cn_oid = [_]u8{ 0x55, 0x04, 0x03 };
         const san_oid = [_]u8{ 0x55, 0x1d, 0x11 };
 
@@ -1116,7 +1120,7 @@ const CertCodecs = struct {
         var raw_list = std.ArrayListUnmanaged(u8).empty;
         defer raw_list.deinit(allocator);
         var chunk: [4096]u8 = undefined;
-        while (raw_list.items.len < 1024 * 1024) {
+        while (raw_list.items.len < MAX_CERT_FILE_BYTES) {
             const rc = linux.read(fd, &chunk, chunk.len);
             const n_signed: isize = @bitCast(rc);
             if (n_signed < 0) {
@@ -1198,15 +1202,22 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         c.SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, null);
     }
 
-    var wolfssl_server_inited = std.atomic.Value(bool).init(false);
+    var wolfssl_server_init_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=done
 
     pub fn setupTlsContexts(
         allocator: std.mem.Allocator,
         tls_config: TlsServerConfig,
         alpn_cb: AlpnSelectFn,
     ) !struct { default_ctx: *c.SSL_CTX, default_domains: std.ArrayListUnmanaged([]const u8), sni_entries: std.ArrayListUnmanaged(SniContextEntry) } {
-        if (wolfssl_server_inited.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-            _ = c.wolfSSL_Init();
+        if (wolfssl_server_init_state.load(.acquire) != 2) {
+            if (wolfssl_server_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+                _ = c.wolfSSL_Init();
+                wolfssl_server_init_state.store(2, .release);
+            } else {
+                while (wolfssl_server_init_state.load(.acquire) != 2) {
+                    std.atomic.spinLoopHint();
+                }
+            }
         }
         c.ERR_clear_error();
         const meth = c.TLS_server_method() orelse {
@@ -2126,7 +2137,7 @@ pub const DotServer = if (enable_dot_feature) struct {
             for (self.scratch_batch.items) |job| {
                 self.finishCompletedJob(job);
             }
-            self.scratch_batch.clearRetainingCapacity();
+            event_loop.resetAndShrinkList(*DotQueryJob, self.allocator, &self.scratch_batch, event_loop.SCRATCH_BATCH_SHRINK_KEEP);
             return;
         }
 
@@ -2159,7 +2170,7 @@ pub const DotServer = if (enable_dot_feature) struct {
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
                 conn.ssl_write_wants_read = false;
-                if (conn.write_off >= 4096 and conn.write_off * 2 >= conn.write_buf.items.len) {
+                if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
                     std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
                     conn.write_buf.items.len = remaining;
@@ -2170,7 +2181,7 @@ pub const DotServer = if (enable_dot_feature) struct {
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 conn.ssl_write_wants_read = true;
-                if (conn.write_off >= 4096 and conn.write_off * 2 >= conn.write_buf.items.len) {
+                if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
                     std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
                     conn.write_buf.items.len = remaining;
@@ -2186,7 +2197,7 @@ pub const DotServer = if (enable_dot_feature) struct {
             return false;
         }
         conn.ssl_write_wants_read = false;
-        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, event_loop.WRITE_BUF_SHRINK_KEEP);
         conn.write_off = 0;
         conn.write_started_ms = null;
         self.syncConnEvents(conn);
@@ -3119,7 +3130,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             const f_len: usize = (@as(usize, conn.http_buf[off]) << 16) |
                 (@as(usize, conn.http_buf[off + 1]) << 8) |
                 @as(usize, conn.http_buf[off + 2]);
-            if (f_len > 65535) return false;
+            if (f_len > DNS_MAX_PACKET_SIZE) return false;
             if (off + 9 + f_len > conn.http_len) break;
 
             const f_type = conn.http_buf[off + 3];
@@ -3260,7 +3271,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                         self.allocator.destroy(st);
                         return false;
                     };
-                    if (st.header_block.items.len + frag.len > 16384) return false;
+                    if (st.header_block.items.len + frag.len > MAX_H2_HEADER_BLOCK_BYTES) return false;
                     st.header_block.appendSlice(self.allocator, frag) catch return false;
                     if ((flags & 0x01) != 0) st.end_stream = true;
                     if ((flags & 0x04) != 0) {
@@ -3275,7 +3286,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                     if (conn.h2_continuation_discard) {
                         conn.h2_continuation_discard_bytes += payload.len;
                         conn.h2_continuation_discard_frames += 1;
-                        if (conn.h2_continuation_discard_bytes > 16384 or conn.h2_continuation_discard_frames > 64) return false;
+                        if (conn.h2_continuation_discard_bytes > MAX_H2_HEADER_BLOCK_BYTES or conn.h2_continuation_discard_frames > MAX_H2_CONTINUATION_DISCARD_FRAMES) return false;
                         if ((flags & 0x04) != 0) {
                             conn.h2_continuation_stream = 0;
                             conn.h2_continuation_discard = false;
@@ -3292,7 +3303,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                         if (st.headers_done) return false;
                         conn.h2_continuation_frames += 1;
                         if (conn.h2_continuation_frames > 64) return false;
-                        if (st.header_block.items.len + payload.len > 16384) return false;
+                        if (st.header_block.items.len + payload.len > MAX_H2_HEADER_BLOCK_BYTES) return false;
                         st.header_block.appendSlice(self.allocator, payload) catch return false;
                         if ((flags & 0x04) != 0) {
                             conn.h2_continuation_stream = 0;
@@ -3824,7 +3835,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             for (self.scratch_batch.items) |job| {
                 self.finishCompletedJob(job);
             }
-            self.scratch_batch.clearRetainingCapacity();
+            event_loop.resetAndShrinkList(*DohQueryJob, self.allocator, &self.scratch_batch, event_loop.SCRATCH_BATCH_SHRINK_KEEP);
             return;
         }
 
@@ -3857,7 +3868,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
                 conn.ssl_write_wants_read = false;
-                if (conn.write_off >= 4096 and conn.write_off * 2 >= conn.write_buf.items.len) {
+                if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
                     std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
                     conn.write_buf.items.len = remaining;
@@ -3868,7 +3879,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
                 conn.ssl_write_wants_read = true;
-                if (conn.write_off >= 4096 and conn.write_off * 2 >= conn.write_buf.items.len) {
+                if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
                     std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
                     conn.write_buf.items.len = remaining;
@@ -3884,7 +3895,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             return false;
         }
         conn.ssl_write_wants_read = false;
-        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, event_loop.WRITE_BUF_SHRINK_KEEP);
         conn.write_off = 0;
         conn.write_started_ms = null;
         self.syncConnEvents(conn);

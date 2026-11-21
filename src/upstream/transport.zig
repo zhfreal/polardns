@@ -1,6 +1,11 @@
 //! Transport layer and protocol definitions for PolarDNS upstreams.
 
 const std = @import("std");
+pub const DNS_MIN_QUERY_LEN: usize = 2;
+pub const DNS_MIN_RESP_LEN: usize = 12;
+pub const DNS_MAX_MSG_LEN: usize = 65535;
+pub const H2_MAX_FRAME_PAYLOAD_LEN: usize = 1024 * 1024;
+pub const H2_MAX_HEADER_BLOCK_LEN: usize = 16384;
 const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const utils = @import("../utils.zig");
@@ -688,7 +693,7 @@ fn exchangeTcpOnConn(
     }
 
     const resp_len = (@as(usize, len_buf[0]) << 8) | @as(usize, len_buf[1]);
-    if (resp_len < 12 or resp_len > 65535) return null;
+    if (resp_len < DNS_MIN_RESP_LEN or resp_len > DNS_MAX_MSG_LEN) return null;
 
     var resp_buf = try allocator.alloc(u8, resp_len);
     var resp_ok = false;
@@ -755,7 +760,7 @@ pub fn resolveViaTcpMeasuredCancel(
     if (cancel) |cs| {
         if (cs.isCancelled()) return error.Cancelled;
     }
-    if (query.len < 2 or query.len > 65535) return null;
+    if (query.len < DNS_MIN_QUERY_LEN or query.len > DNS_MAX_MSG_LEN) return null;
 
     var stack_buf: [1280]u8 = undefined;
     var heap_buf: ?[]u8 = null;
@@ -1371,7 +1376,7 @@ fn readH2FrameSlice(
     var hdr: [9]u8 = undefined;
     if (!(try io.readExactCancel(&hdr, deadline_ms, cancel))) return null;
     const plen: usize = (@as(usize, hdr[0]) << 16) | (@as(usize, hdr[1]) << 8) | hdr[2];
-    if (plen > 1024 * 1024) return error.FrameTooLarge;
+    if (plen > H2_MAX_FRAME_PAYLOAD_LEN) return error.FrameTooLarge;
 
     const payload: []const u8 = if (plen == 0)
         &.{}
@@ -1919,7 +1924,7 @@ const DohConn = struct {
                     slice = slice[0 .. slice.len - pad_len];
 
                     const cur_hdr_len = if (hdr_using_heap) hdr_heap.items.len else hdr_stack_len;
-                    if (cur_hdr_len + slice.len > 16384) return null;
+                    if (cur_hdr_len + slice.len > H2_MAX_HEADER_BLOCK_LEN) return null;
                     if (!hdr_using_heap and hdr_stack_len + slice.len <= hdr_stack.len) {
                         @memcpy(hdr_stack[hdr_stack_len .. hdr_stack_len + slice.len], slice);
                         hdr_stack_len += slice.len;
@@ -1956,7 +1961,7 @@ const DohConn = struct {
                         continue;
                     }
                     const cur_hdr_len = if (hdr_using_heap) hdr_heap.items.len else hdr_stack_len;
-                    if (cur_hdr_len + payload.len > 16384) return null;
+                    if (cur_hdr_len + payload.len > H2_MAX_HEADER_BLOCK_LEN) return null;
                     if (!hdr_using_heap and hdr_stack_len + payload.len <= hdr_stack.len) {
                         @memcpy(hdr_stack[hdr_stack_len .. hdr_stack_len + payload.len], payload);
                         hdr_stack_len += payload.len;
@@ -3023,7 +3028,7 @@ pub const DohClientPool = struct {
         if (cancel) |c| {
             if (c.isCancelled()) return null;
         }
-        if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
+        if (query_bytes.len < DNS_MIN_QUERY_LEN or query_bytes.len > DNS_MAX_MSG_LEN) return null;
         const parsed = parseDohUrl(url_str) catch return null;
         if (parsed.is_https and !build_options.enable_tls) {
             return error.TlsDisabled;

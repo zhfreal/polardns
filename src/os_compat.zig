@@ -400,10 +400,10 @@ fn releaseWinSocketFd(fd: i32) ?usize {
                         _ = win_sock_free.swapRemove(fi);
                     }
                 }
-                if (win_sock_table.capacity > 256 and new_len * 4 <= win_sock_table.capacity) {
+                if (win_sock_table.capacity > WIN_SOCK_SHRINK_THRESHOLD and new_len * TABLE_SHRINK_RATIO <= win_sock_table.capacity) {
                     win_sock_table.shrinkToLen(std.heap.c_allocator) catch {};
                 }
-                if (win_sock_free.capacity > 256 and win_sock_free.items.len * 4 <= win_sock_free.capacity) {
+                if (win_sock_free.capacity > WIN_SOCK_SHRINK_THRESHOLD and win_sock_free.items.len * TABLE_SHRINK_RATIO <= win_sock_free.capacity) {
                     win_sock_free.shrinkToLen(std.heap.c_allocator) catch {};
                 }
             } else {
@@ -497,7 +497,7 @@ pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnm
             ok = true;
             break;
         }
-        if (rc == 111 and buf_len > buf.len and buf_len <= 16 * 1024 * 1024) { // ERROR_BUFFER_OVERFLOW
+        if (rc == 111 and buf_len > buf.len and buf_len <= WIN_ADAPTER_BUF_MAX_BYTES) { // ERROR_BUFFER_OVERFLOW
             const new_buf = try allocator.alloc(u8, buf_len);
             allocator.free(buf);
             buf = new_buf;
@@ -751,6 +751,14 @@ fn fromNativeSockaddr(addr: ?*anyopaque, len: u32) void {
 // Portable Epoll Emulation Table (backed by poll / WSAPoll on macOS & Windows)
 pub const MAX_EPOLL_INSTANCES = 64;
 pub const MAX_EPOLL_FDS = 1024;
+const WIN_SOCK_SHRINK_THRESHOLD: usize = 256;
+const EPOLL_ENTRIES_SHRINK_THRESHOLD: usize = 256;
+const EPOLL_TABLE_SHRINK_THRESHOLD: usize = 128;
+const EPOLL_SCRATCH_SHRINK_THRESHOLD: usize = 256;
+const EPOLL_SCRATCH_DEFER_SHRINK_THRESHOLD: usize = 512;
+const TABLE_SHRINK_RATIO: usize = 4;
+const WIN_ADAPTER_BUF_MAX_BYTES: usize = 16 * 1024 * 1024;
+const EPOLL_TABLE_MIN_RETAIN_LEN: usize = 16;
 
 const EpollSlotEntry = struct {
     in_use: bool = false,
@@ -781,7 +789,7 @@ const EpollInstance = struct {
                 self.entries.deinit(std.heap.c_allocator);
                 self.entries = .empty;
             }
-        } else if (self.entries.capacity > 256 and self.entries.items.len * 4 <= self.entries.capacity) {
+        } else if (self.entries.capacity > EPOLL_ENTRIES_SHRINK_THRESHOLD and self.entries.items.len * TABLE_SHRINK_RATIO <= self.entries.capacity) {
             self.entries.shrinkToLen(std.heap.c_allocator) catch {};
         }
     }
@@ -1245,10 +1253,10 @@ pub const PortableLinux = struct {
                     epoll_table.items[idx].entries.deinit(std.heap.c_allocator);
                     epoll_table.items[idx].deinitScratch();
                     epoll_table.items[idx] = .{ .generation = next_gen };
-                    while (epoll_table.items.len > 16 and !epoll_table.items[epoll_table.items.len - 1].active) {
+                    while (epoll_table.items.len > EPOLL_TABLE_MIN_RETAIN_LEN and !epoll_table.items[epoll_table.items.len - 1].active) {
                         _ = epoll_table.pop();
                     }
-                    if (epoll_table.capacity > 128 and epoll_table.items.len * 4 <= epoll_table.capacity) {
+                    if (epoll_table.capacity > EPOLL_TABLE_SHRINK_THRESHOLD and epoll_table.items.len * TABLE_SHRINK_RATIO <= epoll_table.capacity) {
                         epoll_table.shrinkToLen(std.heap.c_allocator) catch {};
                     }
                     closed = true;
@@ -2183,7 +2191,7 @@ pub const PortableLinux = struct {
                 epoll_table.items[idx].generation == inst_gen and
                 epoll_table.items[idx].scratch_pfds.capacity == 0;
             if (can_return) {
-                if (local_pfds.capacity > 512 and local_pfds.items.len * 4 <= local_pfds.capacity) {
+                if (local_pfds.capacity > EPOLL_SCRATCH_DEFER_SHRINK_THRESHOLD and local_pfds.items.len * TABLE_SHRINK_RATIO <= local_pfds.capacity) {
                     local_pfds.shrinkToLen(std.heap.c_allocator) catch {};
                     local_req.shrinkToLen(std.heap.c_allocator) catch {};
                     local_datas.shrinkToLen(std.heap.c_allocator) catch {};
@@ -2249,9 +2257,15 @@ pub const PortableLinux = struct {
                     inst.scratch_datas = .empty;
                     taken_scratch = true;
 
-                    local_pfds.clearRetainingCapacity();
-                    local_req.clearRetainingCapacity();
-                    local_datas.clearRetainingCapacity();
+                    if (local_pfds.capacity > EPOLL_SCRATCH_SHRINK_THRESHOLD and active_count * TABLE_SHRINK_RATIO <= local_pfds.capacity) {
+                        local_pfds.clearAndFree(std.heap.c_allocator);
+                        local_req.clearAndFree(std.heap.c_allocator);
+                        local_datas.clearAndFree(std.heap.c_allocator);
+                    } else {
+                        local_pfds.clearRetainingCapacity();
+                        local_req.clearRetainingCapacity();
+                        local_datas.clearRetainingCapacity();
+                    }
                     local_pfds.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
                     local_req.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
                     local_datas.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);

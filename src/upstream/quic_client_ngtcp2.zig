@@ -18,6 +18,11 @@ pub const parseH3Url = quic_client.parseH3Url;
 pub const ParsedH3Url = quic_client.ParsedH3Url;
 pub const DEFAULT_QUIC_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_CONNS_PER_UPSTREAM: usize = 16;
+pub const QUIC_RESP_BUF_SIZE: usize = 65536;
+pub const QUIC_RESP_BUF_POOL_CAP: usize = 4;
+pub const QUIC_MIN_DNS_QUERY_SIZE: usize = 2;
+pub const QUIC_MAX_DNS_QUERY_SIZE: usize = 65535;
+pub const QUIC_MIN_DNS_RESP_SIZE: usize = 12;
 
 fn fillSockAddr(addr: net.IpAddress, storage: *posix.sockaddr.storage) posix.socklen_t {
     storage.* = std.mem.zeroes(posix.sockaddr.storage);
@@ -53,6 +58,8 @@ pub const QuicClientPool = struct {
     ctx_lock: timer.SpinLock = .{},
     closing: bool = false,
     ssl_ctxs: std.StringHashMapUnmanaged(*quic_c.WOLFSSL_CTX) = .empty,
+    resp_bufs: [QUIC_RESP_BUF_POOL_CAP]?[]u8 = @splat(null),
+    resp_buf_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) !*QuicClientPool {
         return initWithLimits(allocator, H3ResourceLimits.balanced);
@@ -83,12 +90,60 @@ pub const QuicClientPool = struct {
         self.host_resolver_fn = resolver_fn;
     }
 
+    fn acquireRespBuf(self: *QuicClientPool, allocator: std.mem.Allocator) ![]u8 {
+        if (self.allocator.ptr == allocator.ptr and self.allocator.vtable == allocator.vtable) {
+            self.ctx_lock.lock();
+            if (self.resp_buf_count > 0) {
+                self.resp_buf_count -= 1;
+                const buf = self.resp_bufs[self.resp_buf_count].?;
+                self.resp_bufs[self.resp_buf_count] = null;
+                self.ctx_lock.unlock();
+                return buf;
+            }
+            self.ctx_lock.unlock();
+        }
+        return try allocator.alloc(u8, QUIC_RESP_BUF_SIZE);
+    }
+
+    fn releaseRespBuf(self: *QuicClientPool, allocator: std.mem.Allocator, buf: []u8) void {
+        if (self.allocator.ptr == allocator.ptr and self.allocator.vtable == allocator.vtable and buf.len == QUIC_RESP_BUF_SIZE) {
+            self.ctx_lock.lock();
+            if (!self.closing and self.resp_buf_count < self.resp_bufs.len) {
+                self.resp_bufs[self.resp_buf_count] = buf;
+                self.resp_buf_count += 1;
+                self.ctx_lock.unlock();
+                return;
+            }
+            self.ctx_lock.unlock();
+        }
+        allocator.free(buf);
+    }
+
+    fn deinitScratchBufs(self: *QuicClientPool) void {
+        self.ctx_lock.lock();
+        const local_bufs = self.resp_bufs;
+        const n = self.resp_buf_count;
+        self.resp_bufs = @splat(null);
+        self.resp_buf_count = 0;
+        self.ctx_lock.unlock();
+        for (0..n) |i| {
+            if (local_bufs[i]) |buf| self.allocator.free(buf);
+        }
+    }
+
     pub fn deinit(self: *QuicClientPool) void {
         self.ctx_lock.lock();
         self.closing = true;
         var ctxs = self.ssl_ctxs;
         self.ssl_ctxs = .empty;
+        const local_bufs = self.resp_bufs;
+        const n_bufs = self.resp_buf_count;
+        self.resp_bufs = @splat(null);
+        self.resp_buf_count = 0;
         self.ctx_lock.unlock();
+        for (0..n_bufs) |i| {
+            if (local_bufs[i]) |buf| self.allocator.free(buf);
+        }
         var it = ctxs.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -226,7 +281,7 @@ pub const QuicClientPool = struct {
         if (cancel) |cs| {
             if (cs.isCancelled()) return null;
         }
-        if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
+        if (query_bytes.len < QUIC_MIN_DNS_QUERY_SIZE or query_bytes.len > QUIC_MAX_DNS_QUERY_SIZE) return null;
 
         var storage: posix.sockaddr.storage = undefined;
         const slen = fillSockAddr(addr, &storage);
@@ -239,8 +294,8 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&hostname_z_buf);
         } else null;
 
-        const resp_buf = try allocator.alloc(u8, 65536);
-        defer allocator.free(resp_buf);
+        const resp_buf = try self.acquireRespBuf(allocator);
+        defer self.releaseRespBuf(allocator, resp_buf);
         var resp_len: usize = 0;
         var rtt: u32 = 0;
 
@@ -255,15 +310,7 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
 
-        var ca_z_buf: [1024]u8 = undefined;
-        const ca_z: ?[*:0]const u8 = if (opts.cert_verify) (if (opts.ca_certs) |ca| blk: {
-            if (ca.len == 0) break :blk null;
-            if (ca.len >= ca_z_buf.len) return null;
-            @memcpy(ca_z_buf[0..ca.len], ca);
-            ca_z_buf[ca.len] = 0;
-            break :blk @ptrCast(&ca_z_buf);
-        } else null) else null;
-
+        const ca_z: ?[*:0]const u8 = null; // Already loaded into shared_ctx via getOrCreateCtx
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
         const shared_ctx = self.getOrCreateCtx(false, opts.cert_verify, opts.ca_certs) orelse return null;
@@ -287,7 +334,7 @@ pub const QuicClientPool = struct {
             &rtt,
         );
 
-        if (rc != 0 or resp_len < 12) return null;
+        if (rc != 0 or resp_len < QUIC_MIN_DNS_RESP_SIZE) return null;
 
         if (resp_len >= 2) {
             resp_buf[0] = query_bytes[0];
@@ -341,7 +388,7 @@ pub const QuicClientPool = struct {
         if (cancel) |cs| {
             if (cs.isCancelled()) return null;
         }
-        if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
+        if (query_bytes.len < QUIC_MIN_DNS_QUERY_SIZE or query_bytes.len > QUIC_MAX_DNS_QUERY_SIZE) return null;
 
         const parsed = parseH3Url(url) catch return null;
 
@@ -390,8 +437,8 @@ pub const QuicClientPool = struct {
             break :blk null;
         } else null;
 
-        const resp_buf = try allocator.alloc(u8, 65536);
-        defer allocator.free(resp_buf);
+        const resp_buf = try self.acquireRespBuf(allocator);
+        defer self.releaseRespBuf(allocator, resp_buf);
         var resp_len: usize = 0;
         var rtt: u32 = 0;
 
@@ -406,15 +453,7 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
 
-        var ca_z_buf: [1024]u8 = undefined;
-        const ca_z: ?[*:0]const u8 = if (opts.cert_verify) (if (opts.ca_certs) |ca| blk: {
-            if (ca.len == 0) break :blk null;
-            if (ca.len >= ca_z_buf.len) return null;
-            @memcpy(ca_z_buf[0..ca.len], ca);
-            ca_z_buf[ca.len] = 0;
-            break :blk @ptrCast(&ca_z_buf);
-        } else null) else null;
-
+        const ca_z: ?[*:0]const u8 = null; // Already loaded into shared_ctx via getOrCreateCtx
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
         const shared_ctx = self.getOrCreateCtx(true, opts.cert_verify, opts.ca_certs) orelse return null;
@@ -441,7 +480,7 @@ pub const QuicClientPool = struct {
             &rtt,
         );
 
-        if (rc != 0 or resp_len < 12) return null;
+        if (rc != 0 or resp_len < QUIC_MIN_DNS_RESP_SIZE) return null;
 
         if (out_exchange_rtt_ms) |out_rtt| {
             out_rtt.* = rtt;
@@ -481,6 +520,7 @@ pub fn resolveViaDoqCancel(
             allocator.free(entry.key_ptr.*);
             quic_c.polardns_quic_client_ctx_free(entry.value_ptr.*);
         }
+        pool.deinitScratchBufs();
         pool.ssl_ctxs.deinit(allocator);
     }
     return pool.resolveDoqMeasuredCancel(allocator, query_bytes, addr, hostname, opts, timeout_ms, null, cancel);
@@ -514,6 +554,7 @@ pub fn resolveViaDoh3Cancel(
             allocator.free(entry.key_ptr.*);
             quic_c.polardns_quic_client_ctx_free(entry.value_ptr.*);
         }
+        pool.deinitScratchBufs();
         pool.ssl_ctxs.deinit(allocator);
     }
     return pool.resolveDoh3MeasuredCancel(allocator, query_bytes, url, null, opts, timeout_ms, null, cancel);

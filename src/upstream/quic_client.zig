@@ -13,6 +13,9 @@ const quic_client_ngtcp2 = if (enable_upstream_quic) @import("quic_client_ngtcp2
 
 pub const DEFAULT_QUIC_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_CONNS_PER_UPSTREAM: usize = 16;
+pub const QUIC_MIN_DNS_RESP_LEN: usize = 12;
+pub const QUIC_MAX_DNS_RESP_LEN: usize = 65535;
+pub const H3_MAX_UNI_FRAME_LEN: u64 = 65536;
 
 // --------------------------------------------------------------------------------
 // Task 1: H3ResourceLimits
@@ -634,7 +637,7 @@ pub fn decodeH3DohResponseAlloc(allocator: std.mem.Allocator, stream_data: []con
     }
 
     if (!status_checked or !status_ok or !has_data_frame) return null;
-    if (total_data_len < 12 or total_data_len > 65535) return null;
+    if (total_data_len < QUIC_MIN_DNS_RESP_LEN or total_data_len > QUIC_MAX_DNS_RESP_LEN) return null;
 
     var out = try allocator.alloc(u8, total_data_len);
     errdefer allocator.free(out);
@@ -775,7 +778,7 @@ fn processH3ServerUniBuffer(
             buf.clearRetainingCapacity();
             break;
         };
-        if (frame_len > 65536) {
+        if (frame_len > H3_MAX_UNI_FRAME_LEN) {
             buf.clearRetainingCapacity();
             break;
         }

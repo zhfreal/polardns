@@ -682,7 +682,7 @@ pub const TcpServer = struct {
             }
         }
 
-        self.scratch_batch.clearRetainingCapacity();
+        event_loop.resetAndShrinkList(*TcpQueryJob, self.allocator, &self.scratch_batch, event_loop.SCRATCH_BATCH_SHRINK_KEEP);
         if (event_loop.swapCompletedBatch(*TcpQueryJob, self.allocator, &self.completed_lock, &self.completed_jobs, &self.submitted_jobs, &self.scratch_batch)) {
             var processed: usize = 0;
             defer {
@@ -715,7 +715,7 @@ pub const TcpServer = struct {
             const n = linux.sendto(conn.fd, rem.ptr, rem.len, linux.MSG.NOSIGNAL, null, 0);
             const err = linux.errno(n);
             if (err == .AGAIN) {
-                if (conn.write_off > 0 and (conn.write_off >= 4096 or conn.write_off * 2 >= conn.write_buf.items.len)) {
+                if (conn.write_off > 0 and (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD or conn.write_off * 2 >= conn.write_buf.items.len)) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
                     std.mem.copyForwards(u8, conn.write_buf.items[0..remaining], conn.write_buf.items[conn.write_off..]);
                     conn.write_buf.items.len = remaining;
@@ -731,7 +731,7 @@ pub const TcpServer = struct {
             conn.write_off += @intCast(signed_n);
             conn.last_activity_ms = now;
         }
-        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, 4096);
+        event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, event_loop.WRITE_BUF_SHRINK_KEEP);
         conn.write_off = 0;
         conn.write_started_ms = null;
         self.syncConnEvents(conn);

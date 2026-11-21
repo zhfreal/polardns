@@ -20,6 +20,8 @@ const quic_server = @import("quic_server.zig");
 pub const DNS_MAX_PACKET_SIZE = quic_server.DNS_MAX_PACKET_SIZE;
 pub const STREAM_CLEANUP_INTERVAL_MS = quic_server.STREAM_CLEANUP_INTERVAL_MS;
 pub const MAX_STREAMS_PER_CONN = quic_server.MAX_STREAMS_PER_CONN;
+pub const DEFAULT_QUIC_IDLE_TIMEOUT_MS: u32 = 30_000;
+pub const DEFAULT_QUIC_MAX_CONNS: usize = 1024;
 pub const QuicAlpnMode = quic_server.QuicAlpnMode;
 pub const QueryHandlerFn = quic_server.QueryHandlerFn;
 pub const H3ResourceLimits = quic_server.H3ResourceLimits;
@@ -78,7 +80,7 @@ pub const QuicServer = if (enable_server_quic) struct {
         handler: QueryHandlerFn,
         handler_ctx: *anyopaque,
     ) !*QuicServer {
-        return initWithCapacity(allocator, addr, iface, reuse_port, buffer_size, idle_timeout_ms, 1024, tls_config, mode, handler, handler_ctx);
+        return initWithCapacity(allocator, addr, iface, reuse_port, buffer_size, idle_timeout_ms, DEFAULT_QUIC_MAX_CONNS, tls_config, mode, handler, handler_ctx);
     }
 
     pub fn initWithCapacity(
@@ -253,7 +255,7 @@ pub const QuicServer = if (enable_server_quic) struct {
             .owns_worker_pool = owns_worker_pool,
             .handler = handler,
             .handler_ctx = handler_ctx,
-            .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else 30000,
+            .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else DEFAULT_QUIC_IDLE_TIMEOUT_MS,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .limits = limits,
             .tls_config = tls_config,
@@ -460,7 +462,7 @@ pub const QuicServer = if (enable_server_quic) struct {
             var processed: usize = 0;
             defer {
                 for (self.scratch_batch.items[processed..]) |rem| self.freeQueryJob(rem);
-                self.scratch_batch.clearRetainingCapacity();
+                event_loop.resetAndShrinkList(*QuicQueryJob, self.allocator, &self.scratch_batch, event_loop.SCRATCH_BATCH_SHRINK_KEEP);
             }
             for (self.scratch_batch.items) |job| {
                 processed += 1;

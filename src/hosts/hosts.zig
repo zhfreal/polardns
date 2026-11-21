@@ -575,7 +575,8 @@ pub fn parseReverseIpv6(domain: []const u8) ?[16]u8 {
 fn skipDnsName(packet: []const u8, start: usize) ?usize {
     var idx: usize = start;
     var hops: usize = 0;
-    while (idx < packet.len and hops < 128) : (hops += 1) {
+    const MAX_DNS_COMPRESSION_HOPS: usize = 128;
+    while (idx < packet.len and hops < MAX_DNS_COMPRESSION_HOPS) : (hops += 1) {
         const b = packet[idx];
         if (b == 0) {
             return idx + 1;

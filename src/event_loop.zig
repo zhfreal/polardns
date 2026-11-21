@@ -172,9 +172,12 @@ pub const EventLoop = struct {
 
         const cnt = self.handlers.count();
         const cap = self.handlers.capacity();
-        if (cnt == 0 and cap > 64) {
+        const HANDLERS_EMPTY_SHRINK_THRESHOLD: usize = 64;
+        const HANDLERS_COMPACT_SHRINK_THRESHOLD: usize = 256;
+        const HANDLERS_SHRINK_RATIO: usize = 4;
+        if (cnt == 0 and cap > HANDLERS_EMPTY_SHRINK_THRESHOLD) {
             self.handlers.clearAndFree();
-        } else if (cap > 256 and cnt * 4 <= cap) {
+        } else if (cap > HANDLERS_COMPACT_SHRINK_THRESHOLD and cnt * HANDLERS_SHRINK_RATIO <= cap) {
             var compact = std.AutoHashMap(os_compat.posix.system.fd_t, HandlerRegistration).init(self.allocator);
             const target_cap: u32 = @max(@as(u32, 16), @as(u32, @intCast(cnt * 2)));
             if (compact.ensureTotalCapacity(target_cap)) |_| {
@@ -407,6 +410,11 @@ pub const TaskJob = struct {
     func: TaskFn,
     ctx: *anyopaque,
 };
+
+/// Shared tunable thresholds for listener batch & write buffer compaction/shrinking.
+pub const SCRATCH_BATCH_SHRINK_KEEP: usize = 128;
+pub const WRITE_BUF_COMPACT_THRESHOLD: usize = 4096;
+pub const WRITE_BUF_SHRINK_KEEP: usize = 4096;
 
 /// Clear an ArrayListUnmanaged and shrink oversized idle capacity back down to `max_keep`.
 pub fn resetAndShrinkList(

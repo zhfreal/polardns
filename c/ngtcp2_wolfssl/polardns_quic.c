@@ -22,18 +22,48 @@
 #define SERVER_MAX_SCIDS 8
 #define SERVER_DEFAULT_MAX_CONNS 1024
 #define SERVER_MAX_STREAMS_PER_CONN 64
-#define CLIENT_PKT_BUF_SIZE 16384
+#define CLIENT_PKT_BUF_SIZE 4096
+#define QUIC_MAX_WRITE_PKTS_PER_CALL 128
+#define QUIC_MAX_RECV_PKTS_PER_BATCH 64
+#define QUIC_CLIENT_POLL_MIN_MS 1ULL
+#define QUIC_CLIENT_POLL_MAX_MS_POSIX 1000ULL
+#define QUIC_CLIENT_POLL_MAX_MS_WIN_CANCEL 50ULL
+#define QUIC_SERVER_DRIVE_MIN_TIMEOUT_MS 5
+#define QUIC_SERVER_DRIVE_MAX_TIMEOUT_MS 1000
+#define QUIC_SERVER_DEFAULT_IDLE_TIMEOUT_NS 30000000000ULL
+#define QUIC_DOQ_STACK_REQ_CAP 514
+#define QUIC_MIN_DNS_MSG_LEN 12
+#define QUIC_MAX_DNS_QUERY_LEN 4096
+#define QUIC_MAX_DNS_RESP_LEN 65535
+#define QUIC_UDP_TX_PKT_BUF_SIZE 1452
+#define QUIC_SERVER_INIT_MAX_STREAM_DATA 262144
+#define QUIC_SERVER_INIT_MAX_DATA 1048576
+#define QUIC_SERVER_INIT_MAX_STREAMS_BIDI 100
+#define QUIC_SERVER_INIT_MAX_STREAMS_UNI 100
+#define QUIC_SERVER_DRIVE_DEFAULT_MIN_NS 1000000000ULL
 
 static void pdns_ensure_wolfssl_init(void) {
-    static volatile int inited = 0;
+    static volatile int state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
 #if defined(__GNUC__) || defined(__clang__)
-    if (__sync_bool_compare_and_swap(&inited, 0, 1)) {
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         wolfSSL_Init();
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            struct timespec ts = { 0, 100000 }; /* 100us */
+            nanosleep(&ts, NULL);
+#endif
+        }
     }
 #else
-    if (!inited) {
+    if (state == 0) {
         wolfSSL_Init();
-        inited = 1;
+        state = 2;
     }
 #endif
 }
@@ -246,7 +276,7 @@ static void send_conn_close(int fd, ngtcp2_conn *conn, ngtcp2_path *path,
     } else {
         ngtcp2_ccerr_default(&ccerr);
     }
-    uint8_t pkt[1452];
+    uint8_t pkt[QUIC_UDP_TX_PKT_BUF_SIZE];
     ngtcp2_pkt_info pi;
     memset(&pi, 0, sizeof(pi));
     ngtcp2_ssize nwrite = ngtcp2_conn_write_connection_close(
@@ -486,20 +516,23 @@ static int client_doq_handshake_completed(ngtcp2_conn *conn, void *user_data) {
 
 static void client_doq_write(int fd, client_doq_ctx_t *ctx, ngtcp2_path *path) {
     ngtcp2_pkt_info pi;
-    uint8_t pkt[1452];
+    uint8_t pkt[QUIC_UDP_TX_PKT_BUF_SIZE];
+
+    uint64_t ts = get_ts_ns();
+    int pkt_iters = 0;
 
     if (!ctx->stream_opened && ctx->handshake_done) {
         if (ngtcp2_conn_open_bidi_stream(ctx->conn, &ctx->stream_id, NULL) == 0) {
             ctx->stream_opened = 1;
         }
     }
-    while (ctx->stream_opened && ctx->req_offset < ctx->req_len) {
+    while (ctx->stream_opened && ctx->req_offset < ctx->req_len && pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+        pkt_iters++;
         memset(&pi, 0, sizeof(pi));
         ngtcp2_vec vec;
         vec.base = (uint8_t *)(ctx->req_buf + ctx->req_offset);
         vec.len = ctx->req_len - ctx->req_offset;
         ngtcp2_ssize pdatalen = 0;
-        uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
             ctx->conn, path, &pi, pkt, sizeof(pkt), &pdatalen,
             NGTCP2_WRITE_STREAM_FLAG_FIN, ctx->stream_id,
@@ -515,9 +548,9 @@ static void client_doq_write(int fd, client_doq_ctx_t *ctx, ngtcp2_path *path) {
         if (pdatalen == 0 && nwrite <= 0) break;
     }
 
-    while (1) {
+    while (pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+        pkt_iters++;
         memset(&pi, 0, sizeof(pi));
-        uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(ctx->conn, path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
         (void)pdns_send(fd, pkt, (size_t)nwrite);
@@ -582,7 +615,7 @@ int polardns_quic_client_doq(
     int cancel_fd,
     uint32_t *out_rtt_ms
 ) {
-    if (!remote_addr || !query || query_len < 12 || query_len > 4096 || !resp_buf || resp_buf_cap < 12 || !out_resp_len) {
+    if (!remote_addr || !query || query_len < QUIC_MIN_DNS_MSG_LEN || query_len > QUIC_MAX_DNS_QUERY_LEN || !resp_buf || resp_buf_cap < QUIC_MIN_DNS_MSG_LEN || !out_resp_len) {
         return -1;
     }
     uint64_t t0 = get_ts_ns();
@@ -621,7 +654,9 @@ int polardns_quic_client_doq(
     doq_ctx.conn_ref.user_data = &doq_ctx;
     wolfSSL_set_app_data(ssl, &doq_ctx.conn_ref);
 
-    uint8_t *req_buf = (uint8_t *)malloc(query_len + 2);
+    uint8_t req_stack[QUIC_DOQ_STACK_REQ_CAP];
+    int req_heap = (query_len + 2 > sizeof(req_stack));
+    uint8_t *req_buf = req_heap ? (uint8_t *)malloc(query_len + 2) : req_stack;
     if (!req_buf) {
         wolfSSL_free(ssl);
         if (owns_ctx) wolfSSL_CTX_free(ctx);
@@ -656,12 +691,12 @@ int polardns_quic_client_doq(
 
     ngtcp2_transport_params params;
     polardns_ngtcp2_default_transport_params(&params);
-    params.initial_max_data = 1048576;
-    params.initial_max_stream_data_bidi_local = 262144;
-    params.initial_max_stream_data_bidi_remote = 262144;
-    params.initial_max_stream_data_uni = 262144;
-    params.initial_max_streams_bidi = 100;
-    params.initial_max_streams_uni = 100;
+    params.initial_max_data = QUIC_SERVER_INIT_MAX_DATA;
+    params.initial_max_stream_data_bidi_local = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_bidi_remote = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_uni = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_streams_bidi = QUIC_SERVER_INIT_MAX_STREAMS_BIDI;
+    params.initial_max_streams_uni = QUIC_SERVER_INIT_MAX_STREAMS_UNI;
     params.max_idle_timeout = timeout_ms * NGTCP2_MILLISECONDS;
 
     ngtcp2_cid dcid, scid;
@@ -669,7 +704,7 @@ int polardns_quic_client_doq(
     scid.datalen = 16;
     if (wolfSSL_RAND_bytes(dcid.data, (int)dcid.datalen) != 1 ||
         wolfSSL_RAND_bytes(scid.data, (int)scid.datalen) != 1) {
-        free(req_buf);
+        if (req_heap) free(req_buf);
         wolfSSL_free(ssl);
         if (owns_ctx) wolfSSL_CTX_free(ctx);
         pdns_close_sock(fd);
@@ -703,7 +738,7 @@ int polardns_quic_client_doq(
         &doq_ctx
     );
     if (rv != 0) {
-        free(req_buf);
+        if (req_heap) free(req_buf);
         wolfSSL_free(ssl);
         if (owns_ctx) wolfSSL_CTX_free(ctx);
         pdns_close_sock(fd);
@@ -715,7 +750,7 @@ int polardns_quic_client_doq(
 
     uint8_t *pkt_buf = (uint8_t *)malloc(CLIENT_PKT_BUF_SIZE);
     if (!pkt_buf) {
-        free(req_buf);
+        if (req_heap) free(req_buf);
         ngtcp2_conn_del(doq_ctx.conn);
         wolfSSL_free(ssl);
         if (owns_ctx) wolfSSL_CTX_free(ctx);
@@ -797,9 +832,11 @@ int polardns_quic_client_doq(
             }
         }
 
-        int poll_timeout_ms = (int)(poll_timeout_ns / 1000000ULL);
-        if (poll_timeout_ms < 1) poll_timeout_ms = 1;
-        if (poll_timeout_ms > 100) poll_timeout_ms = 100;
+        uint64_t max_poll_ms = (cancel_flag && cancel_fd < 0) ? QUIC_CLIENT_POLL_MAX_MS_WIN_CANCEL : QUIC_CLIENT_POLL_MAX_MS_POSIX;
+        uint64_t poll_ms_u64 = poll_timeout_ns / 1000000ULL;
+        if (poll_ms_u64 < QUIC_CLIENT_POLL_MIN_MS) poll_ms_u64 = QUIC_CLIENT_POLL_MIN_MS;
+        if (poll_ms_u64 > max_poll_ms) poll_ms_u64 = max_poll_ms;
+        int poll_timeout_ms = (int)poll_ms_u64;
 
         int poll_cancelled = 0;
         int poll_readable = 0;
@@ -810,12 +847,13 @@ int polardns_quic_client_doq(
         }
         if (poll_readable) {
             int fatal_read = 0;
-            while (1) {
+            uint64_t recv_ts = get_ts_ns();
+            for (int recv_iters = 0; recv_iters < QUIC_MAX_RECV_PKTS_PER_BATCH; recv_iters++) {
                 int nread = pdns_recv(fd, pkt_buf, CLIENT_PKT_BUF_SIZE);
                 if (nread <= 0) break;
                 ngtcp2_pkt_info pi;
                 memset(&pi, 0, sizeof(pi));
-                int read_rc = ngtcp2_conn_read_pkt(doq_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, get_ts_ns());
+                int read_rc = ngtcp2_conn_read_pkt(doq_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, recv_ts);
                 if (read_rc != 0) {
                     if (read_rc == NGTCP2_ERR_DROP_CONN || read_rc == NGTCP2_ERR_DRAINING ||
                         read_rc == NGTCP2_ERR_CLOSING || read_rc == NGTCP2_ERR_CRYPTO) {
@@ -823,6 +861,7 @@ int polardns_quic_client_doq(
                     }
                     break;
                 }
+                if (doq_ctx.done || doq_ctx.stream_err || doq_ctx.resp_overflow) break;
             }
             if (fatal_read) break;
         } else if (poll_res < 0) {
@@ -833,7 +872,7 @@ int polardns_quic_client_doq(
     send_conn_close(fd, doq_ctx.conn, &path, NULL, 0, 0, (result == 0) ? 0 : 1, (result == 0) ? 1 : 0);
 
     free(pkt_buf);
-    free(req_buf);
+    if (req_heap) free(req_buf);
     ngtcp2_conn_del(doq_ctx.conn);
     wolfSSL_free(ssl);
     if (owns_ctx) wolfSSL_CTX_free(ctx);
@@ -868,6 +907,7 @@ typedef struct {
     int handshake_done;
     int alpn_checked;
     int done;
+    int stream_err;
 } client_doh3_ctx_t;
 
 static ngtcp2_conn *client_doh3_get_conn(ngtcp2_crypto_conn_ref *ref) {
@@ -946,6 +986,9 @@ static int doh3_stop_sending_cb(
     (void)conn; (void)stream_user_data;
     client_doh3_ctx_t *ctx = (client_doh3_ctx_t *)user_data;
     ngtcp2_conn_shutdown_stream_read(ctx->conn, 0, stream_id, app_error_code);
+    if (stream_id == ctx->req_stream_id) {
+        ctx->stream_err = 1;
+    }
     return 0;
 }
 
@@ -955,6 +998,9 @@ static int doh3_reset_stream_cb(
     (void)conn; (void)stream_user_data;
     client_doh3_ctx_t *ctx = (client_doh3_ctx_t *)user_data;
     ngtcp2_conn_shutdown_stream_write(ctx->conn, 0, stream_id, app_error_code);
+    if (stream_id == ctx->req_stream_id) {
+        ctx->stream_err = 1;
+    }
     return 0;
 }
 
@@ -1067,9 +1113,13 @@ static void client_doh3_submit_request(
 
 static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path) {
     ngtcp2_pkt_info pi;
-    uint8_t pkt[1452];
+    uint8_t pkt[QUIC_UDP_TX_PKT_BUF_SIZE];
 
-    while (ctx->streams_opened) {
+    uint64_t ts = get_ts_ns();
+    int pkt_iters = 0;
+
+    while (ctx->streams_opened && pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+        pkt_iters++;
         int64_t stream_id = -1;
         int fin = 0;
         nghttp3_vec svec[16];
@@ -1083,7 +1133,6 @@ static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path)
         }
         ngtcp2_ssize pdatalen = 0;
         uint32_t flags = fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0;
-        uint64_t ts = get_ts_ns();
         memset(&pi, 0, sizeof(pi));
         ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
             ctx->conn, path, &pi, pkt, sizeof(pkt), &pdatalen,
@@ -1099,9 +1148,9 @@ static void client_doh3_write(int fd, client_doh3_ctx_t *ctx, ngtcp2_path *path)
         if (pdatalen == 0 && !(sveccnt == 0 && fin && nwrite > 0)) break;
     }
 
-    while (1) {
+    while (pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+        pkt_iters++;
         memset(&pi, 0, sizeof(pi));
-        uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(ctx->conn, path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
         (void)pdns_send(fd, pkt, (size_t)nwrite);
@@ -1128,7 +1177,7 @@ int polardns_quic_client_doh3(
     int cancel_fd,
     uint32_t *out_rtt_ms
 ) {
-    if (!remote_addr || !query || query_len < 12 || query_len > 4096 || !resp_buf || resp_buf_cap < 12 || !out_resp_len) {
+    if (!remote_addr || !query || query_len < QUIC_MIN_DNS_MSG_LEN || query_len > QUIC_MAX_DNS_QUERY_LEN || !resp_buf || resp_buf_cap < QUIC_MIN_DNS_MSG_LEN || !out_resp_len) {
         return -1;
     }
     uint64_t t0 = get_ts_ns();
@@ -1188,12 +1237,12 @@ int polardns_quic_client_doh3(
 
     ngtcp2_transport_params params;
     polardns_ngtcp2_default_transport_params(&params);
-    params.initial_max_data = 1048576;
-    params.initial_max_stream_data_bidi_local = 262144;
-    params.initial_max_stream_data_bidi_remote = 262144;
-    params.initial_max_stream_data_uni = 262144;
-    params.initial_max_streams_bidi = 100;
-    params.initial_max_streams_uni = 100;
+    params.initial_max_data = QUIC_SERVER_INIT_MAX_DATA;
+    params.initial_max_stream_data_bidi_local = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_bidi_remote = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_uni = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_streams_bidi = QUIC_SERVER_INIT_MAX_STREAMS_BIDI;
+    params.initial_max_streams_uni = QUIC_SERVER_INIT_MAX_STREAMS_UNI;
     params.max_idle_timeout = timeout_ms * NGTCP2_MILLISECONDS;
 
     ngtcp2_cid dcid, scid;
@@ -1335,7 +1384,7 @@ int polardns_quic_client_doh3(
 
         client_doh3_write(fd, &doh3_ctx, &path);
 
-        if (doh3_ctx.resp_overflow) {
+        if (doh3_ctx.stream_err || doh3_ctx.resp_overflow) {
             result = -1;
             break;
         }
@@ -1378,9 +1427,11 @@ int polardns_quic_client_doh3(
             }
         }
 
-        int poll_timeout_ms = (int)(poll_timeout_ns / 1000000ULL);
-        if (poll_timeout_ms < 1) poll_timeout_ms = 1;
-        if (poll_timeout_ms > 100) poll_timeout_ms = 100;
+        uint64_t max_poll_ms = (cancel_flag && cancel_fd < 0) ? QUIC_CLIENT_POLL_MAX_MS_WIN_CANCEL : QUIC_CLIENT_POLL_MAX_MS_POSIX;
+        uint64_t poll_ms_u64 = poll_timeout_ns / 1000000ULL;
+        if (poll_ms_u64 < QUIC_CLIENT_POLL_MIN_MS) poll_ms_u64 = QUIC_CLIENT_POLL_MIN_MS;
+        if (poll_ms_u64 > max_poll_ms) poll_ms_u64 = max_poll_ms;
+        int poll_timeout_ms = (int)poll_ms_u64;
 
         int poll_cancelled = 0;
         int poll_readable = 0;
@@ -1391,12 +1442,13 @@ int polardns_quic_client_doh3(
         }
         if (poll_readable) {
             int fatal_read = 0;
-            while (1) {
+            uint64_t recv_ts = get_ts_ns();
+            for (int recv_iters = 0; recv_iters < QUIC_MAX_RECV_PKTS_PER_BATCH; recv_iters++) {
                 int nread = pdns_recv(fd, pkt_buf, CLIENT_PKT_BUF_SIZE);
                 if (nread <= 0) break;
                 ngtcp2_pkt_info pi;
                 memset(&pi, 0, sizeof(pi));
-                int read_rc = ngtcp2_conn_read_pkt(doh3_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, get_ts_ns());
+                int read_rc = ngtcp2_conn_read_pkt(doh3_ctx.conn, &path, &pi, pkt_buf, (size_t)nread, recv_ts);
                 if (read_rc != 0) {
                     if (read_rc == NGTCP2_ERR_DROP_CONN || read_rc == NGTCP2_ERR_DRAINING ||
                         read_rc == NGTCP2_ERR_CLOSING || read_rc == NGTCP2_ERR_CRYPTO) {
@@ -1404,6 +1456,7 @@ int polardns_quic_client_doh3(
                     }
                     break;
                 }
+                if (doh3_ctx.done || doh3_ctx.stream_err || doh3_ctx.resp_overflow) break;
             }
             if (fatal_read) break;
         } else if (poll_res < 0) {
@@ -1882,7 +1935,16 @@ static int pdns_b64url_val(uint8_t ch) {
 }
 
 static size_t pdns_b64url_decode(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap) {
-    while (srclen > 0 && src[srclen - 1] == '=') srclen--;
+    while (srclen > 0) {
+        if (src[srclen - 1] == '=') {
+            srclen--;
+        } else if (srclen >= 3 && src[srclen - 3] == '%' && src[srclen - 2] == '3' &&
+                   (src[srclen - 1] == 'D' || src[srclen - 1] == 'd')) {
+            srclen -= 3;
+        } else {
+            break;
+        }
+    }
     if (srclen == 0 || (srclen % 4) == 1) return 0;
     size_t out = 0;
     uint32_t acc = 0;
@@ -2052,7 +2114,7 @@ static nghttp3_ssize server_h3_read_data(
 
 static void server_conn_write(polardns_quic_server_t *server, server_conn_state_t *cs) {
     ngtcp2_pkt_info pi;
-    uint8_t pkt[1452];
+    uint8_t pkt[QUIC_UDP_TX_PKT_BUF_SIZE];
     struct sockaddr_storage local_sa;
     ngtcp2_path path;
     server_init_path(&path, server, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen, &local_sa);
@@ -2061,8 +2123,12 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
         server_setup_h3_streams(cs);
     }
 
+    uint64_t ts = get_ts_ns();
+    int pkt_iters = 0;
+
     if (server->is_doh3 && cs->streams_opened) {
-        while (1) {
+        while (pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+            pkt_iters++;
             int64_t stream_id = -1;
             int fin = 0;
             nghttp3_vec svec[16];
@@ -2076,11 +2142,14 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
             }
             ngtcp2_ssize pdatalen = 0;
             uint32_t flags = fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0;
-            uint64_t ts = get_ts_ns();
             memset(&pi, 0, sizeof(pi));
             ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
                 cs->conn, &path, &pi, pkt, sizeof(pkt), &pdatalen,
                 flags, stream_id, tvec, (size_t)sveccnt, ts);
+            if (nwrite == NGTCP2_ERR_STREAM_SHUT_WR) {
+                (void)nghttp3_conn_shutdown_stream_write(cs->h3conn, stream_id);
+                continue;
+            }
             if (pdatalen > 0 || (sveccnt == 0 && fin && nwrite > 0)) {
                 nghttp3_conn_add_write_offset(cs->h3conn, stream_id, (size_t)(pdatalen > 0 ? pdatalen : 0));
             }
@@ -2093,13 +2162,13 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
         }
     } else if (!server->is_doh3) {
         server_stream_t *st = cs->streams;
-        while (st) {
-            while (st->resp_ready && st->resp_buf && st->resp_off < st->resp_len) {
+        while (st && pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+            while (st->resp_ready && st->resp_buf && st->resp_off < st->resp_len && pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+                pkt_iters++;
                 ngtcp2_vec vec;
                 vec.base = st->resp_buf + st->resp_off;
                 vec.len = st->resp_len - st->resp_off;
                 ngtcp2_ssize pdatalen = 0;
-                uint64_t ts = get_ts_ns();
                 memset(&pi, 0, sizeof(pi));
                 ngtcp2_ssize nwrite = ngtcp2_conn_writev_stream(
                     cs->conn, &path, &pi, pkt, sizeof(pkt), &pdatalen,
@@ -2123,9 +2192,9 @@ static void server_conn_write(polardns_quic_server_t *server, server_conn_state_
         }
     }
 
-    while (1) {
+    while (pkt_iters < QUIC_MAX_WRITE_PKTS_PER_CALL) {
+        pkt_iters++;
         memset(&pi, 0, sizeof(pi));
-        uint64_t ts = get_ts_ns();
         ngtcp2_ssize nwrite = ngtcp2_conn_write_pkt(cs->conn, &path, &pi, pkt, sizeof(pkt), ts);
         if (nwrite <= 0) break;
         (void)pdns_sendto(server->fd, pkt, (size_t)nwrite, (struct sockaddr *)&cs->peer_addr, cs->peer_addrlen);
@@ -2186,12 +2255,12 @@ static server_conn_state_t *server_create_conn(
 
     ngtcp2_transport_params params;
     polardns_ngtcp2_default_transport_params(&params);
-    params.initial_max_stream_data_bidi_local = 262144;
-    params.initial_max_stream_data_bidi_remote = 262144;
-    params.initial_max_stream_data_uni = 262144;
-    params.initial_max_data = 1048576;
-    params.initial_max_streams_bidi = 100;
-    params.initial_max_streams_uni = 100;
+    params.initial_max_stream_data_bidi_local = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_bidi_remote = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_stream_data_uni = QUIC_SERVER_INIT_MAX_STREAM_DATA;
+    params.initial_max_data = QUIC_SERVER_INIT_MAX_DATA;
+    params.initial_max_streams_bidi = QUIC_SERVER_INIT_MAX_STREAMS_BIDI;
+    params.initial_max_streams_uni = QUIC_SERVER_INIT_MAX_STREAMS_UNI;
     params.max_idle_timeout = server->idle_timeout_ns;
     params.original_dcid = hd->dcid;
     params.original_dcid_present = 1;
@@ -2256,7 +2325,7 @@ polardns_quic_server_t *polardns_quic_server_new(
     }
     s->default_ctx = default_ctx;
     s->idle_timeout_ns = (uint64_t)idle_timeout_ms * 1000000ULL;
-    if (s->idle_timeout_ns == 0) s->idle_timeout_ns = 30000000000ULL;
+    if (s->idle_timeout_ns == 0) s->idle_timeout_ns = QUIC_SERVER_DEFAULT_IDLE_TIMEOUT_NS;
     s->query_cb = query_cb;
     s->user_data = user_data;
 
@@ -2401,7 +2470,7 @@ int polardns_quic_server_send_response(
     const uint8_t *resp,
     size_t resp_len
 ) {
-    if (!server || !resp || resp_len == 0 || resp_len > 65535) return -1;
+    if (!server || !resp || resp_len == 0 || resp_len > QUIC_MAX_DNS_RESP_LEN) return -1;
     server_conn_state_t *cs = server_find_conn_by_id(server, conn_id);
     if (!cs || !cs->conn) return -1;
     if (ngtcp2_conn_in_closing_period(cs->conn) || ngtcp2_conn_in_draining_period(cs->conn)) return -1;
@@ -2414,6 +2483,7 @@ int polardns_quic_server_send_response(
     }
 
     if (server->is_doh3) {
+        if (!cs->h3conn) return -1;
         st->resp_buf = (uint8_t *)malloc(resp_len);
         if (!st->resp_buf) return -1;
         memcpy(st->resp_buf, resp, resp_len);
@@ -2477,11 +2547,11 @@ int polardns_quic_server_drive(
 ) {
     if (!server) return -1;
     if (!server->conns) {
-        if (out_timeout_ms) *out_timeout_ms = 1000;
+        if (out_timeout_ms) *out_timeout_ms = QUIC_SERVER_DRIVE_MAX_TIMEOUT_MS;
         return 0;
     }
     uint64_t now = get_ts_ns();
-    uint64_t min_timeout_ns = 1000000000ULL;
+    uint64_t min_timeout_ns = QUIC_SERVER_DRIVE_DEFAULT_MIN_NS;
 
     server_conn_state_t **pcs = &server->conns;
     while (*pcs) {
@@ -2518,7 +2588,6 @@ int polardns_quic_server_drive(
             continue;
         }
 
-        now = get_ts_ns();
         uint64_t expiry = ngtcp2_conn_get_expiry(cs->conn);
         if (expiry != UINT64_MAX) {
             if (expiry <= now) {
@@ -2544,8 +2613,8 @@ int polardns_quic_server_drive(
     }
 
     int t_ms = (int)(min_timeout_ns / 1000000ULL);
-    if (t_ms < 5) t_ms = 5;
-    if (t_ms > 1000) t_ms = 1000;
+    if (t_ms < QUIC_SERVER_DRIVE_MIN_TIMEOUT_MS) t_ms = QUIC_SERVER_DRIVE_MIN_TIMEOUT_MS;
+    if (t_ms > QUIC_SERVER_DRIVE_MAX_TIMEOUT_MS) t_ms = QUIC_SERVER_DRIVE_MAX_TIMEOUT_MS;
     if (out_timeout_ms) *out_timeout_ms = t_ms;
     return 0;
 }

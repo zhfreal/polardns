@@ -1,4 +1,7 @@
 const std = @import("std");
+pub const DNS_MIN_QUERY_LEN: usize = 2;
+pub const DNS_MIN_RESP_LEN: usize = 12;
+pub const DNS_MAX_MSG_LEN: usize = 65535;
 const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const utils = @import("../utils.zig");
@@ -327,13 +330,20 @@ pub fn toAsciiHostnameBuf(hostname: []const u8, out: []u8) ![]const u8 {
 
 /// Create an isolated client SSL_CTX matching `cert_verify` and `ca_certs`.
 /// When `ca_certs` is provided, ONLY that CA file is loaded (no fallback to system store).
-var wolfssl_client_inited = std.atomic.Value(bool).init(false);
+var wolfssl_client_init_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=done
 
 pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?[]const u8) !*c.SSL_CTX {
     if (!build_options.enable_tls) return error.TlsDisabled;
 
-    if (wolfssl_client_inited.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
-        _ = c.wolfSSL_Init();
+    if (wolfssl_client_init_state.load(.acquire) != 2) {
+        if (wolfssl_client_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            _ = c.wolfSSL_Init();
+            wolfssl_client_init_state.store(2, .release);
+        } else {
+            while (wolfssl_client_init_state.load(.acquire) != 2) {
+                std.atomic.spinLoopHint();
+            }
+        }
     }
 
     c.ERR_clear_error();
@@ -788,7 +798,7 @@ fn exchangeDotCancel(
     }
 
     const resp_len = (@as(usize, len_buf[0]) << 8) | @as(usize, len_buf[1]);
-    if (resp_len < 12 or resp_len > 65535) return null;
+    if (resp_len < DNS_MIN_RESP_LEN or resp_len > DNS_MAX_MSG_LEN) return null;
 
     var resp_buf = try allocator.alloc(u8, resp_len);
     var resp_ok = false;
@@ -839,7 +849,7 @@ pub fn resolveViaDot(
     if (!build_options.enable_tls) {
         return error.TlsDisabled;
     }
-    if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
+    if (query_bytes.len < DNS_MIN_QUERY_LEN or query_bytes.len > DNS_MAX_MSG_LEN) return null;
 
     const ssl_ctx = try createClientSslCtx(opts.cert_verify, opts.ca_certs, "\x03dot");
     defer c.SSL_CTX_free(ssl_ctx);
@@ -1511,7 +1521,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         if (cancel) |cs| {
             if (cs.isCancelled()) return error.Cancelled;
         }
-        if (query_bytes.len < 2 or query_bytes.len > 65535) return null;
+        if (query_bytes.len < DNS_MIN_QUERY_LEN or query_bytes.len > DNS_MAX_MSG_LEN) return null;
 
         var key_buf: [2200]u8 = undefined;
         const key = try formatKey(&key_buf, addr, hostname, opts);

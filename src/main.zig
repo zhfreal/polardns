@@ -3420,7 +3420,8 @@ pub const PolarApp = struct {
                 const now_ms = timer.nowMs();
 
                 // Periodic log file size rotation
-                if ((self.active_log_file_path != null or self.has_result_log_file or self.match_logger != null) and now_ms - last_log_check_ms >= 1000) {
+                const LOG_ROTATE_CHECK_INTERVAL_MS: i64 = 1000;
+            if ((self.active_log_file_path != null or self.has_result_log_file or self.match_logger != null) and now_ms - last_log_check_ms >= LOG_ROTATE_CHECK_INTERVAL_MS) {
                     last_log_check_ms = now_ms;
                     self.checkLogRotation();
                 }

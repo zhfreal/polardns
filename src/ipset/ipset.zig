@@ -124,8 +124,9 @@ pub const SetTarget = struct {
 
     fn initNftTarget(allocator: std.mem.Allocator, family_str: []const u8, table_str: []const u8, set_name: []const u8) ?SetTarget {
         if (family_str.len == 0 or family_str.len > 8) return null;
-        if (table_str.len == 0 or table_str.len > 64) return null;
-        if (set_name.len == 0 or set_name.len > 64) return null;
+        const MAX_NFT_IDENT_LEN: usize = 64;
+    if (table_str.len == 0 or table_str.len > MAX_NFT_IDENT_LEN) return null;
+        if (set_name.len == 0 or set_name.len > MAX_NFT_IDENT_LEN) return null;
         _ = nftFamilyToProto(family_str) catch return null;
 
         const family = if (std.mem.eql(u8, family_str, "ip"))
@@ -427,7 +428,9 @@ fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
     var status: c_int = 0;
     var waited_ms: u32 = 0;
     var exited = false;
-    while (waited_ms < 5000) : (waited_ms += 10) {
+    const CMD_CAPTURE_TIMEOUT_MS: u32 = 5000;
+    const CMD_CAPTURE_POLL_STEP_MS: u32 = 10;
+    while (waited_ms < CMD_CAPTURE_TIMEOUT_MS) : (waited_ms += CMD_CAPTURE_POLL_STEP_MS) {
         const wrc = waitpid(pid, &status, PosixExec.WNOHANG);
         if (wrc > 0) {
             exited = true;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const CACHE_SINGLE_SHARD_THRESHOLD: usize = 64;
 const builtin = @import("builtin");
 const os_compat = @import("../os_compat.zig");
 
@@ -256,7 +257,7 @@ pub const DnsCache = struct {
     ) !*DnsCache {
         const num_shards: usize = if (max_size == 0)
             1
-        else if (max_size < 64)
+        else if (max_size < CACHE_SINGLE_SHARD_THRESHOLD)
             @as(usize, 1) << @intCast(std.math.log2_int(usize, max_size))
         else
             64;
@@ -1437,7 +1438,8 @@ pub const DnsCache = struct {
             var dlen_buf: [4]u8 = undefined;
             br.readExact(&dlen_buf) catch break;
             const dlen = std.mem.readInt(u32, &dlen_buf, .big);
-            if (dlen == 0 or dlen > 65535) {
+            const CACHE_MAX_RECORD_WIRE_LEN: usize = 65535;
+            if (dlen == 0 or dlen > CACHE_MAX_RECORD_WIRE_LEN) {
                 if (dlen > max_skip_len) break;
                 br.skipExact(@as(usize, dlen) + 20) catch break;
                 continue;

@@ -8,6 +8,7 @@
 //! - Dynamic interface binding with scope_id/scope_name, family/interface/link-local filtering & wildcard dedup
 
 const std = @import("std");
+pub const DEFAULT_QUIC_IDLE_TIMEOUT_MS: u32 = 30_000;
 const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const enable_server_dot: bool = if (@hasDecl(build_options, "enable_server_dot")) build_options.enable_server_dot else build_options.enable_tls;
@@ -239,7 +240,7 @@ pub const ListenerManager = struct {
     idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
     tls_config: tls_server.TlsServerConfig = .{},
-    quic_idle_timeout_ms: u32 = 30000,
+    quic_idle_timeout_ms: u32 = DEFAULT_QUIC_IDLE_TIMEOUT_MS,
     dynamic_config_set: bool = false,
     dyn_bind_dynamic: bool = false,
     dyn_tls_bind_dynamic: bool = false,
@@ -316,7 +317,7 @@ pub const ListenerManager = struct {
             .idle_timeout_ms = idle_timeout_ms,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .tls_config = .{},
-            .quic_idle_timeout_ms = 30000,
+            .quic_idle_timeout_ms = DEFAULT_QUIC_IDLE_TIMEOUT_MS,
             .allocator = allocator,
         };
 
@@ -325,7 +326,7 @@ pub const ListenerManager = struct {
 
     pub fn setTlsConfig(self: *ListenerManager, cfg: tls_server.TlsServerConfig, quic_idle_timeout_ms: u32) void {
         self.tls_config = cfg;
-        self.quic_idle_timeout_ms = if (quic_idle_timeout_ms > 0) quic_idle_timeout_ms else 30000;
+        self.quic_idle_timeout_ms = if (quic_idle_timeout_ms > 0) quic_idle_timeout_ms else DEFAULT_QUIC_IDLE_TIMEOUT_MS;
     }
 
     /// Configure dynamic interface/address filtering, link-local exclusions, and -L wildcard SO_BINDTODEVICE expansion.

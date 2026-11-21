@@ -3544,7 +3544,13 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // Initialize application
-    var app = try PolarApp.init(allocator, options);
+    var app = PolarApp.init(allocator, options) catch |err| {
+        std.debug.print("FATAL: PolarApp.init failed: {s}\n", .{@errorName(err)});
+        if (@errorReturnTrace()) |trace| {
+            std.debug.dumpStackTrace(trace.*);
+        }
+        return err;
+    };
     global_app_ptr = app;
     defer {
         global_app_ptr = null;
@@ -3552,7 +3558,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Run main application loop
-    try app.run();
+    app.run() catch |err| {
+        std.debug.print("FATAL: app.run failed: {s}\n", .{@errorName(err)});
+        if (@errorReturnTrace()) |trace| {
+            std.debug.dumpStackTrace(trace.*);
+        }
+        return err;
+    };
 
     std.debug.print("PolarDNS exited cleanly.\n", .{});
 }

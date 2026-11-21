@@ -5,7 +5,7 @@ const os_compat = @import("os_compat.zig");
 const timer = @import("timer.zig");
 const linux = os_compat.linux;
 
-pub const MIN_STACK_SIZE: usize = 256 * 1024;
+pub const MIN_STACK_SIZE: usize = 512 * 1024;
 
 var configured_worker_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 var configured_stack_size: std.atomic.Value(usize) = std.atomic.Value(usize).init(512 * 1024);

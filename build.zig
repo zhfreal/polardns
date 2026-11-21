@@ -426,13 +426,25 @@ pub fn build(b: *std.Build) void {
                 mod.linkSystemLibrary("crypt32", .{});
             }
             if (with_crypto) {
-                if (crypto.wolfssl_include_dir) |inc_dir| {
-                    mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                }
                 const is_musl = mod.resolved_target != null and mod.resolved_target.?.result.abi.isMusl();
                 const sys_lib_mode: std.builtin.LinkMode = if (is_musl) .static else .dynamic;
-                if (is_musl and crypto.wolfssl_lib_dir != null) {
-                    mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{crypto.wolfssl_lib_dir.?}) });
+
+                const has_embedded_wolfssl = fileExists(builder, "c/wolfssl-embedded/lib/libwolfssl.a");
+
+                if (crypto.wolfssl_include_dir) |inc_dir| {
+                    mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                } else if (is_musl and has_embedded_wolfssl) {
+                    mod.addIncludePath(builder.path("c/wolfssl-embedded/include"));
+                }
+
+                if (is_musl) {
+                    if (crypto.wolfssl_lib_dir) |lib_dir| {
+                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{lib_dir}) });
+                    } else if (has_embedded_wolfssl) {
+                        mod.addObjectFile(builder.path("c/wolfssl-embedded/lib/libwolfssl.a"));
+                    } else {
+                        mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = sys_lib_mode });
+                    }
                 } else {
                     if (crypto.wolfssl_lib_dir) |lib_dir| {
                         mod.addLibraryPath(.{ .cwd_relative = lib_dir });
@@ -451,21 +463,30 @@ pub fn build(b: *std.Build) void {
                 if (with_quic) {
                     if (crypto.ngtcp2_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                    } else if (is_musl) {
+                        mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
                     if (crypto.nghttp3_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
+                    } else if (is_musl) {
+                        mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
-                    if (is_musl and crypto.ngtcp2_lib_dir != null) {
-                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{crypto.ngtcp2_lib_dir.?}) });
+                    if (is_musl) {
+                        if (crypto.ngtcp2_lib_dir) |lib_dir| {
+                            mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{lib_dir}) });
+                        } else {
+                            mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libngtcp2.a" });
+                        }
+                        if (crypto.nghttp3_lib_dir) |lib_dir| {
+                            mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{lib_dir}) });
+                        } else {
+                            mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libnghttp3.a" });
+                        }
                     } else {
                         if (crypto.ngtcp2_lib_dir) |lib_dir| {
                             mod.addLibraryPath(.{ .cwd_relative = lib_dir });
                         }
                         mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = sys_lib_mode });
-                    }
-                    if (is_musl and crypto.nghttp3_lib_dir != null) {
-                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{crypto.nghttp3_lib_dir.?}) });
-                    } else {
                         if (crypto.nghttp3_lib_dir) |lib_dir| {
                             mod.addLibraryPath(.{ .cwd_relative = lib_dir });
                         }
@@ -543,6 +564,19 @@ pub fn build(b: *std.Build) void {
     }
 
     b.installArtifact(exe);
+
+    // Step to explicitly build embedded wolfSSL from source
+    const build_embedded_wolfssl_step = b.step("build-embedded-wolfssl", "Build embedded low-memory wolfSSL static library for musl");
+    const build_wolfssl_cmd = b.addSystemCommand(&.{
+        "bash",
+        "scripts/build-embedded-wolfssl.sh",
+    });
+    build_embedded_wolfssl_step.dependOn(&build_wolfssl_cmd.step);
+
+    const has_embedded_wolfssl = fileExists(b, "c/wolfssl-embedded/lib/libwolfssl.a");
+    if (is_musl and need_crypto and !has_embedded_wolfssl and crypto_opts.wolfssl_lib_dir == null) {
+        exe.step.dependOn(&build_wolfssl_cmd.step);
+    }
 
     // Run step
     const run_cmd = b.addRunArtifact(exe);
@@ -642,6 +676,8 @@ pub fn build(b: *std.Build) void {
         configureModule(b, cp_tls_mod, cp_tls_opts_mod, null, false, false, crypto_opts, is_small_mode, cp_os);
         if (crypto_opts.wolfssl_include_dir) |inc_dir| {
             cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });
+        } else if (cp_is_musl and has_embedded_wolfssl) {
+            cp_tls_mod.addIncludePath(b.path("c/wolfssl-embedded/include"));
         }
         if (crypto_opts.ngtcp2_include_dir) |inc_dir| {
             cp_tls_mod.addIncludePath(.{ .cwd_relative = inc_dir });

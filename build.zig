@@ -429,10 +429,22 @@ pub fn build(b: *std.Build) void {
                 if (crypto.wolfssl_include_dir) |inc_dir| {
                     mod.addIncludePath(.{ .cwd_relative = inc_dir });
                 }
-                if (crypto.wolfssl_lib_dir) |lib_dir| {
-                    mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                const is_musl = mod.resolved_target != null and mod.resolved_target.?.result.abi.isMusl();
+                const sys_lib_mode: std.builtin.LinkMode = if (is_musl) .static else .dynamic;
+                if (is_musl and crypto.wolfssl_lib_dir != null) {
+                    mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{crypto.wolfssl_lib_dir.?}) });
+                } else {
+                    if (crypto.wolfssl_lib_dir) |lib_dir| {
+                        mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                    }
+                    mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = sys_lib_mode });
                 }
-                mod.linkSystemLibrary("wolfssl", .{});
+                if (is_musl) {
+                    mod.addCSourceFile(.{
+                        .file = builder.path("c/glibc_musl_compat.c"),
+                        .flags = &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
+                    });
+                }
                 if (os_tag == .windows) {
                     mod.linkSystemLibrary("bcrypt", .{});
                 }
@@ -440,17 +452,25 @@ pub fn build(b: *std.Build) void {
                     if (crypto.ngtcp2_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
                     }
-                    if (crypto.ngtcp2_lib_dir) |lib_dir| {
-                        mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-                    }
                     if (crypto.nghttp3_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
                     }
-                    if (crypto.nghttp3_lib_dir) |lib_dir| {
-                        mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                    if (is_musl and crypto.ngtcp2_lib_dir != null) {
+                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{crypto.ngtcp2_lib_dir.?}) });
+                    } else {
+                        if (crypto.ngtcp2_lib_dir) |lib_dir| {
+                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                        }
+                        mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = sys_lib_mode });
                     }
-                    mod.linkSystemLibrary("ngtcp2", .{});
-                    mod.linkSystemLibrary("nghttp3", .{});
+                    if (is_musl and crypto.nghttp3_lib_dir != null) {
+                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{crypto.nghttp3_lib_dir.?}) });
+                    } else {
+                        if (crypto.nghttp3_lib_dir) |lib_dir| {
+                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+                        }
+                        mod.linkSystemLibrary("nghttp3", .{ .preferred_link_mode = sys_lib_mode });
+                    }
                     mod.addIncludePath(builder.path("c/ngtcp2_wolfssl"));
                     const quic_c_flags: []const []const u8 = if (os_tag == .windows)
                         (if (is_small)
@@ -502,9 +522,11 @@ pub fn build(b: *std.Build) void {
     polardns_mod.addImport("build_info", build_info_mod);
 
     // Binary artifact step: 'polardns'
+    const is_musl = target.result.os.tag == .linux and target.result.abi.isMusl();
     const exe = b.addExecutable(.{
         .name = "polardns",
         .root_module = polardns_mod,
+        .linkage = if (is_musl) .static else null,
     });
     exe.link_function_sections = true;
     exe.link_data_sections = true;
@@ -582,9 +604,11 @@ pub fn build(b: *std.Build) void {
         configureModule(b, cp_mod, cp_opts_mod, cp_toml, need_crypto, any_quic, crypto_opts, is_small_mode, cp_os);
         cp_mod.addImport("build_info", cp_info_mod);
 
+        const cp_is_musl = cp_os == .linux and cp_target.result.abi.isMusl();
         const cp_exe = b.addExecutable(.{
             .name = cp.name,
             .root_module = cp_mod,
+            .linkage = if (cp_is_musl) .static else null,
         });
         cp_exe.link_function_sections = true;
         cp_exe.link_data_sections = true;

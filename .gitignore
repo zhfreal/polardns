@@ -7,11 +7,12 @@ zig-out/
 *.o
 *.obj
 *.a
-!c/wolfssl-embedded/lib/libwolfssl.a
 *.lib
 *.so
 *.dylib
 *.dll
+*.la
+/c/wolfssl-embedded/lib/
 
 # Build output
 /target/

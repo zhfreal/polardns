@@ -148,7 +148,7 @@ build_embedded_wolfssl() {
 
     make clean 2>/dev/null || true
 
-    env "${env_vars[@]:-}" \
+    env ${env_vars[@]+"${env_vars[@]}"} \
         CC="${ZIG_BIN} cc -target ${target_abi}" \
         AR="${ZIG_BIN} ar" \
         RANLIB="${ZIG_BIN} ranlib" \
@@ -344,6 +344,30 @@ while [[ $# -gt 0 ]]; do
             ;;
         mac|macos|darwin)
             SELECTED_TARGETS+=("${DARWIN_PRESETS[@]}")
+            shift
+            ;;
+        windows-amd64|win-amd64|win-x86_64)
+            SELECTED_TARGETS+=("windows-amd64")
+            shift
+            ;;
+        windows-amd64v3|win-amd64v3|win-x86_64-v3)
+            SELECTED_TARGETS+=("windows-amd64v3")
+            shift
+            ;;
+        windows-arm64|win-arm64|win-aarch64)
+            SELECTED_TARGETS+=("windows-arm64")
+            shift
+            ;;
+        darwin-amd64|mac-amd64|darwin-x86_64|mac-x86_64)
+            SELECTED_TARGETS+=("darwin-amd64")
+            shift
+            ;;
+        darwin-amd64v3|mac-amd64v3|darwin-x86_64-v3|mac-x86_64-v3)
+            SELECTED_TARGETS+=("darwin-amd64v3")
+            shift
+            ;;
+        darwin-arm64|mac-arm64|darwin-aarch64|mac-aarch64)
+            SELECTED_TARGETS+=("darwin-arm64")
             shift
             ;;
         *)

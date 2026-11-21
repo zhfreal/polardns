@@ -29,7 +29,7 @@
 #include <assert.h>
 
 #include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_wolfssl.h>
+#include "ngtcp2/ngtcp2_crypto_wolfssl.h"
 
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>

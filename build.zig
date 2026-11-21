@@ -22,35 +22,22 @@ pub const TargetPreset = enum {
 
 fn resolvePresetTarget(b: *std.Build, preset: TargetPreset) std.Build.ResolvedTarget {
     return switch (preset) {
-        .native => b.standardTargetOptions(.{}),
-        .@"linux-amd64" => b.resolveTargetQuery(.{
-            .cpu_arch = .x86_64,
+        .native => b.resolveTargetQuery(.{
             .os_tag = .linux,
-            .abi = .gnu,
+            .abi = .musl,
         }),
-        .@"linux-amd64v3" => b.resolveTargetQuery(.{
-            .cpu_arch = .x86_64,
-            .os_tag = .linux,
-            .abi = .gnu,
-            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
-        }),
-        .@"linux-arm64" => b.resolveTargetQuery(.{
-            .cpu_arch = .aarch64,
-            .os_tag = .linux,
-            .abi = .gnu,
-        }),
-        .@"linux-amd64-musl" => b.resolveTargetQuery(.{
+        .@"linux-amd64", .@"linux-amd64-musl" => b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
             .abi = .musl,
         }),
-        .@"linux-amd64v3-musl" => b.resolveTargetQuery(.{
+        .@"linux-amd64v3", .@"linux-amd64v3-musl" => b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
             .os_tag = .linux,
             .abi = .musl,
             .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 },
         }),
-        .@"linux-arm64-musl" => b.resolveTargetQuery(.{
+        .@"linux-arm64", .@"linux-arm64-musl" => b.resolveTargetQuery(.{
             .cpu_arch = .aarch64,
             .os_tag = .linux,
             .abi = .musl,
@@ -426,9 +413,6 @@ pub fn build(b: *std.Build) void {
                 mod.linkSystemLibrary("crypt32", .{});
             }
             if (with_crypto) {
-                const is_musl = mod.resolved_target != null and mod.resolved_target.?.result.abi.isMusl();
-                const sys_lib_mode: std.builtin.LinkMode = if (is_musl) .static else .dynamic;
-
                 const arch_name = if (mod.resolved_target) |rt| @tagName(rt.result.cpu.arch) else "native";
                 const arch_embedded_lib = builder.fmt("c/wolfssl-embedded-{s}/lib/libwolfssl.a", .{arch_name});
                 const arch_embedded_inc = builder.fmt("c/wolfssl-embedded-{s}/include", .{arch_name});
@@ -437,34 +421,25 @@ pub fn build(b: *std.Build) void {
 
                 if (crypto.wolfssl_include_dir) |inc_dir| {
                     mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                } else if (is_musl and has_arch_embedded) {
+                } else if (has_arch_embedded) {
                     mod.addIncludePath(builder.path(arch_embedded_inc));
-                } else if (is_musl and has_default_embedded) {
+                } else if (has_default_embedded) {
                     mod.addIncludePath(builder.path("c/wolfssl-embedded/include"));
                 }
 
-                if (is_musl) {
-                    if (crypto.wolfssl_lib_dir) |lib_dir| {
-                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{lib_dir}) });
-                    } else if (has_arch_embedded) {
-                        mod.addObjectFile(builder.path(arch_embedded_lib));
-                    } else if (has_default_embedded) {
-                        mod.addObjectFile(builder.path("c/wolfssl-embedded/lib/libwolfssl.a"));
-                    } else {
-                        mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = sys_lib_mode });
-                    }
+                if (crypto.wolfssl_lib_dir) |lib_dir| {
+                    mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libwolfssl.a", .{lib_dir}) });
+                } else if (has_arch_embedded) {
+                    mod.addObjectFile(builder.path(arch_embedded_lib));
+                } else if (has_default_embedded) {
+                    mod.addObjectFile(builder.path("c/wolfssl-embedded/lib/libwolfssl.a"));
                 } else {
-                    if (crypto.wolfssl_lib_dir) |lib_dir| {
-                        mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-                    }
-                    mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = sys_lib_mode });
+                    mod.linkSystemLibrary("wolfssl", .{ .preferred_link_mode = .static });
                 }
-                if (is_musl) {
-                    mod.addCSourceFile(.{
-                        .file = builder.path("c/glibc_musl_compat.c"),
-                        .flags = &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
-                    });
-                }
+                mod.addCSourceFile(.{
+                    .file = builder.path("c/glibc_musl_compat.c"),
+                    .flags = &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections" },
+                });
                 if (os_tag == .windows) {
                     mod.linkSystemLibrary("bcrypt", .{});
                 }
@@ -472,38 +447,27 @@ pub fn build(b: *std.Build) void {
                 if (with_quic) {
                     if (crypto.ngtcp2_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                    } else if (is_musl and is_x86_64) {
+                    } else if (is_x86_64) {
                         mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
                     if (crypto.nghttp3_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                    } else if (is_musl and is_x86_64) {
+                    } else if (is_x86_64) {
                         mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
-                    if (is_musl) {
-                        if (crypto.ngtcp2_lib_dir) |lib_dir| {
-                            mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{lib_dir}) });
-                        } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libngtcp2.a")) {
-                            mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libngtcp2.a" });
-                        } else {
-                            mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = sys_lib_mode });
-                        }
-                        if (crypto.nghttp3_lib_dir) |lib_dir| {
-                            mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{lib_dir}) });
-                        } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libnghttp3.a")) {
-                            mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libnghttp3.a" });
-                        } else {
-                            mod.linkSystemLibrary("nghttp3", .{ .preferred_link_mode = sys_lib_mode });
-                        }
+                    if (crypto.ngtcp2_lib_dir) |lib_dir| {
+                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{lib_dir}) });
+                    } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libngtcp2.a")) {
+                        mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libngtcp2.a" });
                     } else {
-                        if (crypto.ngtcp2_lib_dir) |lib_dir| {
-                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-                        }
-                        mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = sys_lib_mode });
-                        if (crypto.nghttp3_lib_dir) |lib_dir| {
-                            mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-                        }
-                        mod.linkSystemLibrary("nghttp3", .{ .preferred_link_mode = sys_lib_mode });
+                        mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = .static });
+                    }
+                    if (crypto.nghttp3_lib_dir) |lib_dir| {
+                        mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{lib_dir}) });
+                    } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libnghttp3.a")) {
+                        mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libnghttp3.a" });
+                    } else {
+                        mod.linkSystemLibrary("nghttp3", .{ .preferred_link_mode = .static });
                     }
                     mod.addIncludePath(builder.path("c/ngtcp2_wolfssl"));
                     const quic_c_flags: []const []const u8 = if (os_tag == .windows)
@@ -555,12 +519,11 @@ pub fn build(b: *std.Build) void {
     configureModule(b, polardns_mod, build_options_mod, toml_lib, need_crypto, any_quic, crypto_opts, is_small_mode, target.result.os.tag);
     polardns_mod.addImport("build_info", build_info_mod);
 
-    // Binary artifact step: 'polardns'
-    const is_musl = target.result.os.tag == .linux and target.result.abi.isMusl();
+    // Binary artifact step: 'polardns' - always static
     const exe = b.addExecutable(.{
         .name = "polardns",
         .root_module = polardns_mod,
-        .linkage = if (is_musl) .static else null,
+        .linkage = .static,
     });
     exe.link_function_sections = true;
     exe.link_data_sections = true;
@@ -582,12 +545,13 @@ pub fn build(b: *std.Build) void {
     const build_embedded_wolfssl_step = b.step("build-embedded-wolfssl", "Build embedded low-memory wolfSSL static library for musl");
     const build_wolfssl_cmd = b.addSystemCommand(&.{
         "bash",
-        "scripts/build-embedded-wolfssl.sh",
+        "scripts/build-release.sh",
+        "--wolfssl-only",
     });
     build_embedded_wolfssl_step.dependOn(&build_wolfssl_cmd.step);
 
     const has_embedded_wolfssl = fileExists(b, "c/wolfssl-embedded/lib/libwolfssl.a");
-    if (is_musl and need_crypto and !has_embedded_wolfssl and crypto_opts.wolfssl_lib_dir == null) {
+    if (need_crypto and !has_embedded_wolfssl and crypto_opts.wolfssl_lib_dir == null) {
         exe.step.dependOn(&build_wolfssl_cmd.step);
     }
 

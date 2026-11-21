@@ -2,9 +2,9 @@
 # ==============================================================================
 # PolarDNS Release Build Script
 #
-# Builds optimized, stripped production binaries and release distribution
-# packages (.tar.gz / .zip) across target presets, with embedded wolfSSL
-# static linking for ultra-low-memory musl targets.
+# Builds 100% statically linked, stripped release binaries and distribution
+# packages (.tar.gz) using musl libc and embedded wolfSSL.
+# Dynamic linking is not supported.
 # ==============================================================================
 set -euo pipefail
 
@@ -33,82 +33,107 @@ if [ ! -x "${ZIG_BIN}" ]; then
     exit 1
 fi
 
-# Detect PolarDNS version
+# Detect PolarDNS version and commit
 VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.1")"
 COMMIT="$(cd "${POLAR_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
-# Supported target presets
-ALL_PRESETS=(
-    "linux-amd64v3-musl"
-    "linux-amd64-musl"
-    "linux-arm64-musl"
-    "linux-amd64v3"
-    "linux-amd64"
-    "linux-arm64"
-    "windows-amd64v3"
-    "windows-amd64"
-    "windows-arm64"
-    "darwin-arm64"
-    "darwin-amd64v3"
-    "darwin-amd64"
-)
-
+# Embedded static musl presets (dynamic linking is deprecated/not supported)
 MUSL_PRESETS=(
     "linux-amd64v3-musl"
     "linux-amd64-musl"
     "linux-arm64-musl"
 )
 
-LINUX_PRESETS=(
-    "linux-amd64v3-musl"
-    "linux-amd64-musl"
-    "linux-arm64-musl"
-    "linux-amd64v3"
-    "linux-amd64"
-    "linux-arm64"
-)
+ALL_PRESETS=("${MUSL_PRESETS[@]}")
 
-WINDOWS_PRESETS=(
-    "windows-amd64v3"
-    "windows-amd64"
-    "windows-arm64"
-)
+# ------------------------------------------------------------------------------
+# Embedded wolfSSL Builder (Merged into release script)
+# ------------------------------------------------------------------------------
+build_embedded_wolfssl() {
+    local target_abi="${1:-x86_64-linux-musl}"
+    local target_dir="${2:-}"
 
-DARWIN_PRESETS=(
-    "darwin-arm64"
-    "darwin-amd64v3"
-    "darwin-amd64"
-)
+    if [ -z "${target_dir}" ]; then
+        if [[ "${target_abi}" =~ ^(aarch64|arm64) ]]; then
+            target_dir="${POLAR_ROOT}/c/wolfssl-embedded-aarch64"
+        else
+            target_dir="${POLAR_ROOT}/c/wolfssl-embedded"
+        fi
+    fi
 
-SELECTED_TARGETS=()
+    local wolfssl_version="v5.9.1-stable"
+    local work_dir="${POLAR_ROOT}/.zig-cache/wolfssl-src"
+
+    echo "===> Building embedded wolfSSL (${wolfssl_version}) for ${target_abi}..."
+
+    # 1. Clone or locate source
+    if [ -d "${work_dir}/.git" ]; then
+        echo "Using existing wolfSSL source in ${work_dir}"
+    elif [ -d "/home/robin/Source/wolfssl-src" ]; then
+        echo "Copying wolfSSL source from /home/robin/Source/wolfssl-src..."
+        mkdir -p "$(dirname "${work_dir}")"
+        cp -a /home/robin/Source/wolfssl-src "${work_dir}"
+    else
+        echo "Cloning wolfSSL ${wolfssl_version}..."
+        mkdir -p "$(dirname "${work_dir}")"
+        git clone --depth 1 --branch "${wolfssl_version}" https://github.com/wolfSSL/wolfssl.git "${work_dir}"
+    fi
+
+    cd "${work_dir}"
+
+    if [ ! -f "configure" ]; then
+        echo "Running autogen.sh..."
+        ./autogen.sh
+    fi
+
+    echo "Using compiler: ${ZIG_BIN} cc -target ${target_abi}"
+    mkdir -p "${target_dir}"
+
+    CC="${ZIG_BIN} cc -target ${target_abi}" \
+    AR="${ZIG_BIN} ar" \
+    RANLIB="${ZIG_BIN} ranlib" \
+    CFLAGS="-O2 -DRSA_LOW_MEM -DCURVE25519_SMALL -DED25519_SMALL \
+            -DWOLFSSL_SMALL_CERT_VERIFY -DWOLFSSL_NO_ASYNC_IO -DGCM_SMALL \
+            -DWOLFSSL_AES_NO_UNROLL -DWOLFSSL_AES_SMALL_TABLES" \
+    ./configure \
+        --host="${target_abi}" \
+        --prefix="${target_dir}" \
+        --enable-static --disable-shared \
+        --enable-quic --enable-tls13 --enable-alpn --enable-sni --enable-session-ticket \
+        --enable-opensslextra --enable-opensslall \
+        --enable-sp-math-all --enable-sp-asm \
+        --enable-smallstack --enable-smallcache \
+        --enable-maxfragment
+
+    make -j"$(nproc)"
+    make install
+
+    echo "===> Embedded wolfSSL successfully installed to ${target_dir}."
+    cd "${POLAR_ROOT}"
+}
+
+# Handle standalone embedded wolfSSL build invocations (e.g. from `zig build build-embedded-wolfssl`)
+if [ "${1:-}" = "--wolfssl-only" ] || [ "${1:-}" = "--build-wolfssl" ]; then
+    build_embedded_wolfssl "${2:-x86_64-linux-musl}" "${3:-}"
+    exit 0
+fi
 
 show_help() {
     cat << EOF
-PolarDNS Release Build & Packaging Script
+PolarDNS Static Musl Release Build & Packaging Script
 Version: ${VERSION} (${COMMIT})
+Configuration: Static musl libc + Embedded wolfSSL (Zero dynamic linkers)
 
 Usage: $(basename "$0") [OPTIONS] [TARGETS...]
 
 Target Groups:
-  -m, --musl                 Build all static musl targets (amd64v3, amd64, arm64) [default]
-  -l, --linux                Build all Linux targets (musl + glibc)
-  -w, --windows              Build all Windows targets
-  -d, --darwin, --macos      Build all macOS / Darwin targets
-  -a, --all                  Build all supported release presets
+  -m, --musl, --all, -a      Build all static musl targets (amd64v3, amd64, arm64) [default]
+  -l, --linux                Build all static Linux musl targets
 
 Individual Presets:
-  linux-amd64v3-musl         Linux x86_64-v3 (AVX2/FMA) static musl (ultra-low RSS, embedded wolfSSL)
-  linux-amd64-musl           Linux x86_64 baseline static musl (embedded wolfSSL)
-  linux-arm64-musl           Linux aarch64 static musl (embedded wolfSSL)
-  linux-amd64v3              Linux x86_64-v3 glibc
-  linux-amd64                Linux x86_64 baseline glibc
-  linux-arm64                Linux aarch64 glibc
-  windows-amd64v3            Windows x86_64-v3
-  windows-amd64              Windows x86_64 baseline
-  windows-arm64              Windows ARM64
-  darwin-arm64               macOS Apple Silicon (M1/M2/M3/M4)
-  darwin-amd64v3             macOS Intel x86_64-v3
-  darwin-amd64               macOS Intel baseline
+  linux-amd64v3-musl, v3     Linux x86_64-v3 (AVX2/FMA) static musl (ultra-low RSS, embedded wolfSSL)
+  linux-amd64-musl, amd64    Linux x86_64 baseline static musl (embedded wolfSSL)
+  linux-arm64-musl, arm64    Linux aarch64 static musl (embedded wolfSSL)
 
 Build Options:
   -O, --optimize <mode>      Optimization mode: ReleaseFast (default), ReleaseSmall, ReleaseSafe, Debug
@@ -116,23 +141,24 @@ Build Options:
   --no-tls                   Disable TLS (DoT, DoH) support
   --no-quic                  Disable QUIC (DoH3, DoQ) support
   --no-strip                 Do not strip debug symbols
-  --no-archive, --no-package Skip creating .tar.gz / .zip packages (raw binaries only)
+  --no-archive, --no-package Skip creating .tar.gz packages (raw binaries only)
   --no-checksum              Skip creating SHA256SUMS.txt
   --skip-wolfssl             Do not auto-build embedded wolfSSL for musl targets
   --dist-dir <path>          Output directory for release packages (default: polardns/release)
   --clean                    Clean dist directory and zig-out before building
+  --wolfssl-only [ABI] [DIR] Build embedded wolfSSL only and exit
   -h, --help                 Show this help message
 
 Examples:
-  $(basename "$0")                                 # Build default static musl targets (amd64v3, amd64)
-  $(basename "$0") --musl                          # Build all static musl targets (amd64v3, amd64, arm64)
-  $(basename "$0") linux-amd64v3-musl              # Build single target
+  $(basename "$0")                                 # Build all static musl release targets
+  $(basename "$0") linux-amd64v3-musl              # Build single x86_64-v3 target
   $(basename "$0") --lean linux-amd64v3-musl       # Build ultra-lean musl binary
-  $(basename "$0") --linux                         # Build all 6 Linux targets
-  $(basename "$0") --all --optimize ReleaseSmall   # Build all targets optimized for size
+  $(basename "$0") --wolfssl-only aarch64-linux-musl # Build embedded wolfSSL for ARM64 only
 EOF
     exit 0
 }
+
+SELECTED_TARGETS=()
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -140,24 +166,8 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             show_help
             ;;
-        -m|--musl)
+        -m|--musl|-l|--linux|-a|--all)
             SELECTED_TARGETS+=("${MUSL_PRESETS[@]}")
-            shift
-            ;;
-        -l|--linux)
-            SELECTED_TARGETS+=("${LINUX_PRESETS[@]}")
-            shift
-            ;;
-        -w|--windows)
-            SELECTED_TARGETS+=("${WINDOWS_PRESETS[@]}")
-            shift
-            ;;
-        -d|--darwin|--macos)
-            SELECTED_TARGETS+=("${DARWIN_PRESETS[@]}")
-            shift
-            ;;
-        -a|--all)
-            SELECTED_TARGETS+=("${ALL_PRESETS[@]}")
             shift
             ;;
         -O|--optimize)
@@ -224,28 +234,20 @@ while [[ $# -gt 0 ]]; do
             DIST_DIR="${1#*=}"
             shift
             ;;
-        amd64|x86_64)
-            SELECTED_TARGETS+=("linux-amd64-musl" "linux-amd64v3-musl")
-            shift
-            ;;
-        amd64v1|v1)
+        amd64|x86_64|amd64v1|v1|linux-amd64)
             SELECTED_TARGETS+=("linux-amd64-musl")
             shift
             ;;
-        amd64v3|v3)
+        amd64v3|v3|linux-amd64v3)
             SELECTED_TARGETS+=("linux-amd64v3-musl")
             shift
             ;;
-        arm64|aarch64)
+        arm64|aarch64|linux-arm64)
             SELECTED_TARGETS+=("linux-arm64-musl")
             shift
             ;;
         musl)
             SELECTED_TARGETS+=("${MUSL_PRESETS[@]}")
-            shift
-            ;;
-        gnu|glibc)
-            SELECTED_TARGETS+=("linux-amd64v3" "linux-amd64" "linux-arm64")
             shift
             ;;
         *)
@@ -259,7 +261,8 @@ while [[ $# -gt 0 ]]; do
                 fi
             done
             if [ "$matched" = false ]; then
-                echo "Error: Unknown argument or preset '$1'" >&2
+                echo "Error: Unknown argument or non-musl preset '$1'" >&2
+                echo "PolarDNS now strictly supports static musl targets: ${ALL_PRESETS[*]}" >&2
                 echo "Run '$(basename "$0") --help' for available options." >&2
                 exit 1
             fi
@@ -268,9 +271,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Default to primary static musl presets if no target was selected
+# Default to all static musl release presets if no target was selected
 if [ ${#SELECTED_TARGETS[@]} -eq 0 ]; then
-    SELECTED_TARGETS=("linux-amd64v3-musl" "linux-amd64-musl")
+    SELECTED_TARGETS=("${MUSL_PRESETS[@]}")
 fi
 
 # Deduplicate selected targets while preserving order
@@ -298,8 +301,9 @@ fi
 cd "${POLAR_ROOT}"
 
 echo "======================================================================"
-echo " PolarDNS Release Build: v${VERSION} (${COMMIT})"
+echo " PolarDNS Static Release Build: v${VERSION} (${COMMIT})"
 echo " Compiler:   $("${ZIG_BIN}" version)"
+echo " Linkage:    100% Static (musl + embedded wolfSSL)"
 echo " Optimize:   ${OPTIMIZE}"
 echo " Lean Mode:  ${LEAN_BUILD}"
 echo " TLS/QUIC:   TLS=${ENABLE_TLS}, QUIC=${ENABLE_QUIC}"
@@ -307,29 +311,27 @@ echo " Output Dir: ${DIST_DIR}"
 echo " Targets:    ${SELECTED_TARGETS[*]}"
 echo "======================================================================"
 
-# Ensure embedded wolfSSL is available for musl targets
+# Ensure embedded wolfSSL is available for target
 ensure_wolfssl_for_target() {
     local preset="$1"
     if [ "${ENABLE_TLS}" != true ] || [ "${AUTO_WOLFSSL}" != true ]; then
         return 0
     fi
 
-    if [[ "${preset}" == *"musl"* ]]; then
-        local arch="x86_64"
-        local target_abi="x86_64-linux-musl"
-        local lib_path="${POLAR_ROOT}/c/wolfssl-embedded/lib/libwolfssl.a"
+    local arch="x86_64"
+    local target_abi="x86_64-linux-musl"
+    local lib_path="${POLAR_ROOT}/c/wolfssl-embedded/lib/libwolfssl.a"
 
-        if [[ "${preset}" == *"arm64"* ]]; then
-            arch="aarch64"
-            target_abi="aarch64-linux-musl"
-            lib_path="${POLAR_ROOT}/c/wolfssl-embedded-aarch64/lib/libwolfssl.a"
-        fi
+    if [[ "${preset}" == *"arm64"* ]]; then
+        arch="aarch64"
+        target_abi="aarch64-linux-musl"
+        lib_path="${POLAR_ROOT}/c/wolfssl-embedded-aarch64/lib/libwolfssl.a"
+    fi
 
-        if [ ! -f "${lib_path}" ]; then
-            echo "===> Embedded wolfSSL (${arch}) static library missing at ${lib_path}."
-            echo "===> Automatically building embedded wolfSSL for ${target_abi}..."
-            "${SCRIPT_DIR}/build-embedded-wolfssl.sh" "${target_abi}"
-        fi
+    if [ ! -f "${lib_path}" ]; then
+        echo "===> Embedded wolfSSL (${arch}) static library missing at ${lib_path}."
+        echo "===> Automatically building embedded wolfSSL for ${target_abi}..."
+        build_embedded_wolfssl "${target_abi}"
     fi
 }
 
@@ -346,19 +348,14 @@ build_target() {
     ensure_wolfssl_for_target "${preset}"
 
     # Target-specific QUIC handling:
-    # On x86_64 Linux hosts, static ngtcp2/nghttp3 are typically available for x86_64.
-    # If cross-compiling to a foreign architecture (e.g. arm64/windows/macos) without
-    # target-specific ngtcp2 libs, automatically fall back to TLS-only so release succeeds.
+    # Static ngtcp2/nghttp3 are available natively on host (x86_64).
+    # If cross-compiling to arm64 without non-native static ngtcp2 libs,
+    # build with TLS (DoT/DoH) enabled and QUIC disabled.
     local target_quic="${ENABLE_QUIC}"
     local host_arch="$(uname -m)"
-    if [ "${target_quic}" = true ]; then
-        if [[ "${preset}" == *"arm64"* ]] && [ "${host_arch}" != "aarch64" ]; then
-            if [ ! -f "/usr/lib/aarch64-linux-gnu/libngtcp2.a" ]; then
-                echo "Notice: Non-native static ngtcp2 not detected for ${preset}; building with TLS (DoT/DoH) enabled, QUIC disabled."
-                target_quic=false
-            fi
-        elif [[ "${preset}" == *"windows"* ]] || [[ "${preset}" == *"darwin"* ]]; then
-            echo "Notice: Cross-platform QUIC libraries not present for ${preset}; building with TLS enabled, QUIC disabled."
+    if [ "${target_quic}" = true ] && [[ "${preset}" == *"arm64"* ]] && [ "${host_arch}" != "aarch64" ]; then
+        if [ ! -f "/usr/lib/aarch64-linux-gnu/libngtcp2.a" ]; then
+            echo "Notice: Non-native static ngtcp2 not detected for ${preset}; building with TLS (DoT/DoH) enabled, QUIC disabled."
             target_quic=false
         fi
     fi
@@ -388,29 +385,23 @@ build_target() {
         return 1
     fi
 
-    # Determine executable name
-    local ext=""
-    if [[ "${preset}" == *"windows"* ]]; then
-        ext=".exe"
-    fi
-
-    local built_bin="${POLAR_ROOT}/zig-out/bin/polardns${ext}"
+    local built_bin="${POLAR_ROOT}/zig-out/bin/polardns"
     if [ ! -f "${built_bin}" ]; then
         echo "Error: Built executable not found at ${built_bin}" >&2
         FAILED_TARGETS+=("${preset}")
         return 1
     fi
 
-    local out_bin_name="polardns-${preset}${ext}"
+    local out_bin_name="polardns-${preset}"
     if [ "${LEAN_BUILD}" = true ]; then
-        out_bin_name="polardns-lean-${preset}${ext}"
+        out_bin_name="polardns-lean-${preset}"
     fi
 
     local dest_bin="${DIST_DIR}/${out_bin_name}"
     cp "${built_bin}" "${dest_bin}"
     echo "Copied binary to: ${dest_bin}"
 
-    # Package archive (.tar.gz for Unix, .zip for Windows)
+    # Package archive (.tar.gz)
     if [ "${MAKE_ARCHIVE}" = true ]; then
         local archive_name="polardns-v${VERSION}-${preset}"
         if [ "${LEAN_BUILD}" = true ]; then
@@ -422,7 +413,7 @@ build_target() {
         mkdir -p "${temp_pkg_dir}"
 
         # Copy executable with clean name inside archive
-        cp "${built_bin}" "${temp_pkg_dir}/polardns${ext}"
+        cp "${built_bin}" "${temp_pkg_dir}/polardns"
 
         # Copy accompanying documentation and sample configs if present
         [ -f "${POLAR_ROOT}/LICENSE" ] && cp "${POLAR_ROOT}/LICENSE" "${temp_pkg_dir}/"
@@ -431,15 +422,9 @@ build_target() {
         [ -f "${POLAR_ROOT}/examples/config.yaml" ] && cp "${POLAR_ROOT}/examples/config.yaml" "${temp_pkg_dir}/"
         [ -f "${POLAR_ROOT}/examples/polardns.service" ] && cp "${POLAR_ROOT}/examples/polardns.service" "${temp_pkg_dir}/"
 
-        if [[ "${preset}" == *"windows"* ]]; then
-            local zip_out="${DIST_DIR}/${archive_name}.zip"
-            (cd "${temp_pkg_dir}" && zip -q -9 -r "${zip_out}" ./*)
-            echo "Packaged: ${zip_out}"
-        else
-            local tar_out="${DIST_DIR}/${archive_name}.tar.gz"
-            tar -czf "${tar_out}" -C "${temp_pkg_dir}" .
-            echo "Packaged: ${tar_out}"
-        fi
+        local tar_out="${DIST_DIR}/${archive_name}.tar.gz"
+        tar -czf "${tar_out}" -C "${temp_pkg_dir}" .
+        echo "Packaged: ${tar_out}"
 
         rm -rf "${temp_pkg_dir}"
     fi
@@ -468,7 +453,7 @@ fi
 # Print final summary table
 echo ""
 echo "======================================================================"
-echo " RELEASE BUILD SUMMARY"
+echo " RELEASE BUILD SUMMARY (STATIC MUSL ONLY)"
 echo "======================================================================"
 echo "Version: ${VERSION} (${COMMIT})"
 echo "Output:  ${DIST_DIR}"
@@ -477,14 +462,10 @@ printf "%-26s | %-10s | %-10s | %-10s\n" "Preset" "Status" "Binary Size" "Archiv
 printf "%-26s-+-%-10s-+-%-10s-+-%-10s\n" "--------------------------" "----------" "----------" "----------"
 
 for p in "${SELECTED_TARGETS[@]}"; do
-    ext=""
-    [[ "${p}" == *"windows"* ]] && ext=".exe"
-
-    bin_name="polardns-${p}${ext}"
-    [ "${LEAN_BUILD}" = true ] && bin_name="polardns-lean-${p}${ext}"
+    bin_name="polardns-${p}"
+    [ "${LEAN_BUILD}" = true ] && bin_name="polardns-lean-${p}"
 
     arch_name="polardns-v${VERSION}-${p}.tar.gz"
-    [[ "${p}" == *"windows"* ]] && arch_name="polardns-v${VERSION}-${p}.zip"
     [ "${LEAN_BUILD}" = true ] && arch_name="polardns-lean-v${VERSION}-${p}.tar.gz"
 
     if [ -f "${DIST_DIR}/${bin_name}" ]; then
@@ -502,6 +483,6 @@ if [ ${#FAILED_TARGETS[@]} -gt 0 ]; then
     echo "Warning: ${#FAILED_TARGETS[@]} target(s) failed to build: ${FAILED_TARGETS[*]}" >&2
     exit 1
 else
-    echo "All ${#SUCCESS_TARGETS[@]} target(s) built and packaged successfully."
+    echo "All ${#SUCCESS_TARGETS[@]} static musl target(s) built and packaged successfully."
     exit 0
 fi

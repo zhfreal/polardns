@@ -1565,8 +1565,9 @@ pub const PolarApp = struct {
         const tls_bind_ifaces = if (options.tls_bind_interfaces) true else if (!tls_has_override) options.bind_interfaces else false;
         const tls_bind_dyn = if (options.tls_bind_dynamic) true else if (!tls_has_override) options.bind_dynamic else false;
 
-        const need_initial_addrs = options.bind_interfaces or options.bind_dynamic or
-            (any_tls_enabled and (tls_bind_ifaces or tls_bind_dyn));
+        const should_expand_plain = effective_ifaces.items.len > 0 or options.bind_interfaces or options.bind_dynamic;
+        const should_expand_tls = any_tls_enabled and (effective_tls_ifaces.items.len > 0 or tls_bind_ifaces or tls_bind_dyn);
+        const need_initial_addrs = should_expand_plain or should_expand_tls;
         const initial_addrs: ?[]iface_watcher.NetEvent = if (need_initial_addrs)
             iface_watcher.queryInitialAddresses(allocator) catch null
         else
@@ -1613,6 +1614,43 @@ pub const PolarApp = struct {
                 effective_ifaces.items,
                 options.except_interface,
             );
+
+            var has_explicit_wildcard_plain = false;
+            for (options.bind_addr) |addr_str| {
+                if (IpAddr.parse(addr_str)) |ip| {
+                    if (isWildcardAddr(ip)) {
+                        has_explicit_wildcard_plain = true;
+                        break;
+                    }
+                } else if (SocketAddr.parse(addr_str, 0)) |sa| {
+                    if (isWildcardAddr(sa.ip)) {
+                        has_explicit_wildcard_plain = true;
+                        break;
+                    }
+                }
+            }
+
+            if (should_expand_plain and !has_explicit_wildcard_plain and initial_addrs != null) {
+                for (initial_addrs.?) |ev| {
+                    switch (ev) {
+                        .AddressAdded => |add| {
+                            if (add.is_deprecated) continue;
+                            if (options.no_ipv6_link_local and add.addr.isIpv6LinkLocal()) continue;
+                            const dev = add.getIface();
+                            if (isIfaceExcluded(dev, options.except_interface)) continue;
+                            if (effective_ifaces.items.len > 0 and !utils.isInterfaceAllowed(dev, effective_ifaces.items)) continue;
+                            const iface_arg: ?[]const u8 = if (options.bind_interfaces) dev else null;
+                            const ll_scope: ?u32 = if (add.addr.isIpv6LinkLocal() and add.ifindex > 0) add.ifindex else null;
+                            for (plain_specs_buf[0..plain_specs_len]) |spec| {
+                                for (spec.ports) |p| {
+                                    try appendSocketKeyUnique(allocator, &targets, SocketKey.initIp(.{ .ip = add.addr, .port = p, .scope_id = ll_scope }, spec.proto, iface_arg));
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
         }
 
         // Add TLS / QUIC listener targets ([listeners.tls])
@@ -1672,6 +1710,43 @@ pub const PolarApp = struct {
                 effective_tls_ifaces.items,
                 tls_except,
             );
+
+            var has_explicit_wildcard_tls = false;
+            for (tls_addrs) |addr_str| {
+                if (IpAddr.parse(addr_str)) |ip| {
+                    if (isWildcardAddr(ip)) {
+                        has_explicit_wildcard_tls = true;
+                        break;
+                    }
+                } else if (SocketAddr.parse(addr_str, 0)) |sa| {
+                    if (isWildcardAddr(sa.ip)) {
+                        has_explicit_wildcard_tls = true;
+                        break;
+                    }
+                }
+            }
+
+            if (should_expand_tls and !has_explicit_wildcard_tls and initial_addrs != null) {
+                for (initial_addrs.?) |ev| {
+                    switch (ev) {
+                        .AddressAdded => |add| {
+                            if (add.is_deprecated) continue;
+                            if (tls_no_ll and add.addr.isIpv6LinkLocal()) continue;
+                            const dev = add.getIface();
+                            if (isIfaceExcluded(dev, tls_except)) continue;
+                            if (effective_tls_ifaces.items.len > 0 and !utils.isInterfaceAllowed(dev, effective_tls_ifaces.items)) continue;
+                            const iface_arg: ?[]const u8 = if (tls_bind_ifaces) dev else null;
+                            const ll_scope: ?u32 = if (add.addr.isIpv6LinkLocal() and add.ifindex > 0) add.ifindex else null;
+                            for (tls_specs_buf[0..tls_specs_len]) |spec| {
+                                for (spec.ports) |p| {
+                                    try appendSocketKeyUnique(allocator, &targets, SocketKey.initIp(.{ .ip = add.addr, .port = p, .scope_id = ll_scope }, spec.proto, iface_arg));
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
         }
 
         // 8. Listener Manager initialization
@@ -1716,13 +1791,13 @@ pub const PolarApp = struct {
                 }
             }
         }
-        if (!dyn_allow_v4 and !dyn_allow_v6) {
+        if (effective_ifaces.items.len > 0 or (!dyn_allow_v4 and !dyn_allow_v6)) {
             dyn_allow_v4 = true;
             dyn_allow_v6 = true;
         }
         try lm.setDynamicConfig(.{
-            .bind_dynamic = options.bind_dynamic,
-            .tls_bind_dynamic = any_tls_enabled and tls_bind_dyn,
+            .bind_dynamic = options.bind_dynamic or effective_ifaces.items.len > 0,
+            .tls_bind_dynamic = any_tls_enabled and (tls_bind_dyn or effective_tls_ifaces.items.len > 0),
             .bind_interfaces = options.bind_interfaces,
             .tls_bind_interfaces = any_tls_enabled and tls_bind_ifaces,
             .interfaces = effective_ifaces.items,
@@ -1736,25 +1811,25 @@ pub const PolarApp = struct {
         });
         self.listener_mgr = lm;
 
-        // 9. Iface Watcher initialization (if bind_dynamic or tls_bind_dynamic)
-        if (options.bind_dynamic or (any_tls_enabled and tls_bind_dyn)) {
+        // 9. Iface Watcher initialization (if bind_dynamic or tls_bind_dynamic or interface list specified)
+        const plain_dyn = options.bind_dynamic or effective_ifaces.items.len > 0;
+        const tls_dyn = any_tls_enabled and (tls_bind_dyn or effective_tls_ifaces.items.len > 0);
+        if (plain_dyn or tls_dyn) {
             var watch_ifaces = std.ArrayListUnmanaged([]const u8).empty;
             defer watch_ifaces.deinit(allocator);
             var watch_except = std.ArrayListUnmanaged([]const u8).empty;
             defer watch_except.deinit(allocator);
 
-            const plain_watches_all = options.bind_dynamic and effective_ifaces.items.len == 0;
-            const tls_watches_all = any_tls_enabled and tls_bind_dyn and effective_tls_ifaces.items.len == 0;
+            const plain_watches_all = plain_dyn and effective_ifaces.items.len == 0;
+            const tls_watches_all = tls_dyn and effective_tls_ifaces.items.len == 0;
             if (!plain_watches_all and !tls_watches_all) {
-                if (options.bind_dynamic) {
+                if (plain_dyn) {
                     for (effective_ifaces.items) |dev| try watch_ifaces.append(allocator, dev);
                 }
-                if (any_tls_enabled and tls_bind_dyn) {
+                if (tls_dyn) {
                     for (effective_tls_ifaces.items) |dev| try watch_ifaces.append(allocator, dev);
                 }
             }
-            const plain_dyn = options.bind_dynamic;
-            const tls_dyn = any_tls_enabled and tls_bind_dyn;
             if (plain_dyn and tls_dyn) {
                 for (options.except_interface) |pat| {
                     for (tls_except) |tpat| {
@@ -5048,3 +5123,24 @@ test "PolarApp: checkLogRotation integrates match_logger and rotateFilesAtPath b
     // 2. checkLogRotation executes cleanly with match_logger integration
     app.checkLogRotation();
 }
+
+test "PolarApp: explicit interface expands listeners to matching interface IPs" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{
+        "-c",
+        "127.0.0.1:5353",
+        "-i",
+        "lo",
+        "-p",
+        "5354",
+    };
+    var options = try opt.Opt.parseArgs(allocator, &args);
+    defer options.deinit();
+
+    var app = try PolarApp.init(allocator, options);
+    defer app.deinit();
+
+    try std.testing.expect(app.listener_mgr != null);
+    try std.testing.expect(app.listener_mgr.?.targets.items.len > 0);
+}
+

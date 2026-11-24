@@ -484,15 +484,15 @@ pub const PolarApp = struct {
     fn checkUpstreamProtocolEnabled(up: upstream.UpstreamProtocol) !void {
         switch (up) {
             .dot => if (!build_info.enable_tls) {
-                std.debug.print("Error: DoT upstream (tls://) is configured, but TLS support is disabled in this build (rebuild with -Denable-tls=true).\n", .{});
+                std.debug.print("Error: DoT upstream (tls://) is configured, but TLS support is disabled in this build (rebuild with -Dtls=true).\n", .{});
                 return error.TlsSupportDisabled;
             },
             .doh => |h| if (std.mem.startsWith(u8, h.url, "https://") and !build_info.enable_tls) {
-                std.debug.print("Error: HTTPS DoH upstream ({s}) is configured, but TLS support is disabled in this build (rebuild with -Denable-tls=true).\n", .{h.url});
+                std.debug.print("Error: HTTPS DoH upstream ({s}) is configured, but TLS support is disabled in this build (rebuild with -Dtls=true).\n", .{h.url});
                 return error.TlsSupportDisabled;
             },
             .doq, .doh_h3 => if (!build_info.enable_upstream_h3) {
-                std.debug.print("Error: QUIC/DoH3/DoQ upstream is configured, but upstream QUIC support is disabled in this build (rebuild with -Denable-quic=true or -Denable-upstream-h3=true).\n", .{});
+                std.debug.print("Error: QUIC/DoH3/DoQ upstream is configured, but upstream QUIC support is disabled in this build (rebuild with -Dquic=true).\n", .{});
                 return error.QuicSupportDisabled;
             },
             else => {},
@@ -509,15 +509,15 @@ pub const PolarApp = struct {
 
     pub fn validateCompileTimeOptions(options: opt.Opt) !void {
         if (options.enable_dot and !build_info.enable_server_dot) {
-            std.debug.print("Error: DoT listener is configured, but DoT server support is disabled in this build (rebuild with -Denable-tls=true or -Denable-server-dot=true).\n", .{});
+            std.debug.print("Error: DoT listener is configured, but DoT server support is disabled in this build (rebuild with -Dtls=true).\n", .{});
             return error.TlsSupportDisabled;
         }
         if (options.enable_doh and !build_info.enable_server_doh) {
-            std.debug.print("Error: DoH listener is configured, but DoH server support is disabled in this build (rebuild with -Denable-tls=true or -Denable-server-doh=true).\n", .{});
+            std.debug.print("Error: DoH listener is configured, but DoH server support is disabled in this build (rebuild with -Dtls=true).\n", .{});
             return error.TlsSupportDisabled;
         }
         if ((options.enable_doh3 or options.enable_doq) and !build_info.enable_server_h3) {
-            std.debug.print("Error: DoH3/DoQ listeners are configured, but QUIC server support is disabled in this build (rebuild with -Denable-quic=true or -Denable-server-h3=true).\n", .{});
+            std.debug.print("Error: DoH3/DoQ listeners are configured, but QUIC server support is disabled in this build (rebuild with -Dquic=true).\n", .{});
             return error.QuicSupportDisabled;
         }
 
@@ -689,13 +689,13 @@ pub const PolarApp = struct {
 
         // Warn only if TLS/QUIC listeners are enabled without compile-time support (run/main fail fast)
         if (options.enable_dot and !build_info.enable_server_dot and self.shouldLog(.warn)) {
-            std.debug.print("Warning: DoT listener is configured, but server DoT support is disabled in this build (rebuild with -Denable-server-dot=true).\n", .{});
+            std.debug.print("Warning: DoT listener is configured, but server DoT support is disabled in this build (rebuild with -Dtls=true).\n", .{});
         }
         if (options.enable_doh and !build_info.enable_server_doh and self.shouldLog(.warn)) {
-            std.debug.print("Warning: DoH listener is configured, but server DoH support is disabled in this build (rebuild with -Denable-server-doh=true).\n", .{});
+            std.debug.print("Warning: DoH listener is configured, but server DoH support is disabled in this build (rebuild with -Dtls=true).\n", .{});
         }
         if ((options.enable_doh3 or options.enable_doq) and !build_info.enable_server_h3 and self.shouldLog(.warn)) {
-            std.debug.print("Warning: DoH3/DoQ listeners are configured, but server HTTP/3/QUIC support is disabled in this build (rebuild with -Denable-server-h3=true).\n", .{});
+            std.debug.print("Warning: DoH3/DoQ listeners are configured, but server HTTP/3/QUIC support is disabled in this build (rebuild with -Dquic=true).\n", .{});
         }
 
         // 1. Resolve default tag (register custom default tag if needed)
@@ -3622,7 +3622,7 @@ pub fn main(init: std.process.Init) !void {
     var app = PolarApp.init(allocator, options) catch |err| {
         std.debug.print("FATAL: PolarApp.init failed: {s}\n", .{@errorName(err)});
         if (@errorReturnTrace()) |trace| {
-            std.debug.dumpStackTrace(trace.*);
+            std.debug.dumpErrorReturnTrace(trace);
         }
         return err;
     };
@@ -3636,7 +3636,7 @@ pub fn main(init: std.process.Init) !void {
     app.run() catch |err| {
         std.debug.print("FATAL: app.run failed: {s}\n", .{@errorName(err)});
         if (@errorReturnTrace()) |trace| {
-            std.debug.dumpStackTrace(trace.*);
+            std.debug.dumpErrorReturnTrace(trace);
         }
         return err;
     };

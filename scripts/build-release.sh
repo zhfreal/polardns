@@ -34,7 +34,7 @@ if [ ! -x "${ZIG_BIN}" ]; then
 fi
 
 # Detect PolarDNS version and commit
-VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.1")"
+VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
 COMMIT="$(cd "${POLAR_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
 # Target Presets
@@ -509,8 +509,8 @@ build_target() {
         "build"
         "-Dtarget-preset=${preset}"
         "-Doptimize=${OPTIMIZE}"
-        "-Denable-tls=${ENABLE_TLS}"
-        "-Denable-quic=${target_quic}"
+        "-Dtls=${ENABLE_TLS}"
+        "-Dquic=${target_quic}"
     )
 
     if [ "${LEAN_BUILD}" = true ]; then

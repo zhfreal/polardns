@@ -98,7 +98,7 @@ pub fn sanitizeServerString(allocator: std.mem.Allocator, input: []const u8) ![]
 pub const Opt = struct {
     config_file: ?[]const u8 = null,
     workspace: ?[]const u8 = null,
-    user_agent: []const u8 = "PolarDNS/1.23.1",
+    user_agent: []const u8 = "PolarDNS/1.23.2",
     user_agent_explicit: bool = false,
     user_agent_owned: bool = false,
 
@@ -1954,7 +1954,7 @@ pub const Opt = struct {
             \\Options:
             \\  -C, --config <FILE>              Config file path (.toml or .yaml)
             \\  -w, --workspace <DIR>            Workspace base directory for resolving relative paths
-            \\      --user-agent <STR>           User-Agent header string (alias: --user_agent) [default: PolarDNS/1.23.1]
+            \\      --user-agent <STR>           User-Agent header string (alias: --user_agent) [default: PolarDNS/1.23.2]
             \\  -b, -a, --bind-addr <ADDRS>      Bind addresses (aliases: --bind-address, --listen-address) [default: 127.0.0.1]
             \\  -p, -l, --port <PORTS>           DNS listener ports, comma-separated (aliases: --bind-port, --dns-port) [default: 53]
             \\  -L, --listen <ENDPOINT>          Listen on specific endpoint(s), comma-separated (e.g. 127.0.0.1:53, unix:/sock)
@@ -2914,7 +2914,7 @@ test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no do
         "--user-agent",
         "TempUA",
         "--user-agent",
-        "PolarDNS/1.23.1",
+        "PolarDNS/1.23.2",
         "--doh-path",
         "/dns-query",
         "--filter-qtype",
@@ -2936,7 +2936,7 @@ test "opt: explicit CLI defaults, extend merge, timeout_ms precedence, and no do
 
     // Explicit CLI defaults preserved
     try std.testing.expectEqualStrings("direct", opt.default_tag);
-    try std.testing.expectEqualStrings("PolarDNS/1.23.1", opt.user_agent);
+    try std.testing.expectEqualStrings("PolarDNS/1.23.2", opt.user_agent);
     try std.testing.expectEqualStrings("/dns-query", opt.doh_path);
     // --timeout-ms always takes precedence over -o
     try std.testing.expectEqual(@as(u32, 750), opt.timeout_ms);

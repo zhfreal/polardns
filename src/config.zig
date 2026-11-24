@@ -11,7 +11,7 @@
 const std = @import("std");
 const os_compat = @import("os_compat.zig");
 const build_info = @import("build_info");
-const tomlc = struct {
+const tomlc = if (build_info.enable_toml) struct {
     pub const toml_table_t = opaque {};
     pub const toml_array_t = opaque {};
     pub const toml_timestamp_t = opaque {};
@@ -39,6 +39,20 @@ const tomlc = struct {
     pub extern "c" fn toml_int_in(tab: ?*const toml_table_t, key: [*:0]const u8) toml_datum_t;
     pub extern "c" fn toml_array_in(tab: ?*const toml_table_t, key: [*:0]const u8) ?*toml_array_t;
     pub extern "c" fn toml_table_in(tab: ?*const toml_table_t, key: [*:0]const u8) ?*toml_table_t;
+} else struct {
+    pub const toml_table_t = opaque {};
+    pub const toml_array_t = opaque {};
+    pub const toml_timestamp_t = opaque {};
+    pub const toml_datum_t = extern struct {
+        ok: c_int,
+        u: extern union {
+            ts: ?*anyopaque,
+            s: [*:0]u8,
+            b: c_int,
+            i: i64,
+            d: f64,
+        },
+    };
 };
 
 // --------------------------------------------------------------------------------

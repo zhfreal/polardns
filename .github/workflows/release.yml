@@ -1,0 +1,455 @@
+name: Release & Package Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+      - released
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.23.2 or v1.24.0-rc.1). Defaults to v<pkg_version> from build.zig."
+        required: false
+        default: ""
+      release_type:
+        description: "Release lifecycle mode"
+        type: choice
+        required: true
+        default: "release"
+        options:
+          - prerelease
+          - release
+          - publish
+      publish_repo:
+        description: "Update GitHub Pages APT & RPM repositories (requires GPG_PRIVATE_KEY secret)"
+        type: boolean
+        required: true
+        default: true
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      repo_channel: ${{ steps.meta.outputs.repo_channel }}
+      should_publish_repo: ${{ steps.meta.outputs.should_publish_repo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          REL_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TYPE: ${{ inputs.release_type }}
+          INPUT_PUBLISH_REPO: ${{ inputs.publish_repo }}
+        run: |
+          set -euo pipefail
+          default_ver="$(grep -o 'pkg_version = "[^"]*"' build.zig | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
+
+          if [ "${EVENT_NAME}" = "release" ]; then
+            tag="${REL_TAG}"
+            is_pre="${REL_PRERELEASE}"
+            pub_repo="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+            if [ -z "${tag}" ]; then
+              tag="v${default_ver}"
+            fi
+            if [ "${INPUT_TYPE}" = "prerelease" ]; then
+              is_pre="true"
+            else
+              is_pre="false"
+            fi
+            pub_repo="${INPUT_PUBLISH_REPO}"
+          else
+            tag="${REF_NAME}"
+            ver_tmp="${tag#v}"
+            if [[ "${ver_tmp}" == *-* ]]; then
+              is_pre="true"
+            else
+              is_pre="false"
+            fi
+            pub_repo="true"
+          fi
+
+          version="${tag#v}"
+          if [ "${is_pre}" = "true" ]; then
+            channel="testing"
+          else
+            channel="stable"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "is_prerelease=${is_pre}"
+            echo "repo_channel=${channel}"
+            echo "should_publish_repo=${pub_repo}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved: tag=${tag}, version=${version}, prerelease=${is_pre}, channel=${channel}, publish_repo=${pub_repo}"
+
+  build-binaries:
+    name: Build ${{ matrix.preset }} (Full + Lean)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: linux-amd64-musl
+            os: linux
+            arch: x86_64
+          - preset: linux-amd64v3-musl
+            os: linux
+            arch: x86_64
+          - preset: linux-arm64-musl
+            os: linux
+            arch: aarch64
+          - preset: windows-amd64
+            os: windows
+            arch: x86_64
+          - preset: windows-amd64v3
+            os: windows
+            arch: x86_64
+          - preset: windows-arm64
+            os: windows
+            arch: aarch64
+          - preset: darwin-amd64
+            os: macos
+            arch: x86_64
+          - preset: darwin-amd64v3
+            os: macos
+            arch: x86_64
+          - preset: darwin-arm64
+            os: macos
+            arch: aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config xz-utils zip curl ca-certificates
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Cache embedded static crypto & QUIC libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            c/wolfssl-embedded*
+            c/ngtcp2-embedded*
+            c/nghttp3-embedded*
+          key: deps-${{ runner.os }}-${{ matrix.os }}-${{ matrix.arch }}-wolfssl-v5.9.1-ngtcp2-v1.16.0-nghttp3-v1.12.0-zig-0.17.1
+
+      - name: Build Full and Lean binaries
+        run: |
+          ./scripts/build-release.sh \
+            --variant both \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --no-checksum \
+            --dist-dir dist-bin \
+            "${{ matrix.preset }}"
+
+      - name: Upload built binaries and archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.preset }}
+          path: dist-bin/*
+          if-no-files-found: error
+
+  build-packages:
+    name: Build Universal .deb and .rpm Packages
+    needs: [prepare, build-binaries]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm dpkg-dev gnupg file
+
+      - name: Download Linux amd64 and arm64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-linux-am*-musl
+          path: dist-bin
+          merge-multiple: true
+
+      - name: Import GPG key if configured
+        id: gpg
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "has_gpg=false" >> "${GITHUB_OUTPUT}"
+            echo "gpg_fpr=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          echo "has_gpg=true" >> "${GITHUB_OUTPUT}"
+          echo "gpg_fpr=${fpr}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build universal .deb packages (Debian 12+, Ubuntu 20.04+)
+        run: |
+          ./scripts/build-deb.sh \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --variant all \
+            --arch all \
+            --bin-dir dist-bin \
+            --out-dir dist-pkg/deb
+
+      - name: Build universal .rpm packages (RHEL 8+, CentOS Stream 9+, Fedora 43+)
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          sign_args=()
+          if [ "${{ steps.gpg.outputs.has_gpg }}" = "true" ]; then
+            if [ -n "${GPG_PASSPHRASE}" ]; then
+              printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase "%s" -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
+                "${{ steps.gpg.outputs.gpg_fpr }}" "${GPG_PASSPHRASE}" > ~/.rpmmacros
+            fi
+            sign_args+=(--sign-gpg "${{ steps.gpg.outputs.gpg_fpr }}")
+          fi
+
+          ./scripts/build-rpm.sh \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --arch all \
+            --bin-dir dist-bin \
+            --out-dir dist-pkg/rpm \
+            "${sign_args[@]}"
+          rm -f ~/.rpmmacros
+
+      - name: Upload .deb packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-deb
+          path: dist-pkg/deb/*.deb
+          if-no-files-found: error
+
+      - name: Upload .rpm packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-rpm
+          path: dist-pkg/rpm/*.rpm
+          if-no-files-found: error
+
+  verify-packages:
+    name: Verify Install on ${{ matrix.name }}
+    needs: [prepare, build-packages]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-12
+            image: debian:12
+            kind: deb
+          - name: ubuntu-20.04
+            image: ubuntu:20.04
+            kind: deb
+          - name: ubuntu-24.04
+            image: ubuntu:24.04
+            kind: deb
+          - name: rockylinux-8
+            image: rockylinux:8
+            kind: rpm
+          - name: centos-stream-9
+            image: quay.io/centos/centos:stream9
+            kind: rpm
+          - name: fedora-43
+            image: fedora:43
+            kind: rpm
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ matrix.kind }}
+          path: pkg
+
+      - name: Test package install, user, config, systemd unit & capabilities in ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.kind }}" = "deb" ]; then
+            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends /pkg/polardns_*_amd64.deb
+              id polardns
+              getent passwd polardns | grep -E "/usr/sbin/nologin|/bin/false"
+              test -f /usr/lib/systemd/system/polardns.service
+              grep -q "User=polardns" /usr/lib/systemd/system/polardns.service
+              grep -q "CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW" /usr/lib/systemd/system/polardns.service
+              test "$(stat -c "%a %G" /etc/polardns/config.toml)" = "640 polardns"
+              getcap /usr/bin/polardns | grep -q "cap_net_bind_service"
+              getcap /usr/bin/polardns | grep -q "cap_net_admin"
+              getcap /usr/bin/polardns | grep -q "cap_net_raw"
+              /usr/bin/polardns --version
+              timeout 2 /usr/bin/polardns --config /etc/polardns/config.toml || [ $? -eq 124 ]
+
+              # Verify upgrade/switch to lean preserves /etc/polardns/config.toml
+              echo "# keep-user-config" >> /etc/polardns/config.toml
+              apt-get install -y --no-install-recommends /pkg/polardns-lean_*_amd64.deb
+              grep -q "# keep-user-config" /etc/polardns/config.toml
+              /usr/bin/polardns --version | grep -q "features: tls,toml,wolfssl"
+              apt-get purge -y polardns-lean
+            '
+          else
+            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
+              pkg_mgr="dnf"
+              command -v dnf >/dev/null 2>&1 || pkg_mgr="yum"
+              rpm -qp --requires /pkg/polardns-*.x86_64.rpm | (! grep -E "libc\.so|libdl\.so")
+              rpm -qp --qf "[%{FILENAMES} %{FILECAPS}\n]" /pkg/polardns-*.x86_64.rpm | grep "/usr/bin/polardns" | grep -q "cap_net_bind_service"
+              "${pkg_mgr}" install -y /pkg/polardns-*.x86_64.rpm
+              id polardns
+              getent passwd polardns | grep -q "/usr/sbin/nologin"
+              test -f /usr/lib/systemd/system/polardns.service
+              grep -q "User=polardns" /usr/lib/systemd/system/polardns.service
+              grep -q "CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW" /usr/lib/systemd/system/polardns.service
+              test "$(stat -c "%a %G" /etc/polardns/config.toml)" = "640 polardns"
+              getcap /usr/bin/polardns | grep -q "cap_net_bind_service"
+              getcap /usr/bin/polardns | grep -q "cap_net_admin"
+              getcap /usr/bin/polardns | grep -q "cap_net_raw"
+              /usr/bin/polardns --version
+              timeout 2 /usr/bin/polardns --config /etc/polardns/config.toml || [ $? -eq 124 ]
+              "${pkg_mgr}" remove -y polardns
+            '
+          fi
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-binaries, build-packages, verify-packages]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Collect all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+
+      - name: Flatten assets and generate SHA256SUMS.txt
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find all-artifacts -type f ! -name 'SHA256SUMS.txt*' -exec mv -t release-assets/ {} +
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS.txt
+          )
+          if [ -n "${GPG_PRIVATE_KEY}" ]; then
+            printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+            fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+            if [ -n "${GPG_PASSPHRASE}" ]; then
+              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "${fpr}" --armor --detach-sign -o release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+            else
+              gpg --batch --yes --pinentry-mode loopback --local-user "${fpr}" --armor --detach-sign -o release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+            fi
+          fi
+          ls -lh release-assets/
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: PolarDNS ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          draft: false
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-repo:
+    name: Update GitHub Pages APT & RPM Repositories (${{ needs.prepare.outputs.repo_channel }})
+    needs: [prepare, build-packages, publish-release]
+    if: needs.prepare.outputs.should_publish_repo == 'true' && secrets.GPG_PRIVATE_KEY != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install APT & RPM repo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c gnupg rpm xz-utils python3
+
+      - name: Download built .deb and .rpm packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist-pkg
+          merge-multiple: true
+
+      - name: Fetch existing gh-pages repository if present
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" repo-site
+          else
+            mkdir -p repo-site
+          fi
+
+      - name: Update signed APT & RPM metadata
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          owner="${{ github.repository_owner }}"
+          repo_name="${{ github.event.repository.name }}"
+          base_url="https://${owner}.github.io/${repo_name}"
+
+          ./scripts/update-pkg-repo.sh \
+            --repo-dir repo-site \
+            --channel "${{ needs.prepare.outputs.repo_channel }}" \
+            --deb-dir dist-pkg \
+            --rpm-dir dist-pkg \
+            --gpg-key "${fpr}" \
+            --base-url "${base_url}"
+
+      - name: Publish gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd repo-site
+          rm -rf .git
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(repo): update ${{ needs.prepare.outputs.repo_channel }} packages for ${{ needs.prepare.outputs.tag }}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:refs/heads/gh-pages

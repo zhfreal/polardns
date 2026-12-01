@@ -317,7 +317,78 @@ zig build test
 
 ---
 
-## 📦 Systemd Service Deployment
+## 📦 Package Installation (APT / DNF / `.deb` / `.rpm`)
+
+Pre-built static musl packages automatically create the dedicated `polardns` system user, install `/etc/polardns/config.toml` and `/usr/lib/systemd/system/polardns.service`, grant `CAP_NET_BIND_SERVICE`, `CAP_NET_ADMIN`, and `CAP_NET_RAW` on both the systemd unit and `/usr/bin/polardns`, and start PolarDNS listening on `127.0.0.1:1054` / `[::1]:1054`.
+
+### Debian 12+ / Ubuntu 20.04+ (APT Repository)
+
+```bash
+curl -fsSL https://zhfreal.github.io/polardns/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/polardns-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/polardns-archive-keyring.gpg] https://zhfreal.github.io/polardns/apt stable main" | sudo tee /etc/apt/sources.list.d/polardns.list
+sudo apt-get update
+sudo apt-get install -y polardns       # Full-featured (DoT/DoH/DoQ/DoH3, YAML, ipset, regex)
+# Or lean build (tls,toml,wolfssl):
+# sudo apt-get install -y polardns-lean
+```
+
+For prerelease builds, use the `testing` suite instead of `stable`.
+
+### RHEL 8+ / CentOS Stream 9+ / Fedora 43+ (DNF / YUM Repository)
+
+```bash
+sudo curl -fsSL https://zhfreal.github.io/polardns/rpm/polardns.repo -o /etc/yum.repos.d/polardns.repo
+sudo dnf install -y polardns
+```
+
+For prerelease builds, use `https://zhfreal.github.io/polardns/rpm/polardns-testing.repo`.
+
+### Standalone `.deb` / `.rpm` Installation
+
+Download `.deb` or `.rpm` files from [GitHub Releases](https://github.com/zhfreal/polardns/releases):
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install ./polardns_<version>-1_amd64.deb
+
+# RHEL / CentOS / Fedora
+sudo dnf install ./polardns-<version>-1.x86_64.rpm
+```
+
+After installation, customize `/etc/polardns/config.toml` (e.g., set `bind_port = [53]` or configure interfaces/upstreams) and restart:
+
+```bash
+sudoedit /etc/polardns/config.toml
+sudo systemctl restart polardns
+```
+
+---
+
+## 🔧 Maintainer Release & Repository Setup
+
+To enable signed APT/RPM repository publishing on GitHub Pages (`gh-pages`):
+
+1. **Generate an RSA-4096 GPG signing key** (with SHA-256/SHA-512 preferences for RHEL 8+ and Fedora 43 `rpm-sequoia` compatibility):
+   ```bash
+   gpg --full-generate-key  # RSA 4096, SHA256/SHA512
+   gpg --armor --export-secret-keys <KEY_FINGERPRINT> > private.asc
+   ```
+2. **Add GitHub Actions Secrets** in `Settings → Secrets and variables → Actions`:
+   - `GPG_PRIVATE_KEY`: Contents of `private.asc`
+   - `GPG_PASSPHRASE`: Key passphrase (leave unset/empty if key has no passphrase)
+3. **Enable GitHub Pages** in `Settings → Pages`:
+   - Source: **Deploy from a branch** → Branch: `gh-pages` / `(root)`
+
+Local package building:
+```bash
+./scripts/build-release.sh --variant both --musl
+./scripts/build-deb.sh --variant all --arch all
+./scripts/build-rpm.sh --arch all
+```
+
+---
+
+## 📦 Manual Systemd Service Deployment
 
 A sample systemd service file is provided at [`examples/polardns.service`](examples/polardns.service).
 

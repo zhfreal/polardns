@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test-and-lint:
+    name: Zig Tests, Cross Check & ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Run Zig unit tests
+        run: zig build test
+
+      - name: Object-compile cross TLS+QUIC targets
+        run: zig build check-cross-tls
+
+      - name: Lint packaging and release scripts
+        run: |
+          shellcheck scripts/build-release.sh scripts/build-deb.sh scripts/build-rpm.sh scripts/update-pkg-repo.sh
+          shellcheck -s sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm

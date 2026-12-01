@@ -485,7 +485,7 @@ pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnm
     ensureWsa();
     // GAA_FLAG_SKIP_ANYCAST (0x2) | GAA_FLAG_SKIP_MULTICAST (0x4) | GAA_FLAG_SKIP_DNS_SERVER (0x8)
     const flags: u32 = 0x0002 | 0x0004 | 0x0008;
-    const addr_align: std.mem.Alignment = .fromByteUnits(@alignOf(WinC.IP_ADAPTER_ADDRESSES_LH));
+    const addr_align: std.mem.Alignment = comptime .fromByteUnits(@alignOf(WinC.IP_ADAPTER_ADDRESSES_LH));
     var buf_len: u32 = 16384;
     var buf = try allocator.alignedAlloc(u8, addr_align, buf_len);
     defer allocator.free(buf);
@@ -638,6 +638,7 @@ fn mapPosixErrno(err: c_int) PortableLinux.E {
             23 => .NFILE,
             24 => .MFILE,
             28 => .NOSPC,
+            30 => .ROFS,
             32 => .PIPE,
             34 => .RANGE,
             35 => .AGAIN,
@@ -880,6 +881,7 @@ pub const PortableLinux = struct {
         NFILE = 23,
         MFILE = 24,
         NOSPC = 28,
+        ROFS = 30,
         PIPE = 32,
         RANGE = 34,
         NAMETOOLONG = 36,
@@ -926,8 +928,9 @@ pub const PortableLinux = struct {
     };
 
     pub const AT = struct {
-        pub const FDCWD: i32 = -100;
-        pub const REMOVEDIR: u32 = 0x200;
+        pub const FDCWD: i32 = if (is_macos) -2 else -100;
+        pub const SYMLINK_NOFOLLOW: u32 = if (is_macos) 0x0020 else 0x100;
+        pub const REMOVEDIR: u32 = if (is_macos) 0x0080 else 0x200;
     };
 
     pub const O = packed struct(u32) {
@@ -939,7 +942,8 @@ pub const PortableLinux = struct {
         TRUNC: bool = false,
         APPEND: bool = false,
         NONBLOCK: bool = false,
-        _pad2: u7 = 0,
+        _pad2: u6 = 0,
+        NOFOLLOW: bool = false,
         CLOEXEC: bool = false,
         _pad3: u12 = 0,
 
@@ -1422,13 +1426,14 @@ pub const PortableLinux = struct {
         return 0;
     }
 
-    pub fn statx(dirfd: i32, path: [*:0]const u8, _: u32, _: anytype, sx: *Statx) usize {
+    pub fn statx(dirfd: i32, path: [*:0]const u8, flags: u32, _: anytype, sx: *Statx) usize {
         if (is_macos) {
             var st: std.c.Stat = undefined;
-            const rc = if (dirfd == AT.FDCWD)
+            const at_flags: u32 = flags & AT.SYMLINK_NOFOLLOW;
+            const rc = if (dirfd == AT.FDCWD and at_flags == 0)
                 std.c.stat(path, &st)
             else
-                std.c.fstatat(dirfd, path, &st, 0);
+                std.c.fstatat(dirfd, path, &st, at_flags);
             if (rc != 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
             const mt = st.mtime();
             sx.* = .{

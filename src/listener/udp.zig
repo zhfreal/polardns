@@ -522,7 +522,8 @@ pub const UdpServer = struct {
             if (signed_n >= 12 and signed_n <= buf.len) {
                 const client_addr = parseSockAddrStorageLen(&from_sa, msg.namelen);
                 const query_slice = buf[0..@intCast(signed_n)];
-                const fb_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msg.flags, &ctrl_buf, msg.controllen);
+                const msg_flags: u32 = if (@TypeOf(msg.flags) == u32) msg.flags else @bitCast(msg.flags);
+                const fb_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msg_flags, &ctrl_buf, msg.controllen);
                 if (self.handler(self.handler_ctx, query_slice, client_addr, true, &resp_buf)) |resp_len| {
                     if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
                         self.sendReply(

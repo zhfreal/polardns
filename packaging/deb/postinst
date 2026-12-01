@@ -1,0 +1,73 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group polardns >/dev/null 2>&1; then
+            groupadd --system polardns
+        fi
+        if ! getent passwd polardns >/dev/null 2>&1; then
+            useradd --system \
+                --gid polardns \
+                --home-dir /var/lib/polardns \
+                --no-create-home \
+                --shell /usr/sbin/nologin \
+                --comment "PolarDNS service user" \
+                polardns
+        fi
+
+        install -d -m 0755 -o root -g polardns /etc/polardns
+        install -d -m 0750 -o polardns -g polardns \
+            /etc/polardns/rules \
+            /var/lib/polardns \
+            /var/cache/polardns \
+            /var/log/polardns
+
+        if [ -f /etc/polardns/config.toml ]; then
+            chown root:polardns /etc/polardns/config.toml
+            chmod 0640 /etc/polardns/config.toml
+        fi
+
+        if command -v setcap >/dev/null 2>&1; then
+            if ! setcap 'cap_net_bind_service,cap_net_admin,cap_net_raw=+ep' /usr/bin/polardns; then
+                echo "Warning: Failed to set file capabilities on /usr/bin/polardns (unsupported filesystem or unprivileged container)." >&2
+            fi
+        else
+            echo "Warning: setcap not found; /usr/bin/polardns relies on systemd AmbientCapabilities." >&2
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            if [ -z "${2:-}" ]; then
+                systemctl enable --now polardns.service || true
+            else
+                systemctl try-restart polardns.service || true
+            fi
+        fi
+
+        cat <<'EOF'
+------------------------------------------------------------------------
+PolarDNS installed!
+  - Service user : polardns (system account)
+  - Config file  : /etc/polardns/config.toml
+  - Default bind : 127.0.0.1:1054, [::1]:1054
+
+Next steps:
+  1. Edit /etc/polardns/config.toml to customize listeners (e.g. port 53,
+     interface binding), upstreams, and routing rules.
+  2. Apply changes:
+       sudo systemctl restart polardns
+     Check logs:
+       sudo journalctl -u polardns -f
+------------------------------------------------------------------------
+EOF
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

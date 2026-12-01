@@ -161,6 +161,7 @@ pub fn build(b: *std.Build) void {
     const optimize = if (lean and !has_explicit_opt) .small else std_optimize;
 
     const pkg_version = "1.23.2";
+    const effective_version = b.option([]const u8, "version", "Override PolarDNS version string") orelse pkg_version;
 
     // Git commit detection
     const commit = getGitCommit(b);
@@ -292,7 +293,7 @@ pub fn build(b: *std.Build) void {
     };
 
     const opts_cfg = BuildOptionsCfg{
-        .pkg_version = pkg_version,
+        .pkg_version = effective_version,
         .commit = commit,
         .default_features = default_features,
         .lean = lean,
@@ -454,42 +455,87 @@ pub fn build(b: *std.Build) void {
                     mod.linkSystemLibrary("bcrypt", .{});
                 }
                 const is_x86_64 = mod.resolved_target != null and mod.resolved_target.?.result.cpu.arch == .x86_64;
+                const is_linux = os_tag == .linux;
                 if (with_quic) {
+                    const plat_ngtcp2_lib = builder.fmt("c/ngtcp2-embedded-{s}-{s}/lib/libngtcp2.a", .{ os_name, arch_name });
+                    const plat_ngtcp2_inc = builder.fmt("c/ngtcp2-embedded-{s}-{s}/include", .{ os_name, arch_name });
+                    const arch_ngtcp2_lib = builder.fmt("c/ngtcp2-embedded-{s}/lib/libngtcp2.a", .{arch_name});
+                    const arch_ngtcp2_inc = builder.fmt("c/ngtcp2-embedded-{s}/include", .{arch_name});
+                    const has_plat_ngtcp2 = fileExists(builder, plat_ngtcp2_lib);
+                    const has_arch_ngtcp2 = fileExists(builder, arch_ngtcp2_lib);
+                    const has_default_ngtcp2 = fileExists(builder, "c/ngtcp2-embedded/lib/libngtcp2.a");
+
+                    const plat_nghttp3_lib = builder.fmt("c/nghttp3-embedded-{s}-{s}/lib/libnghttp3.a", .{ os_name, arch_name });
+                    const plat_nghttp3_inc = builder.fmt("c/nghttp3-embedded-{s}-{s}/include", .{ os_name, arch_name });
+                    const arch_nghttp3_lib = builder.fmt("c/nghttp3-embedded-{s}/lib/libnghttp3.a", .{arch_name});
+                    const arch_nghttp3_inc = builder.fmt("c/nghttp3-embedded-{s}/include", .{arch_name});
+                    const has_plat_nghttp3 = fileExists(builder, plat_nghttp3_lib);
+                    const has_arch_nghttp3 = fileExists(builder, arch_nghttp3_lib);
+                    const has_default_nghttp3 = fileExists(builder, "c/nghttp3-embedded/lib/libnghttp3.a");
+
                     if (crypto.ngtcp2_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                    } else if (is_x86_64) {
+                    } else if (has_plat_ngtcp2) {
+                        mod.addIncludePath(builder.path(plat_ngtcp2_inc));
+                    } else if (has_arch_ngtcp2) {
+                        mod.addIncludePath(builder.path(arch_ngtcp2_inc));
+                    } else if (has_default_ngtcp2) {
+                        mod.addIncludePath(builder.path("c/ngtcp2-embedded/include"));
+                    } else if (is_linux and is_x86_64) {
                         mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
+
                     if (crypto.nghttp3_include_dir) |inc_dir| {
                         mod.addIncludePath(.{ .cwd_relative = inc_dir });
-                    } else if (is_x86_64) {
+                    } else if (has_plat_nghttp3) {
+                        mod.addIncludePath(builder.path(plat_nghttp3_inc));
+                    } else if (has_arch_nghttp3) {
+                        mod.addIncludePath(builder.path(arch_nghttp3_inc));
+                    } else if (has_default_nghttp3) {
+                        mod.addIncludePath(builder.path("c/nghttp3-embedded/include"));
+                    } else if (is_linux and is_x86_64) {
                         mod.addIncludePath(.{ .cwd_relative = "/usr/include" });
                     }
+
                     if (crypto.ngtcp2_lib_dir) |lib_dir| {
                         mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libngtcp2.a", .{lib_dir}) });
-                    } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libngtcp2.a")) {
+                    } else if (has_plat_ngtcp2) {
+                        mod.addObjectFile(builder.path(plat_ngtcp2_lib));
+                    } else if (has_arch_ngtcp2) {
+                        mod.addObjectFile(builder.path(arch_ngtcp2_lib));
+                    } else if (has_default_ngtcp2) {
+                        mod.addObjectFile(builder.path("c/ngtcp2-embedded/lib/libngtcp2.a"));
+                    } else if (is_linux and is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libngtcp2.a")) {
                         mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libngtcp2.a" });
                     } else {
                         mod.linkSystemLibrary("ngtcp2", .{ .preferred_link_mode = .static });
                     }
+
                     if (crypto.nghttp3_lib_dir) |lib_dir| {
                         mod.addObjectFile(.{ .cwd_relative = builder.fmt("{s}/libnghttp3.a", .{lib_dir}) });
-                    } else if (is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libnghttp3.a")) {
+                    } else if (has_plat_nghttp3) {
+                        mod.addObjectFile(builder.path(plat_nghttp3_lib));
+                    } else if (has_arch_nghttp3) {
+                        mod.addObjectFile(builder.path(arch_nghttp3_lib));
+                    } else if (has_default_nghttp3) {
+                        mod.addObjectFile(builder.path("c/nghttp3-embedded/lib/libnghttp3.a"));
+                    } else if (is_linux and is_x86_64 and fileExists(builder, "/usr/lib/x86_64-linux-gnu/libnghttp3.a")) {
                         mod.addObjectFile(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu/libnghttp3.a" });
                     } else {
                         mod.linkSystemLibrary("nghttp3", .{ .preferred_link_mode = .static });
                     }
+
                     mod.addIncludePath(builder.path("c/ngtcp2_wolfssl"));
                     const quic_c_flags: []const []const u8 = if (os_tag == .windows)
                         (if (is_small)
-                            &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-DWIN32", "-D_WIN32_WINNT=0x0601", "-DWIN32_LEAN_AND_MEAN" }
+                            &.{ "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-DWIN32", "-DWIN32_LEAN_AND_MEAN", "-DNGTCP2_STATICLIB", "-DNGHTTP3_STATICLIB" }
                         else
-                            &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections", "-DWIN32", "-D_WIN32_WINNT=0x0601", "-DWIN32_LEAN_AND_MEAN" })
+                            &.{ "-std=c11", "-O2", "-ffunction-sections", "-fdata-sections", "-DWIN32", "-DWIN32_LEAN_AND_MEAN", "-DNGTCP2_STATICLIB", "-DNGHTTP3_STATICLIB" })
                     else
                         (if (is_small)
-                            &.{ "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections", "-DHAVE_NETINET_IN_H", "-DHAVE_ARPA_INET_H" }
+                            &.{ "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections", "-DHAVE_NETINET_IN_H", "-DHAVE_ARPA_INET_H" }
                         else
-                            &.{ "-std=c99", "-O2", "-ffunction-sections", "-fdata-sections", "-DHAVE_NETINET_IN_H", "-DHAVE_ARPA_INET_H" });
+                            &.{ "-std=c11", "-O2", "-ffunction-sections", "-fdata-sections", "-DHAVE_NETINET_IN_H", "-DHAVE_ARPA_INET_H" });
                     mod.addCSourceFile(.{
                         .file = builder.path("c/ngtcp2_wolfssl/shared.c"),
                         .flags = quic_c_flags,
@@ -723,8 +769,14 @@ pub fn build(b: *std.Build) void {
 
 fn fileExists(b: *std.Build, path: []const u8) bool {
     if (b.root.access(b.graph.io, path, .{})) |_| {
+        if (std.fs.path.isAbsolute(path)) {
+            b.dependOnFileMetadata(.{ .cwd_relative = path });
+        } else {
+            b.dependOnFileMetadata(b.path(path));
+        }
         return true;
     } else |_| {
+        b.graph.poisonCache();
         return false;
     }
 }

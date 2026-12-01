@@ -19,6 +19,10 @@ zig-out/
 /c/wolfssl-embedded-x86_64/
 /c/wolfssl-embedded-windows-*/
 /c/wolfssl-embedded-macos-*/
+/c/ngtcp2-embedded*/
+/c/nghttp3-embedded*/
+/packaging/build/
+/dist-pkg/
 /release/
 
 # Build output

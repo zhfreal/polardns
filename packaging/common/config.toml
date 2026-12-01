@@ -1,0 +1,68 @@
+# PolarDNS Initial Configuration
+# Installed at /etc/polardns/config.toml
+# Full reference & advanced examples: /usr/share/doc/polardns/examples/config.toml
+#
+# After editing this file, restart the service:
+#   sudo systemctl restart polardns
+
+workspace = "/etc/polardns"
+
+[listeners]
+# Default listener binds loopback on port 1054 to avoid conflicts with systemd-resolved.
+# Change bind_port to [53] (or add LAN interfaces) when ready to serve network clients.
+# Non-root capabilities (CAP_NET_BIND_SERVICE, CAP_NET_ADMIN, CAP_NET_RAW) are already granted.
+bind_addr = ["127.0.0.1", "::1"]
+bind_port = [1054]
+# interface = ["eth0"]
+# bind_interfaces = false
+# bind_dynamic = false
+udp_only = false
+
+[upstreams.direct]
+# Domestic / direct DNS servers
+servers = ["223.5.5.5", "119.29.29.29"]
+all = false
+
+[upstreams.proxy]
+# Encrypted DNS upstreams for matched proxy domains
+servers = [
+    "tls://1.1.1.1:853",
+    "https://1.1.1.1/dns-query",
+]
+all = false
+
+[upstreams.fallback]
+# Bootstrap resolver used to resolve upstream hostnames (IP literals only)
+servers = ["223.5.5.5", "1.1.1.1"]
+all = false
+
+# Default routing rule (first match wins; see examples/config.toml for rule files & custom groups)
+# [[rules]]
+# type = "upstream"
+# domains = ["DOMAIN-SUFFIX,google.com", "DOMAIN-SUFFIX,github.com"]
+# tag = "proxy"
+
+[[rules]]
+type = "default"
+tag = "direct"
+
+[hosts]
+hosts_file = "/etc/hosts"
+
+[cache]
+size = 4096
+stale = 86400
+refresh = 20
+nodata_ttl = 60
+cleanup_interval = 600
+db_path = "/var/cache/polardns/cache.db"
+
+[ssl]
+# Uses system CA bundle automatically when ca_certs is omitted.
+# Debian/Ubuntu: "/etc/ssl/certs/ca-certificates.crt"
+# RHEL/Fedora:   "/etc/pki/tls/certs/ca-bundle.crt"
+cert_verify = true
+
+[logging]
+log_level = "info"
+verbose = false

@@ -1,0 +1,47 @@
+[Unit]
+Description=PolarDNS - High-Performance Rule-Based DNS Proxy and Router
+Documentation=https://github.com/zhfreal/polardns
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=polardns
+Group=polardns
+ExecStart=/usr/bin/polardns --config /etc/polardns/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=1048576
+
+# Non-root capabilities:
+# - CAP_NET_BIND_SERVICE: bind low ports (<1024, e.g. 53, 443, 853)
+# - CAP_NET_ADMIN: SO_MARK outbound routing and ipset/nftables netlink updates
+# - CAP_NET_RAW: SO_BINDTODEVICE interface binding (required on Linux <5.7 / Ubuntu 20.04)
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+
+# Runtime, state, cache, and log directories owned by polardns:polardns
+RuntimeDirectory=polardns
+RuntimeDirectoryMode=0750
+StateDirectory=polardns
+StateDirectoryMode=0750
+CacheDirectory=polardns
+CacheDirectoryMode=0750
+LogsDirectory=polardns
+LogsDirectoryMode=0750
+ReadWritePaths=-/etc/polardns/rules
+
+# Service hardening
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

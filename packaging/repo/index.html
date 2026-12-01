@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PolarDNS Package Repository (APT &amp; DNF/YUM)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --code-bg: #020617;
+      --border: #334155;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --code-bg: #f1f5f9;
+        --border: #cbd5e1;
+      }
+    }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 2rem 1rem;
+      line-height: 1.6;
+    }
+    main {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.25rem 1.5rem;
+      margin-bottom: 1.25rem;
+    }
+    h1, h2, h3 {
+      margin-top: 0;
+    }
+    a {
+      color: var(--accent);
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1rem;
+      overflow-x: auto;
+      font-size: 0.9rem;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .muted {
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>PolarDNS Linux Package Repository</h1>
+    <p class="muted">
+      Official signed APT and DNF/YUM repositories for
+      <a href="https://github.com/zhfreal/polardns">PolarDNS</a>
+      (static musl builds with systemd service, <code>polardns</code> user, and Linux capabilities).
+    </p>
+
+    <div class="card">
+      <h2>Debian 12+ / Ubuntu 20.04+ (APT)</h2>
+      <p>Supported architectures: <code>amd64</code>, <code>arm64</code>. Packages: <code>polardns</code> (full) and <code>polardns-lean</code> (<code>tls,toml,wolfssl</code>).</p>
+      <h3>Stable Channel</h3>
+      <pre><code>curl -fsSL https://zhfreal.github.io/polardns/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/polardns-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/polardns-archive-keyring.gpg] https://zhfreal.github.io/polardns/apt stable main" | sudo tee /etc/apt/sources.list.d/polardns.list
+sudo apt-get update
+sudo apt-get install -y polardns   # or: polardns-lean</code></pre>
+      <h3>Testing Channel (Prereleases)</h3>
+      <pre><code>echo "deb [signed-by=/usr/share/keyrings/polardns-archive-keyring.gpg] https://zhfreal.github.io/polardns/apt testing main" | sudo tee /etc/apt/sources.list.d/polardns-testing.list
+sudo apt-get update
+sudo apt-get install -y polardns</code></pre>
+    </div>
+
+    <div class="card">
+      <h2>RHEL 8+ / CentOS Stream 9+ / Fedora 43+ (DNF / YUM)</h2>
+      <p>Supported architectures: <code>x86_64</code>, <code>aarch64</code>.</p>
+      <h3>Stable Channel</h3>
+      <pre><code>sudo curl -fsSL https://zhfreal.github.io/polardns/rpm/polardns.repo -o /etc/yum.repos.d/polardns.repo
+sudo dnf install -y polardns</code></pre>
+      <h3>Testing Channel (Prereleases)</h3>
+      <pre><code>sudo curl -fsSL https://zhfreal.github.io/polardns/rpm/polardns-testing.repo -o /etc/yum.repos.d/polardns-testing.repo
+sudo dnf install -y polardns</code></pre>
+    </div>
+
+    <div class="card">
+      <h2>Post-Install Configuration</h2>
+      <p>
+        PolarDNS starts automatically as the dedicated <code>polardns</code> system user on
+        <code>127.0.0.1:1054</code> and <code>[::1]:1054</code> with
+        <code>CAP_NET_BIND_SERVICE</code>, <code>CAP_NET_ADMIN</code>, and <code>CAP_NET_RAW</code>.
+      </p>
+      <pre><code>sudoedit /etc/polardns/config.toml
+sudo systemctl restart polardns
+sudo journalctl -u polardns -f</code></pre>
+      <p>
+        Standalone binaries and packages are also published on
+        <a href="https://github.com/zhfreal/polardns/releases">GitHub Releases</a>.
+      </p>
+    </div>
+  </main>
+</body>
+</html>

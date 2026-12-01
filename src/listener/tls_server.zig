@@ -785,6 +785,8 @@ pub const c = if (!enable_server_tls) struct {
     pub const SSL_CTX = opaque {};
     pub const SSL = opaque {};
     pub const SSL_METHOD = opaque {};
+    pub const SSL_CIPHER = opaque {};
+    pub const WOLFSSL_STACK = opaque {};
 
     pub const SSL_FILETYPE_PEM: c_int = 1;
     pub const SSL_CTRL_MODE: c_int = 33;
@@ -815,6 +817,8 @@ pub const c = if (!enable_server_tls) struct {
     pub extern "c" fn wolfSSL_CTX_free(ctx: *SSL_CTX) void;
     pub extern "c" fn wolfSSL_CTX_use_certificate_chain_file(ctx: *SSL_CTX, file: [*:0]const u8) c_int;
     pub extern "c" fn wolfSSL_CTX_use_PrivateKey_file(ctx: *SSL_CTX, file: [*:0]const u8, @"type": c_int) c_int;
+    pub extern "c" fn wolfSSL_CTX_use_certificate_buffer(ctx: *SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
+    pub extern "c" fn wolfSSL_CTX_use_PrivateKey_buffer(ctx: *SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
     pub extern "c" fn wolfSSL_CTX_check_private_key(ctx: *const SSL_CTX) c_int;
     pub extern "c" fn wolfSSL_CTX_set_min_proto_version(ctx: *SSL_CTX, version: c_int) c_int;
     pub extern "c" fn wolfSSL_CTX_set_mode(ctx: *SSL_CTX, mode: c_long) c_long;
@@ -848,8 +852,14 @@ pub const c = if (!enable_server_tls) struct {
     pub extern "c" fn wolfSSL_pending(ssl: *const SSL) c_int;
     pub extern "c" fn wolfSSL_shutdown(ssl: *SSL) c_int;
     pub extern "c" fn wolfSSL_get_error(ssl: *const SSL, ret: c_int) c_int;
+    pub extern "c" fn wolfSSL_get_ciphers_compat(ssl: *const SSL) ?*WOLFSSL_STACK;
+    pub extern "c" fn wolfSSL_sk_SSL_CIPHER_num(sk: *const WOLFSSL_STACK) c_int;
+    pub extern "c" fn wolfSSL_sk_SSL_CIPHER_value(sk: *WOLFSSL_STACK, i: c_int) ?*SSL_CIPHER;
+    pub extern "c" fn wolfSSL_CIPHER_get_name(cipher: *const SSL_CIPHER) ?[*:0]const u8;
+    pub extern "c" fn wolfSSL_sk_SSL_CIPHER_free(sk: *WOLFSSL_STACK) void;
     pub extern "c" fn wolfSSL_get_servername(ssl: *const SSL, @"type": u8) ?[*:0]const u8;
     pub extern "c" fn wolfSSL_set_SSL_CTX(ssl: *SSL, ctx: *SSL_CTX) ?*SSL_CTX;
+    pub extern "c" fn wolfSSL_set_cipher_list(ssl: *SSL, list: [*:0]const u8) c_int;
     pub extern "c" fn wolfSSL_get0_alpn_selected(ssl: *const SSL, data: *?[*]const u8, len: *c_uint) void;
     pub extern "c" fn wolfSSL_ERR_clear_error() void;
 
@@ -1175,6 +1185,14 @@ pub const matchesDomainList = CertCodecs.matchesDomainList;
 pub const extractCertDomainsFromDer = CertCodecs.extractCertDomainsFromDer;
 pub const extractCertDomains = CertCodecs.extractCertDomains;
 
+// wolfSSL's wolfSSL_CTX_set_cipher_list controls both TLS 1.3 and TLS 1.2 suites,
+// so TLS 1.3 suites must be listed explicitly alongside the TLS 1.2 AEAD PFS suites.
+const TLS13_AND_TLS12_AEAD_PFS_CIPHERS: [*:0]const u8 =
+    "TLS13-AES128-GCM-SHA256:TLS13-AES256-GCM-SHA384:TLS13-CHACHA20-POLY1305-SHA256:" ++
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:" ++
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:" ++
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+
 const TlsCtxHelpers = if (enable_server_tls) struct {
     fn loadCtxCertAndKey(allocator: std.mem.Allocator, ctx: *c.SSL_CTX, cert_path: []const u8, key_path: []const u8) !void {
         const cf_z = try dupeZ(allocator, cert_path);
@@ -1206,15 +1224,10 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         arg: ?*anyopaque,
     ) callconv(.c) c_int;
 
-    const TLS12_AEAD_PFS_CIPHERS: [*:0]const u8 =
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:" ++
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:" ++
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
-
     fn configureSslCtx(ctx: *c.SSL_CTX, min_ver: c_long, alpn_cb: AlpnSelectFn) void {
         _ = c.SSL_CTX_ctrl(ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, null);
         if (min_ver <= 0x0303) {
-            _ = c.wolfSSL_CTX_set_cipher_list(ctx, TLS12_AEAD_PFS_CIPHERS);
+            _ = c.wolfSSL_CTX_set_cipher_list(ctx, TLS13_AND_TLS12_AEAD_PFS_CIPHERS);
         }
         _ = c.SSL_CTX_ctrl(ctx, c.SSL_CTRL_MODE, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, null);
         _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_IGNORE_UNEXPECTED_EOF);
@@ -1362,6 +1375,9 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
             for (server.sni_entries.items) |entry| {
                 if (entry.matches(sni)) {
                     _ = c.SSL_set_SSL_CTX(ssl.?, entry.ctx);
+                    if (enable_tls12_feature and server.tls_config.enable_tls12) {
+                        _ = c.wolfSSL_set_cipher_list(ssl.?, TLS13_AND_TLS12_AEAD_PFS_CIPHERS);
+                    }
                     return c.SSL_TLSEXT_ERR_OK;
                 }
             }
@@ -4488,4 +4504,140 @@ test "HPACK bounds check rejects huge string length without intCast panic" {
     // Literal without indexing, static name idx 4 (:path), string length > 2^32 (0x7F + varint > 0xFFFFFFFF)
     const bad = [_]u8{ 0x04, 0x7F, 0x80, 0x80, 0x80, 0x80, 0x10 };
     try std.testing.expectError(error.UnexpectedEof, decodeHpackHeaders(allocator, &bad));
+}
+
+fn expectWolfsslConfiguredCiphers(min_ver: c_long, expected: []const []const u8) !void {
+    if (comptime !enable_server_tls) return;
+
+    const noopAlpn = struct {
+        fn select(
+            _: ?*c.SSL,
+            _: [*c][*c]const u8,
+            _: [*c]u8,
+            _: [*c]const u8,
+            _: c_uint,
+            _: ?*anyopaque,
+        ) callconv(.c) c_int {
+            return c.SSL_TLSEXT_ERR_NOACK;
+        }
+    }.select;
+
+    _ = c.wolfSSL_Init();
+    const meth = c.TLS_server_method() orelse return error.TlsInitFailed;
+    const ctx = c.SSL_CTX_new(meth) orelse return error.TlsInitFailed;
+    defer c.SSL_CTX_free(ctx);
+
+    const test_cert_pem =
+        "-----BEGIN CERTIFICATE-----\n" ++
+        "MIIBfTCCASOgAwIBAgIUe1DeHRnSaG+2takm+YoeqD/HEtMwCgYIKoZIzj0EAwIw\n" ++
+        "FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTA0MjMyOFoXDTM2MTEyODA0\n" ++
+        "MjMyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n" ++
+        "AQcDQgAECZZCISdpej+E0cuSSKdAi6DIIkDnVWXfMMqPCJm+8qTcyHwm7d2783rw\n" ++
+        "iqcmbURo7TrV3Bw8074FKKz5HXsxRKNTMFEwHQYDVR0OBBYEFIAkWfP1bVS6cMKw\n" ++
+        "Cor2EyjqYBomMB8GA1UdIwQYMBaAFIAkWfP1bVS6cMKwCor2EyjqYBomMA8GA1Ud\n" ++
+        "EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgBlxiUcxpnVYWfy0hvf6PJg4H\n" ++
+        "Iu3UcbYUeZDJHHuyOfoCIQCo8qybuha4dIQ5ggBT/lpOog8NJuQgaJBGCT97/eDY\n" ++
+        "Cw==\n" ++
+        "-----END CERTIFICATE-----\n";
+    const test_key_pem =
+        "-----BEGIN PRIVATE KEY-----\n" ++
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY0kKubjaoSVP67dt\n" ++
+        "F+dk6fwqiSMaq0TwRjsJ+SZS4/ihRANCAAQJlkIhJ2l6P4TRy5JIp0CLoMgiQOdV\n" ++
+        "Zd8wyo8Imb7ypNzIfCbt3bvzevCKpyZtRGjtOtXcHDzTvgUorPkdezFE\n" ++
+        "-----END PRIVATE KEY-----\n";
+    try std.testing.expectEqual(@as(c_int, 1), c.wolfSSL_CTX_use_certificate_buffer(ctx, test_cert_pem.ptr, @intCast(test_cert_pem.len), c.SSL_FILETYPE_PEM));
+    try std.testing.expectEqual(@as(c_int, 1), c.wolfSSL_CTX_use_PrivateKey_buffer(ctx, test_key_pem.ptr, @intCast(test_key_pem.len), c.SSL_FILETYPE_PEM));
+
+    TlsCtxHelpers.configureSslCtx(ctx, min_ver, noopAlpn);
+
+    const ssl = c.SSL_new(ctx) orelse return error.TlsInitFailed;
+    defer c.SSL_free(ssl);
+
+    const sk = c.wolfSSL_get_ciphers_compat(ssl) orelse return error.TestUnexpectedResult;
+    defer c.wolfSSL_sk_SSL_CIPHER_free(sk);
+
+    const count = c.wolfSSL_sk_SSL_CIPHER_num(sk);
+    try std.testing.expectEqual(@as(c_int, @intCast(expected.len)), count);
+
+    var seen: [16]bool = @splat(false);
+    std.debug.assert(expected.len <= seen.len);
+
+    var i: c_int = 0;
+    while (i < count) : (i += 1) {
+        const cipher = c.wolfSSL_sk_SSL_CIPHER_value(sk, i) orelse return error.TestUnexpectedResult;
+        const name_ptr = c.wolfSSL_CIPHER_get_name(cipher) orelse return error.TestUnexpectedResult;
+        const cipher_name = std.mem.span(name_ptr);
+
+        var matched_idx: ?usize = null;
+        for (expected, 0..) |exp, idx| {
+            if (std.mem.eql(u8, cipher_name, exp)) {
+                matched_idx = idx;
+                break;
+            }
+        }
+        try std.testing.expect(matched_idx != null);
+        seen[matched_idx.?] = true;
+    }
+
+    for (0..expected.len) |idx| {
+        try std.testing.expect(seen[idx]);
+    }
+}
+
+test "TLS13_AND_TLS12_AEAD_PFS_CIPHERS includes TLS 1.3 and only AEAD PFS TLS 1.2 suites" {
+    const expected = [_][]const u8{
+        "TLS13-AES128-GCM-SHA256",
+        "TLS13-AES256-GCM-SHA384",
+        "TLS13-CHACHA20-POLY1305-SHA256",
+        "ECDHE-ECDSA-AES128-GCM-SHA256",
+        "ECDHE-RSA-AES128-GCM-SHA256",
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+        "ECDHE-ECDSA-CHACHA20-POLY1305",
+        "ECDHE-RSA-CHACHA20-POLY1305",
+    };
+
+    var seen: [expected.len]bool = @splat(false);
+    var total: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.span(TLS13_AND_TLS12_AEAD_PFS_CIPHERS), ':');
+    while (it.next()) |suite| {
+        total += 1;
+        var matched: ?usize = null;
+        for (expected, 0..) |exp, idx| {
+            if (std.mem.eql(u8, suite, exp)) {
+                matched = idx;
+                break;
+            }
+        }
+        try std.testing.expect(matched != null);
+        seen[matched.?] = true;
+    }
+
+    try std.testing.expectEqual(expected.len, total);
+    for (seen) |s| {
+        try std.testing.expect(s);
+    }
+}
+
+test "configureSslCtx with TLS 1.2 enabled keeps TLS 1.3 and TLS 1.2 AEAD ciphers" {
+    if (comptime !enable_server_tls) return;
+    const expected = [_][]const u8{
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    };
+    try expectWolfsslConfiguredCiphers(0x0303, &expected);
+}
+
+test "configureSslCtx with TLS 1.3 only keeps all 3 TLS 1.3 suites" {
+    if (comptime !enable_server_tls) return;
+    const expected = [_][]const u8{
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+    };
+    try expectWolfsslConfiguredCiphers(0x0304, &expected);
 }

@@ -1,0 +1,53 @@
+name: Setup Zig
+description: Download, verify, cache, and configure Zig toolchain without Node.js 20 dependencies
+
+inputs:
+  version:
+    description: Zig version to install
+    required: false
+    default: "0.17.1"
+  sha256:
+    description: Expected SHA-256 checksum of the Linux x86_64 tarball
+    required: false
+    default: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Cache Zig toolchain
+      id: zig-cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.tool_cache }}/zig-${{ inputs.version }}
+        key: zig-x86_64-linux-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Download and extract Zig
+      if: steps.zig-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ZIG_VER: ${{ inputs.version }}
+        ZIG_SHA256: ${{ inputs.sha256 }}
+        ZIG_DEST: ${{ runner.tool_cache }}/zig-${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        tarball="zig-x86_64-linux-${ZIG_VER}.tar.xz"
+        url="https://ziglang.org/download/${ZIG_VER}/${tarball}"
+        tmp_tar="${RUNNER_TEMP}/${tarball}"
+
+        curl -fsSL --retry 3 --retry-delay 2 -o "${tmp_tar}" "${url}"
+        if [ -n "${ZIG_SHA256}" ]; then
+          printf '%s  %s\n' "${ZIG_SHA256}" "${tmp_tar}" | sha256sum -c -
+        fi
+
+        rm -rf "${ZIG_DEST}"
+        mkdir -p "${ZIG_DEST}"
+        tar -xJf "${tmp_tar}" -C "${ZIG_DEST}" --strip-components=1
+        rm -f "${tmp_tar}"
+
+    - name: Add Zig to PATH
+      shell: bash
+      env:
+        ZIG_DEST: ${{ runner.tool_cache }}/zig-${{ inputs.version }}
+      run: |
+        echo "${ZIG_DEST}" >> "${GITHUB_PATH}"
+        "${ZIG_DEST}/zig" version

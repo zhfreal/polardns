@@ -185,6 +185,8 @@ jobs:
     name: Build Universal .deb and .rpm Packages
     needs: [prepare, build-binaries]
     runs-on: ubuntu-24.04
+    outputs:
+      has_gpg: ${{ steps.gpg.outputs.has_gpg }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -391,7 +393,7 @@ jobs:
   publish-repo:
     name: Update GitHub Pages APT & RPM Repositories (${{ needs.prepare.outputs.repo_channel }})
     needs: [prepare, build-packages, publish-release]
-    if: needs.prepare.outputs.should_publish_repo == 'true' && secrets.GPG_PRIVATE_KEY != ''
+    if: needs.prepare.outputs.should_publish_repo == 'true' && needs.build-packages.outputs.has_gpg == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository

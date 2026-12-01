@@ -239,6 +239,9 @@ jobs:
             if [ -n "${GPG_PASSPHRASE}" ]; then
               printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase "%s" -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
                 "${{ steps.gpg.outputs.gpg_fpr }}" "${GPG_PASSPHRASE}" > ~/.rpmmacros
+            else
+              printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
+                "${{ steps.gpg.outputs.gpg_fpr }}" > ~/.rpmmacros
             fi
             sign_args+=(--sign-gpg "${{ steps.gpg.outputs.gpg_fpr }}")
           fi

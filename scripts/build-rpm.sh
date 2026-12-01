@@ -232,7 +232,7 @@ build_one_rpm() {
             "${out_rpm}"
     fi
 
-    echo "===> Built: ${out_rpm} ($(ls -lh "${out_rpm}" | awk '{print $5}'))"
+    echo "===> Built: ${out_rpm} ($(du -h "${out_rpm}" | awk '{print $1}'))"
 }
 
 for a in "${ARCHES[@]}"; do

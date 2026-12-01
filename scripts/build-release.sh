@@ -784,8 +784,6 @@ build_target_variant() {
         out_bin_name="polardns-lean-${preset}${ext}"
         archive_name="polardns-lean-v${VERSION}-${preset}"
     fi
-    local archive_ext=".tar.gz"
-    [[ "${preset}" == *"windows"* ]] && archive_ext=".zip"
 
     echo "Running: ${ZIG_BIN} ${zig_args[*]}"
     if ! "${ZIG_BIN}" "${zig_args[@]}"; then
@@ -843,7 +841,7 @@ build_target_variant() {
     fi
 
     local bsize
-    bsize="$(ls -lh "${dest_bin}" | awk '{print $5}')"
+    bsize="$(du -h "${dest_bin}" | awk '{print $1}')"
     local asize="-"
 
     # Package archive (.tar.gz for Unix/macOS, .zip for Windows)
@@ -866,12 +864,12 @@ build_target_variant() {
         if [[ "${preset}" == *"windows"* ]]; then
             local zip_out="${DIST_DIR}/${archive_name}.zip"
             (cd "${temp_pkg_dir}" && zip -q -9 -r "${zip_out}" ./*)
-            asize="$(ls -lh "${zip_out}" | awk '{print $5}')"
+            asize="$(du -h "${zip_out}" | awk '{print $1}')"
             echo "Packaged: ${zip_out}"
         else
             local tar_out="${DIST_DIR}/${archive_name}.tar.gz"
             tar -czf "${tar_out}" -C "${temp_pkg_dir}" .
-            asize="$(ls -lh "${tar_out}" | awk '{print $5}')"
+            asize="$(du -h "${tar_out}" | awk '{print $1}')"
             echo "Packaged: ${tar_out}"
         fi
 

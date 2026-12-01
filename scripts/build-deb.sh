@@ -326,10 +326,9 @@ EOF
     local out_deb="${OUT_DIR}/${pkg_name}_${FULL_DEB_VERSION}_${arch}.deb"
     # Force XZ compression + root ownership for Debian 12+ and Ubuntu 20.04+ compatibility
     dpkg-deb --root-owner-group -Zxz --build "${stage_dir}" "${out_deb}"
-    echo "===> Built: ${out_deb} ($(ls -lh "${out_deb}" | awk '{print $5}'))"
+    echo "===> Built: ${out_deb} ($(du -h "${out_deb}" | awk '{print $1}'))"
 }
 
-BUILT_DEBS=()
 for v in "${VARIANTS[@]}"; do
     for a in "${ARCHES[@]}"; do
         build_one_deb "${v}" "${a}"

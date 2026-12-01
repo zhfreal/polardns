@@ -199,7 +199,7 @@ jobs:
       - name: Download Linux amd64 and arm64 binaries
         uses: actions/download-artifact@v4
         with:
-          pattern: bin-linux-am*-musl
+          pattern: bin-linux-*-musl
           path: dist-bin
           merge-multiple: true
 

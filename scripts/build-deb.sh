@@ -149,6 +149,12 @@ esac
 
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+if [ "${BUILD_BINARIES}" = true ]; then
+    mkdir -p "${BIN_DIR}"
+fi
+if [ -d "${BIN_DIR}" ]; then
+    BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
+fi
 
 resolve_binary_path() {
     local var="$1"

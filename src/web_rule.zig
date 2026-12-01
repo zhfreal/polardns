@@ -1256,10 +1256,20 @@ pub fn deinitGlobal() void {
     }
 }
 
+fn testWebRulePath(buf: *[512]u8, rel: []const u8) []const u8 {
+    const pid: i64 = if (comptime os_compat.is_linux) @intCast(std.os.linux.getpid()) else 0;
+    if (os_compat.is_windows) {
+        return std.fmt.bufPrint(buf, "polardns_test_webrule_{d}/{s}", .{ pid, rel }) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "/tmp/polardns_test_webrule_{d}/{s}", .{ pid, rel }) catch unreachable;
+}
+
 test "web_rule file utils" {
     if (!build_info.enable_web_rule) return;
-    const test_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/sub/rules.txt" else "/tmp/polardns_test_webrule/sub/rules.txt";
-    const test_tmp: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/sub/rules.txt.tmp" else "/tmp/polardns_test_webrule/sub/rules.txt.tmp";
+    var path_buf: [512]u8 = undefined;
+    var tmp_buf: [512]u8 = undefined;
+    const test_path = testWebRulePath(&path_buf, "sub/rules.txt");
+    const test_tmp = testWebRulePath(&tmp_buf, "sub/rules.txt.tmp");
 
     defer {
         removeFile(test_tmp);
@@ -1294,7 +1304,8 @@ test "web_rule file utils" {
 
 test "web_rule startup placeholder creation on failure" {
     if (!build_info.enable_web_rule) return;
-    const missing_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/missing/rule.txt" else "/tmp/polardns_test_webrule/missing/rule.txt";
+    var missing_buf: [512]u8 = undefined;
+    const missing_path = testWebRulePath(&missing_buf, "missing/rule.txt");
     defer removeFile(missing_path);
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1368,7 +1379,8 @@ test "web_rule fetchRule local server" {
 
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/rules.txt", .{port});
-    const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/downloaded.txt" else "/tmp/polardns_test_webrule/downloaded.txt";
+    var dest_buf: [512]u8 = undefined;
+    const dest_path = testWebRulePath(&dest_buf, "downloaded.txt");
     defer removeFile(dest_path);
 
     try fetchRule(std.testing.allocator, &client, url, dest_path, "PolarDNS/1.23.0");
@@ -1441,8 +1453,10 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
         var url_buf: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/big.txt", .{port});
-        const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/oversize.txt" else "/tmp/polardns_test_webrule/oversize.txt";
-        const tmp_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/oversize.txt.tmp" else "/tmp/polardns_test_webrule/oversize.txt.tmp";
+        var dest_buf: [512]u8 = undefined;
+        var tmp_buf: [512]u8 = undefined;
+        const dest_path = testWebRulePath(&dest_buf, "oversize.txt");
+        const tmp_path = testWebRulePath(&tmp_buf, "oversize.txt.tmp");
         defer {
             removeFile(dest_path);
             removeFile(tmp_path);
@@ -1495,7 +1509,8 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
         var url_buf: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/slow.txt", .{port});
-        const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/slow.txt" else "/tmp/polardns_test_webrule/slow.txt";
+        var dest_buf: [512]u8 = undefined;
+        const dest_path = testWebRulePath(&dest_buf, "slow.txt");
         defer removeFile(dest_path);
 
         try std.testing.expectError(error.Timeout, fetchRuleWithOptions(allocator, &client, url, dest_path, "PolarDNS/1.0", 100, MAX_RULE_DOWNLOAD_SIZE, -1));
@@ -1507,9 +1522,11 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
         const seg_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         const seg_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         const seg_d = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-        const long_dir = "/tmp/polardns_test_webrule/" ++ seg_a ++ "/" ++ seg_b ++ "/" ++ seg_c ++ "/" ++ seg_d;
-        const long_file = long_dir ++ "/rule.txt";
-        const long_tmp = long_file ++ ".tmp";
+        var long_buf: [640]u8 = undefined;
+        var long_tmp_buf: [640]u8 = undefined;
+        const pid: i64 = if (comptime os_compat.is_linux) @intCast(std.os.linux.getpid()) else 0;
+        const long_file = std.fmt.bufPrint(&long_buf, "/tmp/polardns_test_webrule_{d}/{s}/{s}/{s}/{s}/rule.txt", .{ pid, seg_a, seg_b, seg_c, seg_d }) catch unreachable;
+        const long_tmp = std.fmt.bufPrint(&long_tmp_buf, "{s}.tmp", .{long_file}) catch unreachable;
         defer {
             removeFile(long_file);
             removeFile(long_tmp);
@@ -1520,8 +1537,10 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
 
     // 4. checkAndFetchStartup skips existing file when refresh == 0
     {
-        const existing_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/norefresh.txt" else "/tmp/polardns_test_webrule/norefresh.txt";
-        const existing_tmp: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/norefresh.txt.tmp" else "/tmp/polardns_test_webrule/norefresh.txt.tmp";
+        var existing_buf: [512]u8 = undefined;
+        var existing_tmp_buf: [512]u8 = undefined;
+        const existing_path = testWebRulePath(&existing_buf, "norefresh.txt");
+        const existing_tmp = testWebRulePath(&existing_tmp_buf, "norefresh.txt.tmp");
         defer removeFile(existing_path);
         try writeFileAtomic(existing_tmp, existing_path, "kept.example\n");
 
@@ -1601,7 +1620,8 @@ test "web_rule size cap, timeout, long path, and refresh=0 guard" {
         initClientProxies(&client, proxy_arena.allocator());
         try std.testing.expect(client.http_proxy != null);
 
-        const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/proxied.txt" else "/tmp/polardns_test_webrule/proxied.txt";
+        var dest_buf: [512]u8 = undefined;
+        const dest_path = testWebRulePath(&dest_buf, "proxied.txt");
         defer removeFile(dest_path);
         try fetchRule(allocator, &client, "http://rules.example.invalid/list.txt", dest_path, "PolarDNS/1.0");
         try std.testing.expect(getFileMtime(dest_path) != null);
@@ -1669,7 +1689,8 @@ test "web_rule redirect watchdog safety and WebRuleWorker immediate stop" {
 
         var url_buf: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/old", .{port});
-        const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/redirected.txt" else "/tmp/polardns_test_webrule/redirected.txt";
+        var dest_buf: [512]u8 = undefined;
+        const dest_path = testWebRulePath(&dest_buf, "redirected.txt");
         defer removeFile(dest_path);
 
         try fetchRuleWithOptions(allocator, &client, url, dest_path, "PolarDNS/1.0", 5000, MAX_RULE_DOWNLOAD_SIZE, -1);
@@ -1679,11 +1700,12 @@ test "web_rule redirect watchdog safety and WebRuleWorker immediate stop" {
     // 2. WebRuleWorker stop_fd interrupts sleep immediately (< 200ms vs 1000ms)
     {
         try std.testing.expect(nowMonotonicSeconds() >= 0);
+        var noop_buf: [512]u8 = undefined;
         const rules = [_]config.WebRule{
             .{
                 .tag = "direct",
                 .url = "http://127.0.0.1:54321/noop.txt",
-                .path = if (os_compat.is_windows) "polardns_test_webrule/noop.txt" else "/tmp/polardns_test_webrule/noop.txt",
+                .path = testWebRulePath(&noop_buf, "noop.txt"),
                 .refresh = 3600,
             },
         };
@@ -1710,7 +1732,8 @@ test "web_rule cancel_fd and TimeoutWatchdog clearFd behavior" {
     var client = std.http.Client{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    const dest_path = if (os_compat.is_windows) "polardns_test_webrule/cancel.txt" else "/tmp/polardns_test_webrule/cancel.txt";
+    var cancel_buf: [512]u8 = undefined;
+    const dest_path = testWebRulePath(&cancel_buf, "cancel.txt");
     defer removeFile(dest_path);
 
     try std.testing.expectError(error.Canceled, fetchRuleWithOptions(allocator, &client, "http://127.0.0.1:54321/cancel.txt", dest_path, "PolarDNS/1.0", 5000, MAX_RULE_DOWNLOAD_SIZE, cancel_fd));
@@ -1723,7 +1746,8 @@ test "web_rule cancel_fd and TimeoutWatchdog clearFd behavior" {
     try std.testing.expect(wd.fd == null);
 
     // 3. isFileEmptyOrMissing correctly detects 0-byte and missing files
-    const empty_file = if (os_compat.is_windows) "polardns_test_webrule/empty.txt" else "/tmp/polardns_test_webrule/empty.txt";
+    var empty_buf: [512]u8 = undefined;
+    const empty_file = testWebRulePath(&empty_buf, "empty.txt");
     defer removeFile(empty_file);
     try createEmptyFile(empty_file);
     try std.testing.expect(isFileEmptyOrMissing(empty_file));
@@ -1780,7 +1804,8 @@ test "web_rule SSRF private IP blocking, HTTPS downgrade rejection, and empty bo
     defer client.deinit();
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/empty.txt", .{port});
-    const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/empty_resp.txt" else "/tmp/polardns_test_webrule/empty_resp.txt";
+    var dest_buf: [512]u8 = undefined;
+    const dest_path = testWebRulePath(&dest_buf, "empty_resp.txt");
     defer removeFile(dest_path);
 
     try std.testing.expectError(error.EmptyRuleResponse, fetchRuleWithOptions(allocator, &client, url, dest_path, "PolarDNS/1.0", 5000, MAX_RULE_DOWNLOAD_SIZE, -1));

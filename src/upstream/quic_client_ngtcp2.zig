@@ -310,6 +310,24 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
 
+        var eff_timeout_ms = timeout_ms;
+        if (cancel) |cs| {
+            const dl = cs.deadline_ms.load(.acquire);
+            if (dl < std.math.maxInt(i64)) {
+                const now = timer.nowMs();
+                if (now >= dl) return null;
+                const rem: u64 = @intCast(dl - now);
+                if (rem < eff_timeout_ms) eff_timeout_ms = rem;
+            }
+        }
+        if (eff_timeout_ms == 0) return null;
+
+        var native_buf: [128]u8 = undefined;
+        const c_remote: *const posix.sockaddr = if (comptime os_compat.is_macos)
+            @ptrCast(@alignCast(os_compat.toNativeSockaddr(&storage, slen, &native_buf) orelse return null))
+        else
+            @ptrCast(&storage);
+
         const ca_z: ?[*:0]const u8 = null; // Already loaded into shared_ctx via getOrCreateCtx
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
@@ -318,7 +336,7 @@ pub const QuicClientPool = struct {
 
         const rc = quic_c.polardns_quic_client_doq(
             shared_ctx,
-            @ptrCast(&storage),
+            c_remote,
             slen,
             hostname_z,
             insecure,
@@ -328,7 +346,7 @@ pub const QuicClientPool = struct {
             resp_buf.ptr,
             resp_buf.len,
             &resp_len,
-            timeout_ms,
+            eff_timeout_ms,
             p_cancel,
             cancel_fd,
             &rtt,
@@ -453,6 +471,24 @@ pub const QuicClientPool = struct {
             break :blk @ptrCast(&cs.cancelled.raw);
         } else null;
 
+        var eff_timeout_ms = timeout_ms;
+        if (cancel) |cs| {
+            const dl = cs.deadline_ms.load(.acquire);
+            if (dl < std.math.maxInt(i64)) {
+                const now = timer.nowMs();
+                if (now >= dl) return null;
+                const rem: u64 = @intCast(dl - now);
+                if (rem < eff_timeout_ms) eff_timeout_ms = rem;
+            }
+        }
+        if (eff_timeout_ms == 0) return null;
+
+        var native_buf: [128]u8 = undefined;
+        const c_remote: *const posix.sockaddr = if (comptime os_compat.is_macos)
+            @ptrCast(@alignCast(os_compat.toNativeSockaddr(&storage, slen, &native_buf) orelse return null))
+        else
+            @ptrCast(&storage);
+
         const ca_z: ?[*:0]const u8 = null; // Already loaded into shared_ctx via getOrCreateCtx
         const insecure: c_int = if (opts.cert_verify) 0 else 1;
 
@@ -461,7 +497,7 @@ pub const QuicClientPool = struct {
 
         const rc = quic_c.polardns_quic_client_doh3(
             shared_ctx,
-            @ptrCast(&storage),
+            c_remote,
             slen,
             hostname_z,
             parsed.port,
@@ -474,7 +510,7 @@ pub const QuicClientPool = struct {
             resp_buf.ptr,
             resp_buf.len,
             &resp_len,
-            timeout_ms,
+            eff_timeout_ms,
             p_cancel,
             cancel_fd,
             &rtt,

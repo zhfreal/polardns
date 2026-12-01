@@ -33,12 +33,16 @@ pub fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 }
 
 pub const DNS_MAX_PACKET_SIZE: usize = 65535;
-pub const INITIAL_DOT_BUF_SIZE: usize = 4096;
-pub const INITIAL_DOH_BUF_SIZE: usize = 8192;
+pub const INITIAL_DOT_BUF_SIZE: usize = 1024;
+pub const INITIAL_DOH_BUF_SIZE: usize = 2048;
 pub const DOH_HTTP_BUF_SIZE: usize = 65535 + 8192;
-pub const MAX_H2_CONCURRENT_STREAMS: usize = 128;
+pub const MAX_H2_CONCURRENT_STREAMS: usize = 32;
 pub const MAX_H2_HEADER_BLOCK_BYTES: usize = 16384;
 pub const MAX_H2_CONTINUATION_DISCARD_FRAMES: usize = 64;
+pub const MAX_H2_CTRL_FRAMES_PER_SEC: u32 = 200;
+pub const ACCEPT_BATCH_LIMIT: usize = 32;
+pub const SWEEP_MIN_INTERVAL_MS: i64 = 500;
+const upstream_tls = if (build_options.enable_tls) @import("../upstream/tls.zig") else struct {};
 pub const MAX_ASN1_DER_DEPTH: usize = 16;
 pub const MAX_CERT_FILE_BYTES: usize = 1024 * 1024;
 pub const DOT_WRITE_HIGH_WATER: usize = 512 * 1024;
@@ -76,44 +80,49 @@ pub const QueryHandlerFn = *const fn (
 const HuffmanCodecs = struct {
     const Self = @This();
     pub const HUFFMAN_CODES: [256]u32 = [256]u32{
-        0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8,
-        0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed,
-        0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3, 0xffffff4,
-        0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb, 0x14, 0x3f8,
-        0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa, 0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,
-        0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb,
-        0x3fc, 0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
-        0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0,
-        0x1ffc, 0x3ffc, 0x22, 0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26, 0x27, 0x6, 0x74, 0x75,
-        0x28, 0x29, 0x2a, 0x7, 0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7ffe,
-        0x7fc, 0x3ffd, 0x1ffd, 0xffffffc, 0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4,
-        0x3fffd5, 0x7fffd9, 0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb,
-        0x7fffdf, 0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
-        0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef, 0x3fffda,
-        0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde, 0x7fffea, 0x3fffdd,
-        0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec, 0x1fffe0, 0x1fffe1, 0x3fffe0,
-        0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef, 0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4,
-        0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1, 0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7,
-        0x7ffff2, 0x3fffe8, 0x1ffffec, 0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf,
-        0x3ffffe5, 0xfffff1, 0x1ffffed, 0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7,
-        0x7ffffe2, 0xfffff2, 0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4,
-        0x7ffffe5, 0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,
-        0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4, 0x3ffffeb,
-        0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea, 0x7ffffeb,
-        0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
+        0x1ff8,    0x7fffd8,   0xfffffe2, 0xfffffe3, 0xfffffe4,  0xfffffe5, 0xfffffe6, 0xfffffe7, 0xfffffe8,
+        0xffffea,  0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 0xfffffed, 0xfffffee,
+        0xfffffef, 0xffffff0,  0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3, 0xffffff4, 0xffffff5, 0xffffff6,
+        0xffffff7, 0xffffff8,  0xffffff9, 0xffffffa, 0xffffffb,  0x14,      0x3f8,     0x3f9,     0xffa,
+        0x1ff9,    0x15,       0xf8,      0x7fa,     0x3fa,      0x3fb,     0xf9,      0x7fb,     0xfa,
+        0x16,      0x17,       0x18,      0x0,       0x1,        0x2,       0x19,      0x1a,      0x1b,
+        0x1c,      0x1d,       0x1e,      0x1f,      0x5c,       0xfb,      0x7ffc,    0x20,      0xffb,
+        0x3fc,     0x1ffa,     0x21,      0x5d,      0x5e,       0x5f,      0x60,      0x61,      0x62,
+        0x63,      0x64,       0x65,      0x66,      0x67,       0x68,      0x69,      0x6a,      0x6b,
+        0x6c,      0x6d,       0x6e,      0x6f,      0x70,       0x71,      0x72,      0xfc,      0x73,
+        0xfd,      0x1ffb,     0x7fff0,   0x1ffc,    0x3ffc,     0x22,      0x7ffd,    0x3,       0x23,
+        0x4,       0x24,       0x5,       0x25,      0x26,       0x27,      0x6,       0x74,      0x75,
+        0x28,      0x29,       0x2a,      0x7,       0x2b,       0x76,      0x2c,      0x8,       0x9,
+        0x2d,      0x77,       0x78,      0x79,      0x7a,       0x7b,      0x7ffe,    0x7fc,     0x3ffd,
+        0x1ffd,    0xffffffc,  0xfffe6,   0x3fffd2,  0xfffe7,    0xfffe8,   0x3fffd3,  0x3fffd4,  0x3fffd5,
+        0x7fffd9,  0x3fffd6,   0x7fffda,  0x7fffdb,  0x7fffdc,   0x7fffdd,  0x7fffde,  0xffffeb,  0x7fffdf,
+        0xffffec,  0xffffed,   0x3fffd7,  0x7fffe0,  0xffffee,   0x7fffe1,  0x7fffe2,  0x7fffe3,  0x7fffe4,
+        0x1fffdc,  0x3fffd8,   0x7fffe5,  0x3fffd9,  0x7fffe6,   0x7fffe7,  0xffffef,  0x3fffda,  0x1fffdd,
+        0xfffe9,   0x3fffdb,   0x3fffdc,  0x7fffe8,  0x7fffe9,   0x1fffde,  0x7fffea,  0x3fffdd,  0x3fffde,
+        0xfffff0,  0x1fffdf,   0x3fffdf,  0x7fffeb,  0x7fffec,   0x1fffe0,  0x1fffe1,  0x3fffe0,  0x1fffe2,
+        0x7fffed,  0x3fffe1,   0x7fffee,  0x7fffef,  0xfffea,    0x3fffe2,  0x3fffe3,  0x3fffe4,  0x7ffff0,
+        0x3fffe5,  0x3fffe6,   0x7ffff1,  0x3ffffe0, 0x3ffffe1,  0xfffeb,   0x7fff1,   0x3fffe7,  0x7ffff2,
+        0x3fffe8,  0x1ffffec,  0x3ffffe2, 0x3ffffe3, 0x3ffffe4,  0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1,
+        0x1ffffed, 0x7fff2,    0x1fffe3,  0x3ffffe6, 0x7ffffe0,  0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2,
+        0x1fffe4,  0x1fffe5,   0x3ffffe8, 0x3ffffe9, 0xffffffd,  0x7ffffe3, 0x7ffffe4, 0x7ffffe5, 0xfffec,
+        0xfffff3,  0xfffed,    0x1fffe6,  0x3fffe9,  0x1fffe7,   0x1fffe8,  0x7ffff3,  0x3fffea,  0x3fffeb,
+        0x1ffffee, 0x1ffffef,  0xfffff4,  0xfffff5,  0x3ffffea,  0x7ffff4,  0x3ffffeb, 0x7ffffe6, 0x3ffffec,
+        0x3ffffed, 0x7ffffe7,  0x7ffffe8, 0x7ffffe9, 0x7ffffea,  0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed,
+        0x7ffffee, 0x7ffffef,  0x7fffff0, 0x3ffffee,
     };
 
     pub const HUFFMAN_CODE_LENS: [256]u8 = [256]u8{
         13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
-        28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
-        5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-        7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
-        6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
-        23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
-        21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
-        22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
-        21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
-        22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+        28, 28, 28, 28, 28, 28, 28, 28, 6,  10, 10, 12, 13, 6,  8,  11, 10, 10, 8,  11, 8,  6,  6,  6,
+        5,  5,  5,  6,  6,  6,  6,  6,  6,  6,  7,  8,  15, 6,  12, 10, 13, 6,  7,  7,  7,  7,  7,  7,
+        7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  8,  7,  8,  13, 19, 13, 14, 6,
+        15, 5,  6,  5,  6,  5,  6,  6,  6,  5,  7,  7,  6,  6,  6,  5,  6,  7,  6,  5,  5,  6,  7,  7,
+        7,  7,  7,  15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+        24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21,
+        23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+        26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24,
+        21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+        26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
     };
 
     pub const HuffmanNode = struct {
@@ -159,6 +168,8 @@ const HuffmanCodecs = struct {
     pub fn decodeHuffman(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
+        // Shortest HPACK Huffman code is 5 bits, so output is bounded by ceil(bytes.len * 8 / 5)
+        try out.ensureTotalCapacity(allocator, (bytes.len * 8) / 5 + 1);
 
         var curr: usize = 0;
         var bits_in_partial: usize = 0;
@@ -323,30 +334,25 @@ const DohCodecs = if (enable_doh_feature) struct {
         raw_req: []const u8,
         expected_path: []const u8,
     ) !?struct { dns_query: []u8, headers_len: usize, consumed_len: usize, wants_close: bool } {
-        const crlf_pos = std.mem.indexOf(u8, raw_req, "\r\n\r\n");
-        const lf_pos = std.mem.indexOf(u8, raw_req, "\n\n");
-        const headers_len: usize = if (crlf_pos != null and lf_pos != null)
-            (if (crlf_pos.? < lf_pos.?) crlf_pos.? + 4 else lf_pos.? + 2)
-        else if (crlf_pos) |pos|
-            pos + 4
-        else if (lf_pos) |pos|
-            pos + 2
-        else
+        const crlf_pos = std.mem.indexOf(u8, raw_req, "\r\n\r\n") orelse {
+            if (std.mem.indexOf(u8, raw_req, "\n\n") != null) return error.BadRequest;
             return null;
-
+        };
+        const headers_len: usize = crlf_pos + 4;
         const headers_part = raw_req[0..headers_len];
 
-        const line_end = std.mem.indexOfScalar(u8, headers_part, '\n') orelse return error.BadRequest;
-        var req_line = headers_part[0..line_end];
-        if (req_line.len > 0 and req_line[req_line.len - 1] == '\r') {
-            req_line = req_line[0 .. req_line.len - 1];
-        }
+        const line_end = std.mem.indexOf(u8, headers_part, "\r\n") orelse return error.BadRequest;
+        const req_line = headers_part[0..line_end];
+        if (std.mem.indexOfScalar(u8, req_line, '\n') != null) return error.BadRequest;
 
         var words_it = std.mem.splitScalar(u8, req_line, ' ');
         const method = words_it.next() orelse return error.BadRequest;
         const target = words_it.next() orelse return error.BadRequest;
         const version = words_it.next() orelse return error.BadRequest;
+        if (words_it.next() != null) return error.BadRequest;
         const is_http10 = std.mem.eql(u8, version, "HTTP/1.0");
+        const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
+        if (!is_http10 and !is_http11) return error.BadRequest;
 
         const q_pos = std.mem.indexOfScalar(u8, target, '?');
         const path = if (q_pos) |qp| target[0..qp] else target;
@@ -362,22 +368,23 @@ const DohCodecs = if (enable_doh_feature) struct {
             return error.MethodNotAllowed;
         }
 
-        // Parse headers for BOTH GET and POST to reject smuggling / Transfer-Encoding / conflicting Content-Length
-        var lines_it = std.mem.splitScalar(u8, headers_part[line_end + 1 ..], '\n');
+        // Parse headers strictly with CRLF framing to block HTTP/1.1 smuggling
+        var lines_it = std.mem.splitSequence(u8, headers_part[line_end + 2 ..], "\r\n");
         var content_length: ?usize = null;
         var has_dns_content_type = false;
         var conn_close = false;
         var conn_keep_alive = false;
 
-        while (lines_it.next()) |raw_line| {
-            var line = raw_line;
-            if (line.len > 0 and line[line.len - 1] == '\r') {
-                line = line[0 .. line.len - 1];
-            }
+        while (lines_it.next()) |line| {
             if (line.len == 0) break;
-
-            const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-            const h_name = std.mem.trim(u8, line[0..colon_idx], " \t");
+            if (std.mem.indexOfScalar(u8, line, '\n') != null or std.mem.indexOfScalar(u8, line, '\r') != null) {
+                return error.BadRequest;
+            }
+            const colon_idx = std.mem.indexOfScalar(u8, line, ':') orelse return error.BadRequest;
+            const h_name = line[0..colon_idx];
+            if (h_name.len == 0 or std.mem.indexOfAny(u8, h_name, " \t") != null) {
+                return error.BadRequest;
+            }
             const h_val = std.mem.trim(u8, line[colon_idx + 1 ..], " \t");
 
             if (std.ascii.eqlIgnoreCase(h_name, "Transfer-Encoding")) {
@@ -387,10 +394,12 @@ const DohCodecs = if (enable_doh_feature) struct {
                     has_dns_content_type = true;
                 }
             } else if (std.ascii.eqlIgnoreCase(h_name, "Content-Length")) {
-                const parsed_clen = std.fmt.parseInt(usize, h_val, 10) catch return error.BadRequest;
-                if (content_length) |prev| {
-                    if (prev != parsed_clen) return error.BadRequest;
+                if (h_val.len == 0) return error.BadRequest;
+                for (h_val) |ch| {
+                    if (ch < '0' or ch > '9') return error.BadRequest;
                 }
+                const parsed_clen = std.fmt.parseInt(usize, h_val, 10) catch return error.BadRequest;
+                if (content_length != null) return error.BadRequest;
                 content_length = parsed_clen;
             } else if (std.ascii.eqlIgnoreCase(h_name, "Connection")) {
                 var tok_it = std.mem.splitScalar(u8, h_val, ',');
@@ -811,10 +820,11 @@ pub const c = if (!enable_server_tls) struct {
     pub extern "c" fn wolfSSL_CTX_set_mode(ctx: *SSL_CTX, mode: c_long) c_long;
     pub extern "c" fn wolfSSL_CTX_sess_set_cache_size(ctx: *SSL_CTX, sz: c_long) c_long;
     pub extern "c" fn wolfSSL_CTX_set_options(ctx: *SSL_CTX, op: c_long) c_long;
+    pub extern "c" fn wolfSSL_CTX_set_cipher_list(ctx: *SSL_CTX, list: [*:0]const u8) c_int;
     pub extern "c" fn wolfSSL_CTX_set_servername_callback(
         ctx: *SSL_CTX,
         cb: ?*const fn (ssl: ?*SSL, ad: ?*c_int, arg: ?*anyopaque) callconv(.c) c_int,
-    ) c_int;
+    ) void;
     pub extern "c" fn wolfSSL_CTX_set_servername_arg(ctx: *SSL_CTX, arg: ?*anyopaque) c_int;
     pub extern "c" fn wolfSSL_CTX_set_alpn_select_cb(
         ctx: *SSL_CTX,
@@ -875,7 +885,8 @@ pub const c = if (!enable_server_tls) struct {
     pub fn SSL_CTX_callback_ctrl(ctx: *SSL_CTX, cmd: c_int, cb: ?*const fn () callconv(.c) void) c_long {
         if (cmd == SSL_CTRL_SET_TLSEXT_SERVERNAME_CB) {
             const sni_cb: ?*const fn (?*SSL, ?*c_int, ?*anyopaque) callconv(.c) c_int = @ptrCast(cb);
-            return wolfSSL_CTX_set_servername_callback(ctx, sni_cb);
+            wolfSSL_CTX_set_servername_callback(ctx, sni_cb);
+            return 1;
         }
         return 0;
     }
@@ -951,21 +962,22 @@ const CertCodecs = struct {
         const tag = bytes[offset];
         const len_b = bytes[offset + 1];
         var hdr_len: usize = 2;
-        var content_len: usize = 0;
+        var content_len_u64: u64 = 0;
 
         if ((len_b & 0x80) == 0) {
-            content_len = len_b;
+            content_len_u64 = len_b;
         } else {
             const num_octets = len_b & 0x7F;
             if (num_octets == 0 or num_octets > 4 or offset + 2 + num_octets > bytes.len) return null;
             hdr_len = 2 + num_octets;
             for (0..num_octets) |i| {
-                content_len = (content_len << 8) | bytes[offset + 2 + i];
+                content_len_u64 = (content_len_u64 << 8) | bytes[offset + 2 + i];
             }
         }
 
         const start = offset + hdr_len;
-        if (start + content_len > bytes.len) return null;
+        if (start > bytes.len or content_len_u64 > bytes.len - start) return null;
+        const content_len: usize = @intCast(content_len_u64);
         return .{
             .tag = tag,
             .content = bytes[start .. start + content_len],
@@ -1194,8 +1206,16 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         arg: ?*anyopaque,
     ) callconv(.c) c_int;
 
+    const TLS12_AEAD_PFS_CIPHERS: [*:0]const u8 =
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:" ++
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:" ++
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+
     fn configureSslCtx(ctx: *c.SSL_CTX, min_ver: c_long, alpn_cb: AlpnSelectFn) void {
         _ = c.SSL_CTX_ctrl(ctx, c.SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, null);
+        if (min_ver <= 0x0303) {
+            _ = c.wolfSSL_CTX_set_cipher_list(ctx, TLS12_AEAD_PFS_CIPHERS);
+        }
         _ = c.SSL_CTX_ctrl(ctx, c.SSL_CTRL_MODE, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, null);
         _ = c.SSL_CTX_set_options(ctx, c.SSL_OP_IGNORE_UNEXPECTED_EOF);
         _ = c.SSL_CTX_ctrl(ctx, c.SSL_CTRL_SET_SESS_CACHE_SIZE, 1024, null);
@@ -1209,7 +1229,9 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
         tls_config: TlsServerConfig,
         alpn_cb: AlpnSelectFn,
     ) !struct { default_ctx: *c.SSL_CTX, default_domains: std.ArrayListUnmanaged([]const u8), sni_entries: std.ArrayListUnmanaged(SniContextEntry) } {
-        if (wolfssl_server_init_state.load(.acquire) != 2) {
+        if (comptime build_options.enable_tls) {
+            upstream_tls.ensureWolfsslInit();
+        } else if (wolfssl_server_init_state.load(.acquire) != 2) {
             if (wolfssl_server_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
                 _ = c.wolfSSL_Init();
                 wolfssl_server_init_state.store(2, .release);
@@ -1321,7 +1343,7 @@ const TlsCtxHelpers = if (enable_server_tls) struct {
             };
         }
 
-        const listen_rc = linux.listen(fd, 128);
+        const listen_rc = linux.listen(fd, 512);
         if (linux.errno(listen_rc) != .SUCCESS) return error.ListenFailed;
 
         return fd;
@@ -1388,9 +1410,10 @@ const DotConn = if (enable_dot_feature) struct {
     last_activity_ms: i64,
     frame_started_ms: ?i64 = null,
     write_started_ms: ?i64 = null,
+    pending_ssl_write_len: usize = 0,
 
     fn deinit(self: *DotConn, allocator: std.mem.Allocator) void {
-        if (!self.fatal_ssl_error) {
+        if (!self.fatal_ssl_error and !self.handshaking) {
             _ = c.SSL_shutdown(self.ssl);
             c.ERR_clear_error();
         }
@@ -1427,6 +1450,7 @@ pub const DotServer = if (enable_dot_feature) struct {
     idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    global_conn_count: ?*std.atomic.Value(usize) = null,
     tls_config: TlsServerConfig,
     default_ctx: *c.SSL_CTX,
     default_domains: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -1534,6 +1558,7 @@ pub const DotServer = if (enable_dot_feature) struct {
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else 10000,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .active_connections = std.atomic.Value(usize).init(0),
+            .global_conn_count = if (shared_pools) |sp| sp.global_conn_count else null,
             .tls_config = tls_config,
             .default_ctx = default_ctx,
             .default_domains = default_domains,
@@ -1572,12 +1597,16 @@ pub const DotServer = if (enable_dot_feature) struct {
         self.completed_lock.unlock();
         self.scratch_batch.deinit(self.allocator);
 
+        const rem_conns = self.conns.count();
         var it = self.conns.valueIterator();
         while (it.next()) |conn_ptr| {
             conn_ptr.*.deinit(self.allocator);
         }
         self.conns.deinit(self.allocator);
         self.active_connections.store(0, .release);
+        if (self.global_conn_count) |gc| {
+            if (rem_conns > 0) _ = gc.fetchSub(rem_conns, .release);
+        }
 
         _ = linux.close(self.epoll_fd);
         _ = linux.close(self.fd);
@@ -1651,6 +1680,9 @@ pub const DotServer = if (enable_dot_feature) struct {
             }
             kv.value.deinit(self.allocator);
             _ = self.active_connections.fetchSub(1, .release);
+            if (self.global_conn_count) |gc| {
+                _ = gc.fetchSub(1, .release);
+            }
         }
     }
 
@@ -1733,7 +1765,8 @@ pub const DotServer = if (enable_dot_feature) struct {
     }
 
     fn acceptPending(self: *DotServer) void {
-        while (self.running.load(.acquire)) {
+        var accepted: usize = 0;
+        while (accepted < ACCEPT_BATCH_LIMIT and self.running.load(.acquire)) : (accepted += 1) {
             var client_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
             var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
 
@@ -1772,6 +1805,16 @@ pub const DotServer = if (enable_dot_feature) struct {
                 _ = linux.close(client_fd);
                 continue;
             }
+            var reserved_global = false;
+            if (self.global_conn_count) |gc| {
+                const prev = gc.fetchAdd(1, .acq_rel);
+                if (self.max_client_connections > 0 and prev >= self.max_client_connections) {
+                    _ = gc.fetchSub(1, .release);
+                    _ = linux.close(client_fd);
+                    continue;
+                }
+                reserved_global = true;
+            }
 
             const opt_one: c_int = 1;
             _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&opt_one)) catch {};
@@ -1781,12 +1824,14 @@ pub const DotServer = if (enable_dot_feature) struct {
             _ = posix.setsockopt(client_fd, posix.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&opt_one)) catch {};
 
             const ssl = c.SSL_new(self.default_ctx) orelse {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.ERR_clear_error();
                 _ = linux.close(client_fd);
                 continue;
             };
             const ssl_fd = os_compat.nativeSocketForSsl(client_fd);
             if (ssl_fd < 0 or c.SSL_set_fd(ssl, ssl_fd) != 1) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.ERR_clear_error();
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
@@ -1794,11 +1839,13 @@ pub const DotServer = if (enable_dot_feature) struct {
             }
 
             const read_buf = self.allocator.alloc(u8, INITIAL_DOT_BUF_SIZE) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
                 continue;
             };
             const conn = self.allocator.create(DotConn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 self.allocator.free(read_buf);
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
@@ -1818,11 +1865,13 @@ pub const DotServer = if (enable_dot_feature) struct {
             };
 
             self.conns.put(self.allocator, client_fd, conn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 conn.deinit(self.allocator);
                 continue;
             };
             var ev = linux.epoll_event{ .events = conn.events, .data = .{ .fd = client_fd } };
             if (linux.errno(linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, client_fd, &ev)) != .SUCCESS) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = self.conns.remove(client_fd);
                 conn.deinit(self.allocator);
                 continue;
@@ -1907,7 +1956,7 @@ pub const DotServer = if (enable_dot_feature) struct {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
 
-        if ((events & (linux.EPOLL.ERR | linux.EPOLL.HUP)) != 0 and (events & linux.EPOLL.IN) == 0 and !conn.in_flight) {
+        if ((events & linux.EPOLL.ERR) != 0 or ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0)) {
             if ((events & linux.EPOLL.ERR) != 0) conn.fatal_ssl_error = true;
             self.closeConn(fd);
             return;
@@ -2157,18 +2206,21 @@ pub const DotServer = if (enable_dot_feature) struct {
     fn flushConnWrites(self: *DotServer, conn: *DotConn, now: i64) bool {
         while (conn.write_off < conn.write_buf.items.len) {
             const rem = conn.write_buf.items[conn.write_off..];
-            const chunk_len: c_int = @intCast(@min(rem.len, 16384));
+            const wanted = if (conn.pending_ssl_write_len > 0) @min(rem.len, conn.pending_ssl_write_len) else @min(rem.len, 16384);
+            const chunk_len: c_int = @intCast(wanted);
             c.ERR_clear_error();
             const n = c.SSL_write(conn.ssl, rem.ptr, chunk_len);
             if (n > 0) {
+                conn.pending_ssl_write_len = 0;
                 conn.ssl_write_wants_read = false;
                 conn.write_off += @intCast(n);
                 conn.last_activity_ms = now;
-                conn.write_started_ms = now;
+                if (conn.write_started_ms == null) conn.write_started_ms = now;
                 continue;
             }
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                conn.pending_ssl_write_len = @intCast(chunk_len);
                 conn.ssl_write_wants_read = false;
                 if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
@@ -2180,6 +2232,7 @@ pub const DotServer = if (enable_dot_feature) struct {
                 return true;
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                conn.pending_ssl_write_len = @intCast(chunk_len);
                 conn.ssl_write_wants_read = true;
                 if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
@@ -2190,12 +2243,14 @@ pub const DotServer = if (enable_dot_feature) struct {
                 self.syncConnEvents(conn);
                 return true;
             }
+            conn.pending_ssl_write_len = 0;
             if (ssl_err == c.SSL_ERROR_SSL or ssl_err == c.SSL_ERROR_SYSCALL) {
                 conn.fatal_ssl_error = true;
                 c.ERR_clear_error();
             }
             return false;
         }
+        conn.pending_ssl_write_len = 0;
         conn.ssl_write_wants_read = false;
         event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, event_loop.WRITE_BUF_SHRINK_KEEP);
         conn.write_off = 0;
@@ -2248,10 +2303,11 @@ pub const DotServer = if (enable_dot_feature) struct {
                 }
             }
         }
+        const floor_ms = now + @min(timeout_i64, SWEEP_MIN_INTERVAL_MS);
         self.next_sweep_ms = if (self.conns.count() == 0)
             null
         else
-            earliest orelse (now + timeout_i64);
+            @max(earliest orelse (now + timeout_i64), floor_ms);
     }
 } else struct {
     pub fn init(
@@ -2292,6 +2348,7 @@ const H2Stream = if (enable_doh_feature) struct {
     stream_id: u32,
     created_ms: i64 = 0,
     send_window: i64 = 65535,
+    recv_window_consumed: u32 = 0,
     header_block: std.ArrayListUnmanaged(u8) = .empty,
     body: std.ArrayListUnmanaged(u8) = .empty,
     headers_done: bool = false,
@@ -2354,6 +2411,8 @@ const DohConn = if (enable_doh_feature) struct {
     last_activity_ms: i64,
     req_started_ms: ?i64 = null,
     write_started_ms: ?i64 = null,
+    pending_ssl_write_len: usize = 0,
+    h2_pending_since_ms: ?i64 = null,
     h2_streams: std.AutoHashMapUnmanaged(u32, *H2Stream) = .empty,
     h2_in_flight_windows: std.AutoHashMapUnmanaged(u32, i64) = .empty,
     h2_in_flight: usize = 0,
@@ -2361,6 +2420,9 @@ const DohConn = if (enable_doh_feature) struct {
     h2_last_stream_id: u32 = 0,
     h2_conn_send_window: i64 = 65535,
     h2_peer_initial_window: i64 = 65535,
+    h2_conn_recv_consumed: u32 = 0,
+    h2_ctrl_frames: u32 = 0,
+    h2_ctrl_window_ms: i64 = 0,
     h2_pending_data: std.ArrayListUnmanaged(PendingH2Data) = .empty,
     h2_pending_data_bytes: usize = 0,
     h2_continuation_stream: u32 = 0,
@@ -2382,7 +2444,7 @@ const DohConn = if (enable_doh_feature) struct {
             allocator.free(item.data);
         }
         self.h2_pending_data.deinit(allocator);
-        if (!self.fatal_ssl_error) {
+        if (!self.fatal_ssl_error and self.proto != .handshaking) {
             _ = c.SSL_shutdown(self.ssl);
             c.ERR_clear_error();
         }
@@ -2425,6 +2487,7 @@ pub const DohServer = if (enable_doh_feature) struct {
     idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    global_conn_count: ?*std.atomic.Value(usize) = null,
     tls_config: TlsServerConfig,
     default_ctx: *c.SSL_CTX,
     default_domains: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -2515,6 +2578,10 @@ pub const DohServer = if (enable_doh_feature) struct {
         errdefer allocator.destroy(self);
         const iface_copy: ?[]const u8 = if (iface) |i| try allocator.dupe(u8, i) else null;
         errdefer if (iface_copy) |ic| allocator.free(ic);
+        const doh_path_copy = try allocator.dupe(u8, tls_config.doh_path);
+        errdefer allocator.free(doh_path_copy);
+        var cfg_copy = tls_config;
+        cfg_copy.doh_path = doh_path_copy;
 
         self.* = .{
             .fd = fd,
@@ -2532,7 +2599,8 @@ pub const DohServer = if (enable_doh_feature) struct {
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else 10000,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .active_connections = std.atomic.Value(usize).init(0),
-            .tls_config = tls_config,
+            .global_conn_count = if (shared_pools) |sp| sp.global_conn_count else null,
+            .tls_config = cfg_copy,
             .default_ctx = default_ctx,
             .default_domains = default_domains,
             .sni_entries = sni_entries,
@@ -2570,12 +2638,16 @@ pub const DohServer = if (enable_doh_feature) struct {
         self.completed_lock.unlock();
         self.scratch_batch.deinit(self.allocator);
 
+        const rem_conns = self.conns.count();
         var it = self.conns.valueIterator();
         while (it.next()) |conn_ptr| {
             conn_ptr.*.deinit(self.allocator);
         }
         self.conns.deinit(self.allocator);
         self.active_connections.store(0, .release);
+        if (self.global_conn_count) |gc| {
+            if (rem_conns > 0) _ = gc.fetchSub(rem_conns, .release);
+        }
 
         _ = linux.close(self.epoll_fd);
         _ = linux.close(self.fd);
@@ -2590,6 +2662,7 @@ pub const DohServer = if (enable_doh_feature) struct {
         c.ERR_clear_error();
 
         if (self.iface) |i| self.allocator.free(i);
+        self.allocator.free(self.tls_config.doh_path);
         self.allocator.destroy(self);
     }
 
@@ -2662,6 +2735,9 @@ pub const DohServer = if (enable_doh_feature) struct {
             }
             kv.value.deinit(self.allocator);
             _ = self.active_connections.fetchSub(1, .release);
+            if (self.global_conn_count) |gc| {
+                _ = gc.fetchSub(1, .release);
+            }
         }
     }
 
@@ -2744,7 +2820,8 @@ pub const DohServer = if (enable_doh_feature) struct {
     }
 
     fn acceptPending(self: *DohServer) void {
-        while (self.running.load(.acquire)) {
+        var accepted: usize = 0;
+        while (accepted < ACCEPT_BATCH_LIMIT and self.running.load(.acquire)) : (accepted += 1) {
             var client_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
             var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
 
@@ -2783,6 +2860,16 @@ pub const DohServer = if (enable_doh_feature) struct {
                 _ = linux.close(client_fd);
                 continue;
             }
+            var reserved_global = false;
+            if (self.global_conn_count) |gc| {
+                const prev = gc.fetchAdd(1, .acq_rel);
+                if (self.max_client_connections > 0 and prev >= self.max_client_connections) {
+                    _ = gc.fetchSub(1, .release);
+                    _ = linux.close(client_fd);
+                    continue;
+                }
+                reserved_global = true;
+            }
 
             const opt_one: c_int = 1;
             _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&opt_one)) catch {};
@@ -2792,12 +2879,14 @@ pub const DohServer = if (enable_doh_feature) struct {
             _ = posix.setsockopt(client_fd, posix.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&opt_one)) catch {};
 
             const ssl = c.SSL_new(self.default_ctx) orelse {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.ERR_clear_error();
                 _ = linux.close(client_fd);
                 continue;
             };
             const ssl_fd = os_compat.nativeSocketForSsl(client_fd);
             if (ssl_fd < 0 or c.SSL_set_fd(ssl, ssl_fd) != 1) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.ERR_clear_error();
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
@@ -2805,11 +2894,13 @@ pub const DohServer = if (enable_doh_feature) struct {
             }
 
             const http_buf = self.allocator.alloc(u8, INITIAL_DOH_BUF_SIZE) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
                 continue;
             };
             const conn = self.allocator.create(DohConn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 self.allocator.free(http_buf);
                 c.SSL_free(ssl);
                 _ = linux.close(client_fd);
@@ -2829,11 +2920,13 @@ pub const DohServer = if (enable_doh_feature) struct {
             };
 
             self.conns.put(self.allocator, client_fd, conn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 conn.deinit(self.allocator);
                 continue;
             };
             var ev = linux.epoll_event{ .events = conn.events, .data = .{ .fd = client_fd } };
             if (linux.errno(linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, client_fd, &ev)) != .SUCCESS) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = self.conns.remove(client_fd);
                 conn.deinit(self.allocator);
                 continue;
@@ -2857,10 +2950,10 @@ pub const DohServer = if (enable_doh_feature) struct {
             c.SSL_get0_alpn_selected(conn.ssl, &alpn_ptr, &alpn_len);
             if (alpn_ptr != null and alpn_len == 2 and std.mem.eql(u8, alpn_ptr.?[0..2], "h2")) {
                 conn.proto = .h2_preface;
-                // Send server SETTINGS: HEADER_TABLE_SIZE=0, MAX_CONCURRENT_STREAMS=128, INITIAL_WINDOW_SIZE=65535, MAX_FRAME_SIZE=65535
+                // Send server SETTINGS: HEADER_TABLE_SIZE=0, MAX_CONCURRENT_STREAMS=32, INITIAL_WINDOW_SIZE=65535, MAX_FRAME_SIZE=65535
                 const settings_payload = [_]u8{
                     0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x03, 0x00, 0x00, 0x00, 0x80,
+                    0x00, 0x03, 0x00, 0x00, 0x00, @intCast(MAX_H2_CONCURRENT_STREAMS),
                     0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF,
                     0x00, 0x05, 0x00, 0x00, 0xFF, 0xFF,
                 };
@@ -2950,7 +3043,7 @@ pub const DohServer = if (enable_doh_feature) struct {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
 
-        if ((events & (linux.EPOLL.ERR | linux.EPOLL.HUP)) != 0 and (events & linux.EPOLL.IN) == 0 and !conn.in_flight and conn.h2_in_flight == 0) {
+        if ((events & linux.EPOLL.ERR) != 0 or ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0)) {
             if ((events & linux.EPOLL.ERR) != 0) conn.fatal_ssl_error = true;
             self.closeConn(fd);
             return;
@@ -3098,7 +3191,14 @@ pub const DohServer = if (enable_doh_feature) struct {
             self.allocator.free(job.query);
             self.allocator.destroy(job);
             conn.in_flight = false;
-            return false;
+            var err_buf: [512]u8 = undefined;
+            const err_resp = formatHttpDohResponse(&err_buf, "Service Unavailable", 503) catch return false;
+            conn.write_buf.appendSlice(self.allocator, err_resp) catch return false;
+            conn.close_after_write = true;
+            if (conn.write_started_ms == null) conn.write_started_ms = now;
+            if (!self.flushConnWrites(conn, now)) return false;
+            if (conn.close_after_write and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_off >= conn.write_buf.items.len) return false;
+            return true;
         };
         return true;
     }
@@ -3146,6 +3246,18 @@ pub const DohServer = if (enable_doh_feature) struct {
                 if (f_type != 0x09 or stream_id != conn.h2_continuation_stream) return false;
             } else if (f_type == 0x09) {
                 return false;
+            }
+
+            switch (f_type) {
+                0x04, 0x06, 0x07, 0x03, 0x08, 0x02 => {
+                    if (now - conn.h2_ctrl_window_ms >= 1000) {
+                        conn.h2_ctrl_window_ms = now;
+                        conn.h2_ctrl_frames = 0;
+                    }
+                    conn.h2_ctrl_frames += 1;
+                    if (conn.h2_ctrl_frames > MAX_H2_CTRL_FRAMES_PER_SEC) return false;
+                },
+                else => {},
             }
 
             switch (f_type) {
@@ -3217,6 +3329,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                             pi += 1;
                         }
                     }
+                    if (conn.h2_pending_data.items.len == 0) conn.h2_pending_since_ms = null;
                 },
                 0x01 => { // HEADERS
                     if (stream_id == 0) return false;
@@ -3262,6 +3375,20 @@ pub const DohServer = if (enable_doh_feature) struct {
                             conn.h2_continuation_discard_bytes = payload.len;
                             conn.h2_continuation_discard_frames = 1;
                             conn.h2_continuation_started_ms = now;
+                        }
+                        continue;
+                    }
+                    // Single-frame H2 GET fast path (END_STREAM | END_HEADERS): decode inline without heap H2Stream
+                    if ((flags & 0x05) == 0x05) {
+                        if (frag.len > MAX_H2_HEADER_BLOCK_BYTES) return false;
+                        var hdrs = decodeHpackHeaders(self.allocator, frag) catch {
+                            appendH2DnsResponseFrames(self.allocator, &conn.write_buf, stream_id, 400, &.{}, conn.h2_peer_max_frame) catch return false;
+                            if (conn.write_started_ms == null) conn.write_started_ms = now;
+                            continue;
+                        };
+                        defer hdrs.deinit(self.allocator);
+                        if (!self.dispatchH2Decoded(conn, stream_id, hdrs.path, hdrs.method, conn.h2_peer_initial_window, null, now)) {
+                            return false;
                         }
                         continue;
                     }
@@ -3318,12 +3445,29 @@ pub const DohServer = if (enable_doh_feature) struct {
                 0x00 => { // DATA
                     if (stream_id == 0) return false;
                     if (payload.len > 0) {
-                        var wu: [4]u8 = undefined;
-                        std.mem.writeInt(u32, &wu, @intCast(payload.len), .big);
-                        appendH2Frame(self.allocator, &conn.write_buf, 0x08, 0, 0, &wu) catch return false;
-                        if (conn.write_started_ms == null) conn.write_started_ms = now;
+                        conn.h2_conn_recv_consumed +|= @intCast(payload.len);
+                        if (conn.h2_conn_recv_consumed >= 32768) {
+                            var wu: [4]u8 = undefined;
+                            std.mem.writeInt(u32, &wu, conn.h2_conn_recv_consumed, .big);
+                            appendH2Frame(self.allocator, &conn.write_buf, 0x08, 0, 0, &wu) catch return false;
+                            conn.h2_conn_recv_consumed = 0;
+                            if (conn.write_started_ms == null) conn.write_started_ms = now;
+                        }
                     }
                     if (conn.h2_streams.get(stream_id)) |st| {
+                        if (st.headers_done) {
+                            if (st.method) |m| {
+                                if (std.mem.eql(u8, m, "GET")) {
+                                    appendH2DnsResponseFrames(self.allocator, &conn.write_buf, stream_id, 400, &.{}, conn.h2_peer_max_frame) catch return false;
+                                    if (conn.write_started_ms == null) conn.write_started_ms = now;
+                                    if (conn.h2_streams.fetchRemove(stream_id)) |kv| {
+                                        kv.value.deinit(self.allocator);
+                                        self.allocator.destroy(kv.value);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         var body_frag = payload;
                         if ((flags & 0x08) != 0) {
                             if (body_frag.len < 1) return false;
@@ -3343,10 +3487,14 @@ pub const DohServer = if (enable_doh_feature) struct {
                         }
                         st.body.appendSlice(self.allocator, body_frag) catch return false;
                         if (payload.len > 0 and (flags & 0x01) == 0) {
-                            var wu: [4]u8 = undefined;
-                            std.mem.writeInt(u32, &wu, @intCast(payload.len), .big);
-                            appendH2Frame(self.allocator, &conn.write_buf, 0x08, 0, stream_id, &wu) catch return false;
-                            if (conn.write_started_ms == null) conn.write_started_ms = now;
+                            st.recv_window_consumed +|= @intCast(payload.len);
+                            if (st.recv_window_consumed >= 32768) {
+                                var wu: [4]u8 = undefined;
+                                std.mem.writeInt(u32, &wu, st.recv_window_consumed, .big);
+                                appendH2Frame(self.allocator, &conn.write_buf, 0x08, 0, stream_id, &wu) catch return false;
+                                st.recv_window_consumed = 0;
+                                if (conn.write_started_ms == null) conn.write_started_ms = now;
+                            }
                         }
                         if ((flags & 0x01) != 0) {
                             st.end_stream = true;
@@ -3477,6 +3625,9 @@ pub const DohServer = if (enable_doh_feature) struct {
                 i += 1;
             }
         }
+        if (conn.h2_pending_data.items.len == 0) {
+            conn.h2_pending_since_ms = null;
+        }
         return true;
     }
 
@@ -3520,10 +3671,16 @@ pub const DohServer = if (enable_doh_feature) struct {
         return true;
     }
 
-    fn dispatchH2Stream(self: *DohServer, conn: *DohConn, st: *H2Stream, now: i64) bool {
-        st.dispatched = true;
-        const sid = st.stream_id;
-
+    fn dispatchH2Decoded(
+        self: *DohServer,
+        conn: *DohConn,
+        sid: u32,
+        path_opt: ?[]const u8,
+        method_opt: ?[]const u8,
+        stream_send_window: i64,
+        st_opt: ?*H2Stream,
+        now: i64,
+    ) bool {
         const finishBad = struct {
             fn send(srv: *DohServer, c_ptr: *DohConn, s_id: u32, code: u16, ts: i64) bool {
                 appendH2DnsResponseFrames(srv.allocator, &c_ptr.write_buf, s_id, code, &.{}, c_ptr.h2_peer_max_frame) catch return false;
@@ -3536,7 +3693,7 @@ pub const DohServer = if (enable_doh_feature) struct {
             }
         }.send;
 
-        const full_path = st.path orelse return finishBad(self, conn, sid, 400, now);
+        const full_path = path_opt orelse return finishBad(self, conn, sid, 400, now);
         const q_pos = std.mem.indexOfScalar(u8, full_path, '?');
         const path_only = if (q_pos) |qp| full_path[0..qp] else full_path;
         const query_str = if (q_pos) |qp| full_path[qp + 1 ..] else "";
@@ -3544,13 +3701,14 @@ pub const DohServer = if (enable_doh_feature) struct {
             return finishBad(self, conn, sid, 404, now);
         }
 
-        const method = st.method orelse return finishBad(self, conn, sid, 400, now);
+        const method = method_opt orelse return finishBad(self, conn, sid, 400, now);
         var query_alloc: []u8 = undefined;
         if (std.mem.eql(u8, method, "GET")) {
             query_alloc = decodeDnsQueryParam(self.allocator, query_str) catch {
                 return finishBad(self, conn, sid, 400, now);
             };
         } else if (std.mem.eql(u8, method, "POST")) {
+            const st = st_opt orelse return finishBad(self, conn, sid, 400, now);
             const ct = st.content_type orelse return finishBad(self, conn, sid, 415, now);
             if (!isDnsMessageContentType(ct)) return finishBad(self, conn, sid, 415, now);
             if (st.body.items.len < 12 or st.body.items.len > DNS_MAX_PACKET_SIZE) {
@@ -3561,10 +3719,11 @@ pub const DohServer = if (enable_doh_feature) struct {
             return finishBad(self, conn, sid, 405, now);
         }
 
-        const stream_send_window = st.send_window;
-        if (conn.h2_streams.fetchRemove(sid)) |kv| {
-            kv.value.deinit(self.allocator);
-            self.allocator.destroy(kv.value);
+        if (st_opt != null) {
+            if (conn.h2_streams.fetchRemove(sid)) |kv| {
+                kv.value.deinit(self.allocator);
+                self.allocator.destroy(kv.value);
+            }
         }
 
         const job = self.allocator.create(DohQueryJob) catch {
@@ -3612,9 +3771,16 @@ pub const DohServer = if (enable_doh_feature) struct {
             self.completed_lock.unlock();
             self.allocator.free(job.query);
             self.allocator.destroy(job);
-            return false;
+            appendH2DnsResponseFrames(self.allocator, &conn.write_buf, sid, 503, &.{}, conn.h2_peer_max_frame) catch return false;
+            if (conn.write_started_ms == null) conn.write_started_ms = now;
+            return true;
         };
         return true;
+    }
+
+    fn dispatchH2Stream(self: *DohServer, conn: *DohConn, st: *H2Stream, now: i64) bool {
+        st.dispatched = true;
+        return self.dispatchH2Decoded(conn, st.stream_id, st.path, st.method, st.send_window, st, now);
     }
 
     fn executeQueryJob(ctx: *anyopaque) void {
@@ -3709,6 +3875,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                                 return;
                             };
                             conn.h2_pending_data_bytes += rem_copy.len;
+                            if (conn.h2_pending_since_ms == null) conn.h2_pending_since_ms = now;
                         }
                     } else {
                         appendH2DnsResponseFrames(self.allocator, &conn.write_buf, job.stream_id, 503, &.{}, conn.h2_peer_max_frame) catch {
@@ -3855,18 +4022,21 @@ pub const DohServer = if (enable_doh_feature) struct {
     fn flushConnWrites(self: *DohServer, conn: *DohConn, now: i64) bool {
         while (conn.write_off < conn.write_buf.items.len) {
             const rem = conn.write_buf.items[conn.write_off..];
-            const chunk_len: c_int = @intCast(@min(rem.len, 16384));
+            const wanted = if (conn.pending_ssl_write_len > 0) @min(rem.len, conn.pending_ssl_write_len) else @min(rem.len, 16384);
+            const chunk_len: c_int = @intCast(wanted);
             c.ERR_clear_error();
             const n = c.SSL_write(conn.ssl, rem.ptr, chunk_len);
             if (n > 0) {
+                conn.pending_ssl_write_len = 0;
                 conn.ssl_write_wants_read = false;
                 conn.write_off += @intCast(n);
                 conn.last_activity_ms = now;
-                conn.write_started_ms = now;
+                if (conn.write_started_ms == null) conn.write_started_ms = now;
                 continue;
             }
             const ssl_err = c.SSL_get_error(conn.ssl, n);
             if (ssl_err == c.SSL_ERROR_WANT_WRITE) {
+                conn.pending_ssl_write_len = @intCast(chunk_len);
                 conn.ssl_write_wants_read = false;
                 if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
@@ -3878,6 +4048,7 @@ pub const DohServer = if (enable_doh_feature) struct {
                 return true;
             }
             if (ssl_err == c.SSL_ERROR_WANT_READ) {
+                conn.pending_ssl_write_len = @intCast(chunk_len);
                 conn.ssl_write_wants_read = true;
                 if (conn.write_off >= event_loop.WRITE_BUF_COMPACT_THRESHOLD and conn.write_off * 2 >= conn.write_buf.items.len) {
                     const remaining = conn.write_buf.items.len - conn.write_off;
@@ -3888,12 +4059,14 @@ pub const DohServer = if (enable_doh_feature) struct {
                 self.syncConnEvents(conn);
                 return true;
             }
+            conn.pending_ssl_write_len = 0;
             if (ssl_err == c.SSL_ERROR_SSL or ssl_err == c.SSL_ERROR_SYSCALL) {
                 conn.fatal_ssl_error = true;
                 c.ERR_clear_error();
             }
             return false;
         }
+        conn.pending_ssl_write_len = 0;
         conn.ssl_write_wants_read = false;
         event_loop.resetAndShrinkList(u8, self.allocator, &conn.write_buf, event_loop.WRITE_BUF_SHRINK_KEEP);
         conn.write_off = 0;
@@ -3913,10 +4086,11 @@ pub const DohServer = if (enable_doh_feature) struct {
                 const conn = conn_ptr.*;
                 const handshake_expired = (conn.proto == .handshaking) and (now - conn.last_activity_ms >= timeout_i64);
                 const write_expired = if (conn.write_started_ms) |ws| (now - ws >= timeout_i64) else false;
+                const h2_pending_expired = if (conn.h2_pending_since_ms) |ps| (now - ps >= timeout_i64) else false;
                 const req_expired = if (conn.req_started_ms) |rs| (conn.proto == .http1 and !conn.in_flight and conn.http_len > 0 and (now - rs >= timeout_i64)) else false;
-                const body_or_idle_expired = (conn.proto != .handshaking) and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_started_ms == null and (now - conn.last_activity_ms >= timeout_i64);
+                const body_or_idle_expired = (conn.proto != .handshaking) and !conn.in_flight and conn.h2_in_flight == 0 and conn.write_started_ms == null and conn.h2_pending_since_ms == null and (now - conn.last_activity_ms >= timeout_i64);
                 const continuation_expired = (conn.h2_continuation_stream != 0) and (now - conn.h2_continuation_started_ms >= timeout_i64);
-                if (handshake_expired or write_expired or req_expired or body_or_idle_expired or continuation_expired) {
+                if (handshake_expired or write_expired or h2_pending_expired or req_expired or body_or_idle_expired or continuation_expired) {
                     expired[count] = conn.fd;
                     count += 1;
                     if (count == expired.len) break;
@@ -3979,6 +4153,10 @@ pub const DohServer = if (enable_doh_feature) struct {
                 const d = ws + timeout_i64;
                 if (earliest == null or d < earliest.?) earliest = d;
             }
+            if (conn.h2_pending_since_ms) |ps| {
+                const d_ps = ps + timeout_i64;
+                if (earliest == null or d_ps < earliest.?) earliest = d_ps;
+            }
             if (conn.h2_continuation_stream != 0) {
                 const d_cont = conn.h2_continuation_started_ms + timeout_i64;
                 if (earliest == null or d_cont < earliest.?) earliest = d_cont;
@@ -4004,10 +4182,11 @@ pub const DohServer = if (enable_doh_feature) struct {
                 }
             }
         }
+        const floor_ms = now + @min(timeout_i64, SWEEP_MIN_INTERVAL_MS);
         self.next_sweep_ms = if (self.conns.count() == 0)
             null
         else
-            earliest orelse (now + timeout_i64);
+            @max(earliest orelse (now + timeout_i64), floor_ms);
     }
 } else struct {
     pub fn init(

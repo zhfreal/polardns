@@ -53,6 +53,7 @@ fn isUpstreamOptionToken(trimmed_rest: []const u8) bool {
         std.mem.startsWith(u8, trimmed_rest, "ua=") or
         isBoolOptionToken(trimmed_rest, "cert_verify") or
         isBoolOptionToken(trimmed_rest, "verify_cert") or
+        isBoolOptionToken(trimmed_rest, "skip_cert_verify") or
         isBoolOptionToken(trimmed_rest, "insecure") or
         isBoolOptionToken(trimmed_rest, "no_verify");
 }
@@ -531,30 +532,35 @@ pub const Opt = struct {
         }
     }
 
+    fn pathExistsZ(path_z: [*:0]const u8) bool {
+        if (comptime @hasDecl(os_compat.linux, "statx")) {
+            var stx: os_compat.linux.Statx = undefined;
+            const res = os_compat.linux.statx(os_compat.linux.AT.FDCWD, path_z, os_compat.linux.AT.SYMLINK_NOFOLLOW, .{}, &stx);
+            const signed: isize = @bitCast(res);
+            if (signed >= 0) return true;
+            // Fallback without SYMLINK_NOFOLLOW for symlinks pointing to valid targets
+            const res2 = os_compat.linux.statx(os_compat.linux.AT.FDCWD, path_z, 0, .{}, &stx);
+            const signed2: isize = @bitCast(res2);
+            return signed2 >= 0;
+        } else {
+            const res = os_compat.linux.faccessat(os_compat.linux.AT.FDCWD, path_z, 0, 0);
+            const signed: isize = @bitCast(res);
+            return signed >= 0;
+        }
+    }
+
     fn pathExists(path: []const u8) bool {
-        if (path.len == 0) return false;
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return false;
         var buf: [1024:0]u8 = undefined;
         if (path.len < buf.len) {
             @memcpy(buf[0..path.len], path);
             buf[path.len] = 0;
-            const res = os_compat.linux.open(&buf, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            const signed: isize = @bitCast(res);
-            if (signed >= 0) {
-                _ = os_compat.linux.close(@intCast(signed));
-                return true;
-            }
-            return false;
+            return pathExistsZ(&buf);
         }
         const alloc_z = std.heap.c_allocator.allocSentinel(u8, path.len, 0) catch return false;
         defer std.heap.c_allocator.free(alloc_z);
         @memcpy(alloc_z[0..path.len], path);
-        const res = os_compat.linux.open(alloc_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        const signed: isize = @bitCast(res);
-        if (signed >= 0) {
-            _ = os_compat.linux.close(@intCast(signed));
-            return true;
-        }
-        return false;
+        return pathExistsZ(alloc_z.ptr);
     }
 
     pub fn isReservedGroupName(name: []const u8) bool {
@@ -1111,12 +1117,11 @@ pub const Opt = struct {
 
         defer {
             const str_lists = [_]*std.ArrayListUnmanaged([]const u8){
-                &bind_addrs,          &listen_list,               &iface_list,         &except_iface_list,
-                &tls_iface_list,      &tls_except_iface_list,     &tls_bind_addr_list, &adblock_list,
-                &chnlist_list,        &gfwlist_list,              &direct_sets_list,   &proxy_sets_list,
-                &dns_rr_ip_list,      &cache_ignore_list,         &groups_list,        &group_upstream_list,
-                &group_dnl_list,      &group_sets_list,           &upstream_rule_files_list,
-                &upstream_rule_entries_list,
+                &bind_addrs,     &listen_list,           &iface_list,               &except_iface_list,
+                &tls_iface_list, &tls_except_iface_list, &tls_bind_addr_list,       &adblock_list,
+                &chnlist_list,   &gfwlist_list,          &direct_sets_list,         &proxy_sets_list,
+                &dns_rr_ip_list, &cache_ignore_list,     &groups_list,              &group_upstream_list,
+                &group_dnl_list, &group_sets_list,       &upstream_rule_files_list, &upstream_rule_entries_list,
             };
             for (str_lists) |lst| {
                 for (lst.items) |item| allocator.free(item);
@@ -1390,7 +1395,8 @@ pub const Opt = struct {
                 } else if (std.mem.eql(u8, key, "--thread-stack-size")) {
                     const s = try consumeOptVal(val, is_short_arg, args, &i);
                     const sz = config.parseSize(s) orelse return error.InvalidOptionValue;
-                    opt.thread_stack_size = std.math.cast(usize, sz) orelse return error.InvalidOptionValue;
+                    const clamped = std.math.clamp(sz, @as(u64, 64 * 1024), @as(u64, 16 * 1024 * 1024));
+                    opt.thread_stack_size = @intCast(clamped);
                     opt.thread_stack_size_explicit = true;
                 } else if (std.mem.eql(u8, key, "--h3-profile")) {
                     const s = try consumeOptVal(val, is_short_arg, args, &i);
@@ -1402,7 +1408,8 @@ pub const Opt = struct {
                     opt.h3_low_memory = true;
                 } else if (std.mem.eql(u8, key, "--worker-threads") or std.mem.eql(u8, key, "--threads")) {
                     const s = try consumeOptVal(val, is_short_arg, args, &i);
-                    opt.worker_threads = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    const wt = std.fmt.parseInt(usize, s, 10) catch return error.InvalidOptionValue;
+                    opt.worker_threads = std.math.clamp(wt, 1, 256);
                 } else if (std.mem.eql(u8, key, "--verbose")) {
                     opt.verbose = true;
                 } else if (std.mem.eql(u8, key, "--log-level")) {
@@ -1537,7 +1544,8 @@ pub const Opt = struct {
                     opt.out_mark = std.fmt.parseInt(u32, s, 0) catch return error.InvalidOptionValue;
                 } else if (std.mem.eql(u8, key, "--repeat-times")) {
                     const s = try consumeOptVal(val, is_short_arg, args, &i);
-                    opt.repeat_times = std.fmt.parseInt(u8, s, 10) catch return error.InvalidOptionValue;
+                    const rt = std.fmt.parseInt(u8, s, 10) catch return error.InvalidOptionValue;
+                    opt.repeat_times = std.math.clamp(rt, 1, 16);
                     opt.repeat_times_explicit = true;
                 } else if (std.mem.eql(u8, key, "--rtt-samples")) {
                     const s = try consumeOptVal(val, is_short_arg, args, &i);
@@ -1662,6 +1670,9 @@ pub const Opt = struct {
         var cfg = try config.ConfigFile.parseWithWorkspace(self.allocator, content, config_path, self.workspace);
         errdefer cfg.deinit();
         try self.mergeConfig(&cfg);
+        if (self.parsed_config) |*old| {
+            old.deinit();
+        }
         self.parsed_config = cfg;
     }
 
@@ -2498,9 +2509,9 @@ test "opt: resolve CLI paths against workspace" {
 
 test "opt: test unknown flag and alias" {
     const allocator = std.testing.allocator;
-    
+
     // Test alias
-    const args1 = [_][]const u8{"--upstream-rule", "streaming=rules.txt"};
+    const args1 = [_][]const u8{ "--upstream-rule", "streaming=rules.txt" };
     var o1 = try Opt.parseArgsRaw(allocator, &args1);
     defer o1.deinit();
     try std.testing.expectEqual(@as(usize, 1), o1.group_dnl.len);

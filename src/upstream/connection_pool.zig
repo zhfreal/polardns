@@ -343,7 +343,7 @@ pub const SingleUpstreamPool = struct {
     pub fn release(self: *SingleUpstreamPool, conn: TcpConnection, max_idle_ms: u64) void {
         _ = max_idle_ms;
         const now = timer.nowMs();
-        const unusable = conn.isDead();
+        const unusable = (conn.fd < 0);
 
         var should_close = unusable;
         {
@@ -373,15 +373,37 @@ pub const SingleUpstreamPool = struct {
 
     /// Prune connections that are dead or exceeded idle timeout.
     pub fn pruneIdle(self: *SingleUpstreamPool, max_idle_ms: u64) usize {
+        const scan_now = timer.nowMs();
+        const max_idle_i64: i64 = @intCast(@min(max_idle_ms, @as(u64, std.math.maxInt(i64))));
+        const liveness_check_ms: i64 = @min(1000, max_idle_i64);
+
         var candidates: std.ArrayList(TcpConnection) = .empty;
         defer candidates.deinit(self.allocator);
 
         {
             self.lock.lock();
             defer self.lock.unlock();
-            candidates = self.conns;
-            self.conns = .empty;
+            var idx: usize = 0;
+            var removed_any = false;
+            while (idx < self.conns.items.len) {
+                const age = scan_now - self.conns.items[idx].last_used_ms;
+                if (age > max_idle_i64 or age >= liveness_check_ms) {
+                    const conn = self.conns.swapRemove(idx);
+                    removed_any = true;
+                    candidates.append(self.allocator, conn) catch {
+                        self.conns.append(self.allocator, conn) catch {};
+                        break;
+                    };
+                } else {
+                    idx += 1;
+                }
+            }
+            if (removed_any and self.conns.items.len == 0 and self.conns.capacity > 0) {
+                self.conns.shrinkAndFree(self.allocator, 0);
+            }
         }
+
+        if (candidates.items.len == 0) return 0;
 
         const now = timer.nowMs();
         var pruned: usize = 0;
@@ -389,7 +411,7 @@ pub const SingleUpstreamPool = struct {
         defer survivors.deinit(self.allocator);
 
         for (candidates.items) |conn| {
-            const is_expired = (now - conn.last_used_ms > @as(i64, @intCast(max_idle_ms)));
+            const is_expired = (now - conn.last_used_ms > max_idle_i64);
             if (is_expired or conn.isDead()) {
                 conn.close();
                 pruned += 1;
@@ -401,14 +423,7 @@ pub const SingleUpstreamPool = struct {
             }
         }
 
-        if (survivors.items.len == 0) {
-            self.lock.lock();
-            if (self.conns.items.len == 0 and self.conns.capacity > 0) {
-                self.conns.shrinkAndFree(self.allocator, 0);
-            }
-            self.lock.unlock();
-            return pruned;
-        }
+        if (survivors.items.len == 0) return pruned;
 
         var excess: std.ArrayList(TcpConnection) = .empty;
         defer excess.deinit(self.allocator);
@@ -442,15 +457,46 @@ pub const SingleUpstreamPool = struct {
     }
 };
 
+pub const TcpPoolKey = struct {
+    ip: [16]u8 = @splat(0),
+    port: u16 = 0,
+    scope_id: u32 = 0,
+    mark: u32 = 0,
+    has_mark: bool = false,
+    is_v6: bool = false,
+
+    pub fn fromAddr(addr: net.IpAddress, mark: ?u32) TcpPoolKey {
+        var key = TcpPoolKey{
+            .mark = mark orelse 0,
+            .has_mark = mark != null,
+        };
+        switch (addr) {
+            .ip4 => |ip4| {
+                @memcpy(key.ip[0..4], &ip4.bytes);
+                key.port = ip4.port;
+                key.is_v6 = false;
+            },
+            .ip6 => |ip6| {
+                key.ip = ip6.bytes;
+                key.port = ip6.port;
+                key.scope_id = ip6.interface.index;
+                key.is_v6 = true;
+            },
+        }
+        return key;
+    }
+};
+
 /// Upstream TCP connection pool for PolarDNS.
 pub const ConnectionPool = struct {
     max_conns_per_upstream: usize,
     idle_timeout_ms: u64,
     enable_keepalive: bool = true,
-    pools: std.StringHashMapUnmanaged(*SingleUpstreamPool),
+    pools: std.AutoHashMapUnmanaged(TcpPoolKey, *SingleUpstreamPool),
     lock: timer.SpinLock,
     closing: bool = false,
     active_pruners: usize = 0,
+    active_ops: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -475,6 +521,7 @@ pub const ConnectionPool = struct {
             .lock = .{},
             .closing = false,
             .active_pruners = 0,
+            .active_ops = 0,
             .allocator = allocator,
         };
     }
@@ -482,7 +529,7 @@ pub const ConnectionPool = struct {
     pub fn deinit(self: *ConnectionPool) void {
         self.lock.lock();
         self.closing = true;
-        while (self.active_pruners > 0) {
+        while (self.active_pruners > 0 or self.active_ops > 0) {
             self.lock.unlock();
             std.Thread.yield() catch {};
             self.lock.lock();
@@ -493,7 +540,6 @@ pub const ConnectionPool = struct {
 
         var it = pools.iterator();
         while (it.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
         }
@@ -576,14 +622,13 @@ pub const ConnectionPool = struct {
     }
 
     fn getOrCreatePool(self: *ConnectionPool, addr: net.IpAddress, mark: ?u32) !*SingleUpstreamPool {
-        var key_buf: [128]u8 = undefined;
-        const key_str = try formatKey(&key_buf, addr, mark);
+        const key = TcpPoolKey.fromAddr(addr, mark);
 
         self.lock.lock();
         defer self.lock.unlock();
         if (self.closing) return error.PoolClosing;
 
-        if (self.pools.get(key_str)) |pool| {
+        if (self.pools.get(key)) |pool| {
             pool.last_used_ms = timer.nowMs();
             return pool;
         }
@@ -592,23 +637,20 @@ pub const ConnectionPool = struct {
         errdefer self.allocator.destroy(new_pool);
         new_pool.* = SingleUpstreamPool.init(self.allocator, self.max_conns_per_upstream);
 
-        const key_copy = try self.allocator.dupe(u8, key_str);
-        errdefer self.allocator.free(key_copy);
-
-        try self.pools.put(self.allocator, key_copy, new_pool);
+        try self.pools.put(self.allocator, key, new_pool);
         return new_pool;
     }
 
     fn acquirePoolRef(self: *ConnectionPool, addr: net.IpAddress, mark: ?u32, create: bool) !?*SingleUpstreamPool {
-        var key_buf: [128]u8 = undefined;
-        const key_str = try formatKey(&key_buf, addr, mark);
+        const key = TcpPoolKey.fromAddr(addr, mark);
 
         self.lock.lock();
         defer self.lock.unlock();
         if (self.closing) return error.PoolClosing;
 
-        if (self.pools.get(key_str)) |pool| {
+        if (self.pools.get(key)) |pool| {
             pool.in_use_refs += 1;
+            self.active_ops += 1;
             pool.last_used_ms = timer.nowMs();
             return pool;
         }
@@ -619,10 +661,8 @@ pub const ConnectionPool = struct {
         new_pool.* = SingleUpstreamPool.init(self.allocator, self.max_conns_per_upstream);
         new_pool.in_use_refs = 1;
 
-        const key_copy = try self.allocator.dupe(u8, key_str);
-        errdefer self.allocator.free(key_copy);
-
-        try self.pools.put(self.allocator, key_copy, new_pool);
+        try self.pools.put(self.allocator, key, new_pool);
+        self.active_ops += 1;
         return new_pool;
     }
 
@@ -630,6 +670,7 @@ pub const ConnectionPool = struct {
         self.lock.lock();
         defer self.lock.unlock();
         if (pool.in_use_refs > 0) pool.in_use_refs -= 1;
+        if (self.active_ops > 0) self.active_ops -= 1;
         pool.last_used_ms = timer.nowMs();
     }
 
@@ -767,7 +808,7 @@ pub const ConnectionPool = struct {
             pruner_active = false;
         }
         if (!self.closing and self.active_pruners == 0) {
-            var dead_keys: [64][]const u8 = undefined;
+            var dead_keys: [64]TcpPoolKey = undefined;
             var dead_count: usize = 0;
             var it = self.pools.iterator();
             while (it.next()) |entry| {
@@ -784,7 +825,6 @@ pub const ConnectionPool = struct {
             }
             for (dead_keys[0..dead_count]) |k| {
                 if (self.pools.fetchRemove(k)) |kv| {
-                    self.allocator.free(kv.key);
                     kv.value.deinit();
                     self.allocator.destroy(kv.value);
                 }

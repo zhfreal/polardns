@@ -40,8 +40,8 @@ pub fn isBlacklisted(ip: IpAddr) bool {
         .v4 => |v4| blk: {
             // Loopback 127.0.0.0/8
             if (v4[0] == 127) break :blk true;
-            // 0.0.0.0
-            if (v4[0] == 0 and v4[1] == 0 and v4[2] == 0 and v4[3] == 0) break :blk true;
+            // Unspecified 0.0.0.0/8
+            if (v4[0] == 0) break :blk true;
             // Broadcast 255.255.255.255
             if (v4[0] == 255 and v4[1] == 255 and v4[2] == 255 and v4[3] == 255) break :blk true;
             // Link-local 169.254.0.0/16
@@ -60,6 +60,8 @@ pub fn isBlacklisted(ip: IpAddr) bool {
             if (std.mem.eql(u8, &v6, &loopback_v6)) break :blk true;
             // Unspecified ::
             if (std.mem.allEqual(u8, &v6, 0)) break :blk true;
+            // IPv4-mapped ::ffff:0:0/96
+            if (std.mem.allEqual(u8, v6[0..10], 0) and v6[10] == 0xff and v6[11] == 0xff) break :blk true;
             // Unique local fc00::/7
             if ((v6[0] & 0xfe) == 0xfc) break :blk true;
             // Unicast link-local fe80::/10
@@ -122,11 +124,23 @@ pub const SetTarget = struct {
         };
     }
 
+    fn isValidSetIdent(s: []const u8) bool {
+        if (s.len == 0 or s[0] == '-') return false;
+        for (s) |c| {
+            const ok = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                c == '_' or c == '-' or c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     fn initNftTarget(allocator: std.mem.Allocator, family_str: []const u8, table_str: []const u8, set_name: []const u8) ?SetTarget {
         if (family_str.len == 0 or family_str.len > 8) return null;
         const MAX_NFT_IDENT_LEN: usize = 64;
-    if (table_str.len == 0 or table_str.len > MAX_NFT_IDENT_LEN) return null;
-        if (set_name.len == 0 or set_name.len > MAX_NFT_IDENT_LEN) return null;
+        if (!isValidSetIdent(table_str) or table_str.len > MAX_NFT_IDENT_LEN) return null;
+        if (!isValidSetIdent(set_name) or set_name.len > MAX_NFT_IDENT_LEN) return null;
         _ = nftFamilyToProto(family_str) catch return null;
 
         const family = if (std.mem.eql(u8, family_str, "ip"))
@@ -163,7 +177,7 @@ pub const SetTarget = struct {
     }
 
     fn initIpsetTarget(allocator: std.mem.Allocator, set_name: []const u8, family: IpFamily) ?SetTarget {
-        if (set_name.len == 0 or set_name.len >= IPSET_MAXNAMELEN) return null;
+        if (!isValidSetIdent(set_name) or set_name.len >= IPSET_MAXNAMELEN) return null;
 
         const fail_state_ptr = allocator.create(std.atomic.Value(u8)) catch return null;
         fail_state_ptr.* = std.atomic.Value(u8).init(0);
@@ -296,7 +310,7 @@ fn findBinaryInPath(bin_name: []const u8, out_buf: *[256:0]u8) ?[:0]const u8 {
         const path = std.mem.span(path_c);
         var it = std.mem.tokenizeScalar(u8, path, ':');
         while (it.next()) |dir| {
-            if (dir.len == 0) continue;
+            if (dir.len == 0 or dir[0] != '/') continue;
             const full = std.fmt.bufPrint(out_buf[0 .. out_buf.len - 1], "{s}/{s}", .{ dir, bin_name }) catch continue;
             out_buf[full.len] = 0;
             if (os_compat.checkAccessXOk(out_buf)) {
@@ -412,25 +426,48 @@ fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
     }
 
     _ = linux.close(fds[1]);
+    const CMD_CAPTURE_TIMEOUT_MS: i64 = 5000;
+    const deadline_ms = timer.nowMs() + CMD_CAPTURE_TIMEOUT_MS;
+    const fl_rc = linux.fcntl(fds[0], linux.F.GETFL, 0);
+    const fl_signed: isize = @bitCast(fl_rc);
+    if (fl_signed >= 0) {
+        const nb_bit: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+        _ = linux.fcntl(fds[0], linux.F.SETFL, @as(usize, @intCast(fl_signed)) | nb_bit);
+    }
+
     var total: usize = 0;
+    var timed_out = false;
     while (total < out_buf.len) {
         const r = linux.read(fds[0], out_buf[total..].ptr, out_buf.len - total);
         const signed: isize = @bitCast(r);
-        if (signed < 0) {
-            if (linux.errno(r) == .INTR) continue;
-            break;
+        if (signed > 0) {
+            total += @intCast(signed);
+            continue;
         }
         if (signed == 0) break;
-        total += @intCast(signed);
+        const rerr = linux.errno(r);
+        if (rerr == .INTR) continue;
+        if (rerr != .AGAIN) break;
+
+        const rem = deadline_ms - timer.nowMs();
+        if (rem <= 0) {
+            timed_out = true;
+            break;
+        }
+        var pfd = [_]os_compat.posix.pollfd{
+            .{ .fd = fds[0], .events = os_compat.posix.POLL.IN, .revents = 0 },
+        };
+        const prc_poll = os_compat.posix.poll(&pfd, @intCast(@min(rem, @as(i64, std.math.maxInt(i32))))) catch 0;
+        if (prc_poll == 0) {
+            timed_out = true;
+            break;
+        }
     }
     _ = linux.close(fds[0]);
 
     var status: c_int = 0;
-    var waited_ms: u32 = 0;
     var exited = false;
-    const CMD_CAPTURE_TIMEOUT_MS: u32 = 5000;
-    const CMD_CAPTURE_POLL_STEP_MS: u32 = 10;
-    while (waited_ms < CMD_CAPTURE_TIMEOUT_MS) : (waited_ms += CMD_CAPTURE_POLL_STEP_MS) {
+    while (!timed_out) {
         const wrc = waitpid(pid, &status, PosixExec.WNOHANG);
         if (wrc > 0) {
             exited = true;
@@ -438,20 +475,24 @@ fn runCommandCapture(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) usize {
         }
         if (wrc < 0) {
             const err = std.c._errno().*;
-            if (err == @intFromEnum(os_compat.posix.E.INTR)) continue;
+            if (err == @backingInt(os_compat.posix.E.INTR)) continue;
             exited = true;
             break;
         }
+        if (timer.nowMs() >= deadline_ms) {
+            timed_out = true;
+            break;
+        }
         var req = os_compat.posix.timespec{ .sec = 0, .nsec = 10_000_000 };
-        var rem: os_compat.posix.timespec = undefined;
-        _ = os_compat.posix.system.nanosleep(&req, &rem);
+        var rem_ts: os_compat.posix.timespec = undefined;
+        _ = os_compat.posix.system.nanosleep(&req, &rem_ts);
     }
     if (!exited) {
         _ = PosixExec.kill(pid, 9); // SIGKILL = 9
         while (true) {
             const wrc = waitpid(pid, &status, 0);
             if (wrc >= 0) break;
-            if (std.c._errno().* != @intFromEnum(os_compat.posix.E.INTR)) break;
+            if (std.c._errno().* != @backingInt(os_compat.posix.E.INTR)) break;
         }
     }
     return total;
@@ -600,10 +641,9 @@ pub const IpsetQueue = struct {
                 _ = os_compat.posix.system.read(self.wake_fd, &drain_buf, 8);
             }
 
+            if (!self.running.load(.acquire)) break;
             self.drainQueue();
         }
-
-        self.drainQueue();
     }
 };
 
@@ -702,6 +742,7 @@ pub fn deinitWorker() void {
         std.heap.c_allocator.destroy(q);
     }
 
+    clearRecentAddState();
     deinitNetlinkSocket();
 }
 
@@ -1139,10 +1180,29 @@ const PersistentNetlinkSocket = struct {
             return error.SendFailed;
         }
 
+        const NL_TRANSACT_TIMEOUT_MS: i64 = 2000;
+        const deadline_ms = timer.nowMs() + NL_TRANSACT_TIMEOUT_MS;
         var first_err: u32 = 0;
         var recv_buf: [4224]u8 align(4) = undefined;
         var got_end = false;
         while (true) {
+            const rem = deadline_ms - timer.nowMs();
+            if (rem <= 0) {
+                self.closeLocked();
+                return error.RecvFailed;
+            }
+            var pfd = [_]os_compat.posix.pollfd{
+                .{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+            };
+            const prc = os_compat.posix.poll(&pfd, @intCast(@min(rem, @as(i64, std.math.maxInt(i32))))) catch {
+                self.closeLocked();
+                return error.RecvFailed;
+            };
+            if (prc == 0) {
+                self.closeLocked();
+                return error.RecvFailed;
+            }
+
             var from_nl: linux.sockaddr.nl = undefined;
             var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.nl);
             const recv_rc = linux.recvfrom(fd, &recv_buf, recv_buf.len, 0, @ptrCast(&from_nl), &from_len);
@@ -1237,8 +1297,8 @@ pub fn addIpViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
         return;
     }
 
-    // EAFNOSUPPORT (97), EINVAL (22), IPSET_ERR_TYPE_MISMATCH (4102), IPSET_ERR_INVALID_FAMILY (4106)
-    if (abs_err == 97 or abs_err == 4102 or abs_err == 4106 or abs_err == 22) {
+    // EAFNOSUPPORT (97), IPSET_ERR_TYPE_MISMATCH (4102), IPSET_ERR_INVALID_FAMILY (4106)
+    if (abs_err == 97 or abs_err == 4102 or abs_err == 4106) {
         const bit: u8 = if (ip.isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
         _ = target.fail_state.fetchOr(bit, .monotonic);
         return;
@@ -1323,8 +1383,8 @@ pub fn addNftBatchViaNetlink(target: *const SetTarget, ips: []const IpAddr) !voi
     // EEXIST (17)
     if (abs_err == 17) return;
 
-    // EAFNOSUPPORT (97), EINVAL (22), ERANGE (34)
-    if (abs_err == 97 or abs_err == 22 or abs_err == 34) {
+    // EAFNOSUPPORT (97), ERANGE (34)
+    if (abs_err == 97 or abs_err == 34) {
         const bit: u8 = if (ips[0].isIpv4()) FAMILY_FAIL_V4 else FAMILY_FAIL_V6;
         _ = target.fail_state.fetchOr(bit, .monotonic);
         return;
@@ -1340,17 +1400,90 @@ pub fn addNftViaNetlink(target: *const SetTarget, ip: IpAddr) !void {
     return addNftBatchViaNetlink(target, &one);
 }
 
+const RECENT_DEDUP_SLOTS: usize = 512;
+const RECENT_DEDUP_TTL_MS: i64 = 30_000;
+const NETLINK_BACKOFF_MS: i64 = 30_000;
+
+const RecentAddEntry = struct {
+    hash: u64 = 0,
+    expires_ms: i64 = 0,
+    ip: IpAddr = .{ .v4 = .{ 0, 0, 0, 0 } },
+    name: [64]u8 = @splat(0),
+    name_len: u16 = 0,
+    is_nft: bool = false,
+};
+
+var recent_dedup_lock: timer.SpinLock = .{};
+var recent_dedup_table: [RECENT_DEDUP_SLOTS]RecentAddEntry = @splat(.{});
+var netlink_backoff_until_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
+
+fn recentAddHash(target: *const SetTarget, ip: IpAddr) u64 {
+    var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    h.update(target.getName());
+    const is_nft: u8 = if (target.set_type == .Nftables) 1 else 0;
+    h.update(&.{is_nft});
+    switch (ip) {
+        .v4 => |v4| h.update(&v4),
+        .v6 => |v6| h.update(&v6),
+    }
+    return h.final();
+}
+
+fn checkAndMarkRecentAdd(target: *const SetTarget, ip: IpAddr, now_ms: i64) bool {
+    const h = recentAddHash(target, ip);
+    const slot = @as(usize, @truncate(h)) & (RECENT_DEDUP_SLOTS - 1);
+    const t_name = target.getName();
+    const is_nft = (target.set_type == .Nftables);
+
+    recent_dedup_lock.lock();
+    defer recent_dedup_lock.unlock();
+
+    const e = &recent_dedup_table[slot];
+    if (e.expires_ms > now_ms and e.hash == h and e.is_nft == is_nft and e.name_len == t_name.len and
+        std.mem.eql(u8, e.name[0..e.name_len], t_name) and e.ip.eql(ip))
+    {
+        return true;
+    }
+
+    e.hash = h;
+    e.expires_ms = now_ms + RECENT_DEDUP_TTL_MS;
+    e.ip = ip;
+    e.name_len = @intCast(@min(t_name.len, e.name.len));
+    @memcpy(e.name[0..e.name_len], t_name[0..e.name_len]);
+    e.is_nft = is_nft;
+    return false;
+}
+
+fn clearRecentAddState() void {
+    recent_dedup_lock.lock();
+    recent_dedup_table = @splat(.{});
+    recent_dedup_lock.unlock();
+    netlink_backoff_until_ms.store(0, .release);
+}
+
 /// Synchronously insert one IP to a target (ipset or nftables via Netlink, falling back to async CLI worker).
 pub fn addIpSync(target: SetTarget, ip: IpAddr) void {
     if (comptime !ipset_supported) return;
+    const now_ms = timer.nowMs();
+    if (checkAndMarkRecentAdd(&target, ip, now_ms)) return;
+    if (now_ms < netlink_backoff_until_ms.load(.acquire)) {
+        enqueueAdd(target, ip);
+        return;
+    }
     switch (target.set_type) {
         .Ipset => {
-            addIpViaNetlink(&target, ip) catch {
+            addIpViaNetlink(&target, ip) catch |err| {
+                if (IpsetAddCtx.isGlobalNetlinkFailure(err)) {
+                    netlink_backoff_until_ms.store(now_ms + NETLINK_BACKOFF_MS, .release);
+                }
                 enqueueAdd(target, ip);
             };
         },
         .Nftables => {
-            addNftViaNetlink(&target, ip) catch {
+            addNftViaNetlink(&target, ip) catch |err| {
+                if (IpsetAddCtx.isGlobalNetlinkFailure(err)) {
+                    netlink_backoff_until_ms.store(now_ms + NETLINK_BACKOFF_MS, .release);
+                }
                 enqueueAdd(target, ip);
             };
         },
@@ -1415,6 +1548,7 @@ pub const IpsetAddCtx = struct {
         family_ips: []const IpAddr,
         netlink_failed: *bool,
         target_failed: *bool,
+        now_ms: i64,
     ) void {
         if (family_ips.len == 0) return;
         if (target_failed.* or netlink_failed.*) {
@@ -1427,6 +1561,7 @@ pub const IpsetAddCtx = struct {
             target_failed.* = true;
             if (isGlobalNetlinkFailure(err)) {
                 netlink_failed.* = true;
+                netlink_backoff_until_ms.store(now_ms + NETLINK_BACKOFF_MS, .release);
             }
             for (family_ips) |ip| {
                 enqueueAdd(target, ip);
@@ -1437,7 +1572,8 @@ pub const IpsetAddCtx = struct {
     pub fn flush(self: *IpsetAddCtx) void {
         if (self.ips_count == 0) return;
 
-        var netlink_failed = false;
+        const now_ms = timer.nowMs();
+        var netlink_failed = (now_ms < netlink_backoff_until_ms.load(.acquire));
 
         for (self.targets) |target| {
             const fail_state = target.fail_state.load(.monotonic);
@@ -1456,6 +1592,7 @@ pub const IpsetAddCtx = struct {
                                 (cur_fail & FAMILY_FAIL_V6) == 0,
                         };
                         if (matches) {
+                            if (checkAndMarkRecentAdd(&target, ip, now_ms)) continue;
                             if (target_failed or netlink_failed) {
                                 enqueueAdd(target, ip);
                             } else {
@@ -1463,6 +1600,7 @@ pub const IpsetAddCtx = struct {
                                     target_failed = true;
                                     if (isGlobalNetlinkFailure(err)) {
                                         netlink_failed = true;
+                                        netlink_backoff_until_ms.store(now_ms + NETLINK_BACKOFF_MS, .release);
                                     }
                                     enqueueAdd(target, ip);
                                 };
@@ -1479,19 +1617,23 @@ pub const IpsetAddCtx = struct {
                     for (self.ips[0..self.ips_count]) |ip| {
                         if (ip.isIpv4()) {
                             if ((target.family == .IPv4 or target.family == .Both) and (fail_state & FAMILY_FAIL_V4) == 0) {
-                                v4_batch[v4_count] = ip;
-                                v4_count += 1;
+                                if (!checkAndMarkRecentAdd(&target, ip, now_ms)) {
+                                    v4_batch[v4_count] = ip;
+                                    v4_count += 1;
+                                }
                             }
                         } else {
                             if ((target.family == .IPv6 or target.family == .Both) and (fail_state & FAMILY_FAIL_V6) == 0) {
-                                v6_batch[v6_count] = ip;
-                                v6_count += 1;
+                                if (!checkAndMarkRecentAdd(&target, ip, now_ms)) {
+                                    v6_batch[v6_count] = ip;
+                                    v6_count += 1;
+                                }
                             }
                         }
                     }
 
-                    flushNftFamilyBatch(target, v4_batch[0..v4_count], &netlink_failed, &target_failed);
-                    flushNftFamilyBatch(target, v6_batch[0..v6_count], &netlink_failed, &target_failed);
+                    flushNftFamilyBatch(target, v4_batch[0..v4_count], &netlink_failed, &target_failed, now_ms);
+                    flushNftFamilyBatch(target, v6_batch[0..v6_count], &netlink_failed, &target_failed, now_ms);
                 },
             }
         }
@@ -1902,4 +2044,16 @@ test "ipset: addNftBatchViaNetlink chunks batches and splits mixed families" {
     }
 
     try std.testing.expectError(error.PermissionDenied, addNftBatchViaNetlink(&t, &ips));
+}
+
+test "ipset: isBlacklisted blocks 0.0.0.0/8 and ::ffff:0:0/96 and SetTarget validates identifiers" {
+    try std.testing.expect(isBlacklisted(IpAddr.parse("0.1.2.3").?));
+    try std.testing.expect(isBlacklisted(IpAddr{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4 } }));
+    try std.testing.expect(!isBlacklisted(IpAddr.parse("8.8.4.4").?));
+
+    if (comptime !ipset_supported) return;
+    const allocator = std.testing.allocator;
+    try std.testing.expect(SetTarget.parse(allocator, "-badopt") == null);
+    try std.testing.expect(SetTarget.parse(allocator, "bad set") == null);
+    try std.testing.expect(SetTarget.parse(allocator, "nft:ip:-tbl:set") == null);
 }

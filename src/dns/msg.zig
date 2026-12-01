@@ -80,6 +80,15 @@ pub const DnsView = struct {
         };
     }
 
+    /// Header-only view without scanning the Additional section for OPT extended RCODEs.
+    pub fn parseHeaderOnly(bytes: []const u8) ?DnsView {
+        if (bytes.len < HEADER_SIZE) return null;
+        return DnsView{
+            .bytes = bytes,
+            .cached_ext_rcode_err = null,
+        };
+    }
+
     pub fn getId(self: DnsView) u16 {
         return std.mem.readInt(u16, self.bytes[0..2], .big);
     }
@@ -292,14 +301,21 @@ test "dns_view extended RCODE error detection (BADVERS)" {
         0x00, 0x00, // NSCOUNT=0
         0x00, 0x01, // ARCOUNT=1
         // Question: example.com A IN
-        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
-        3, 'c', 'o', 'm', 0,
-        0x00, 0x01, 0x00, 0x01,
+        7,    'e',
+        'x',  'a',
+        'm',  'p',
+        'l',  'e',
+        3,    'c',
+        'o',  'm',
+        0,    0x00,
+        0x01, 0x00,
+        0x01,
         // OPT RR in Additional: root(0), TYPE_OPT(41), UDP payload 1232, TTL=[ext_rcode=1, ver=0, flags=0], RDLEN=0
         0x00,
         0x00, 41,
         0x04, 0xD0,
-        0x01, 0x00, 0x00, 0x00,
+        0x01, 0x00,
+        0x00, 0x00,
         0x00, 0x00,
     };
 

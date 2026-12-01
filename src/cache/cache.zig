@@ -2,6 +2,7 @@ const std = @import("std");
 const CACHE_SINGLE_SHARD_THRESHOLD: usize = 64;
 const builtin = @import("builtin");
 const os_compat = @import("../os_compat.zig");
+const dns_msg = @import("../dns/msg.zig");
 
 pub const SHARD_CLEANUP_WARN_THRESHOLD_MS: u64 = 5;
 pub const CACHE_SHRINK_MIN_CAPACITY: usize = 64;
@@ -146,9 +147,36 @@ pub fn nowMicros() i64 {
 pub const CacheEntry = struct {
     data: []u8,
     expires_at: i64,
-    original_ttl: u32,
     last_accessed: std.atomic.Value(isize),
+    original_ttl: u32,
 };
+
+fn allocEntryBuf(allocator: std.mem.Allocator, key: []const u8, data: []const u8) !struct { key: []const u8, data: []u8 } {
+    const total_len = key.len + data.len;
+    const combined = try allocator.alloc(u8, total_len);
+    @memcpy(combined[0..key.len], key);
+    @memcpy(combined[key.len..total_len], data);
+    return .{
+        .key = combined[0..key.len],
+        .data = combined[key.len..total_len],
+    };
+}
+
+fn freeEntryBuf(allocator: std.mem.Allocator, key: []const u8, data: []const u8) void {
+    const total_len = key.len + data.len;
+    if (total_len == 0) return;
+    const combined_ptr: [*]u8 = @constCast(key.ptr);
+    allocator.free(combined_ptr[0..total_len]);
+}
+
+fn generateHashSeed(entropy_ptr: usize) u64 {
+    var seed: u64 = 0;
+    if (os_compat.posix.system.getrandom(std.mem.asBytes(&seed), @sizeOf(u64), 0) == @sizeOf(u64) and seed != 0) {
+        return seed;
+    }
+    const t: u64 = @bitCast(nowMicros());
+    return t ^ (@as(u64, entropy_ptr) *% 0x9e3779b97f4a7c15);
+}
 
 inline fn clampToIsize(v: i64) isize {
     return @intCast(std.math.clamp(v, std.math.minInt(isize), std.math.maxInt(isize)));
@@ -158,9 +186,23 @@ pub inline fn entryByteSize(key_len: usize, data_len: usize) usize {
     return key_len +| data_len +| @sizeOf(CacheEntry) +| @sizeOf(CacheKey) +| 16;
 }
 
+pub const SeededStringContext = struct {
+    seed: u64 = 0,
+
+    pub fn hash(self: @This(), s: []const u8) u64 {
+        return std.hash.Wyhash.hash(self.seed, s);
+    }
+
+    pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+};
+
+pub const ShardMap = std.HashMap(CacheKey, CacheEntry, SeededStringContext, std.hash_map.default_max_load_percentage);
+
 pub const CacheShard = struct {
     lock: RwLock align(std.atomic.cache_line),
-    entries: std.StringHashMap(CacheEntry),
+    entries: ShardMap,
     allocator: std.mem.Allocator,
     max_size: usize = 0,
     bytes_used: usize = 0,
@@ -168,7 +210,11 @@ pub const CacheShard = struct {
     misses: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     pub fn init(allocator: std.mem.Allocator, reserve_cap: usize, max_size: usize) CacheShard {
-        var map = std.StringHashMap(CacheEntry).init(allocator);
+        return initWithSeed(allocator, reserve_cap, max_size, 0);
+    }
+
+    pub fn initWithSeed(allocator: std.mem.Allocator, reserve_cap: usize, max_size: usize, hash_seed: u64) CacheShard {
+        var map = ShardMap.initContext(allocator, .{ .seed = hash_seed });
         if (reserve_cap > 0) {
             map.ensureTotalCapacity(@intCast(reserve_cap)) catch {};
         }
@@ -189,8 +235,7 @@ pub const CacheShard = struct {
 
         var it = self.entries.iterator();
         while (it.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            self.allocator.free(entry.value_ptr.data);
+            freeEntryBuf(self.allocator, entry.key_ptr.*, entry.value_ptr.data);
         }
         self.entries.deinit();
         self.bytes_used = 0;
@@ -201,18 +246,20 @@ pub const DnsCache = struct {
     allocator: std.mem.Allocator,
     shards: []CacheShard,
     shard_mask: usize,
+    hash_seed: u64,
     max_size: usize,
     shard_max_size: usize,
     max_memory_bytes: std.atomic.Value(usize),
-    memory_bytes: std.atomic.Value(usize),
-    generation: std.atomic.Value(usize),
+    memory_bytes: std.atomic.Value(usize) align(std.atomic.cache_line),
+    generation: std.atomic.Value(usize) align(std.atomic.cache_line),
     stale_sec: i32,
     refresh_pct: ?u8,
     nodata_ttl: u32,
     min_ttl: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     max_ttl: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
-    evict_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    evicting_global: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    evict_cursor: std.atomic.Value(usize) align(std.atomic.cache_line) = std.atomic.Value(usize).init(0),
+    evicting_global: std.atomic.Value(bool) align(std.atomic.cache_line) = std.atomic.Value(bool).init(false),
+    evict_retry: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     save_lock: RwLock = .{},
     save_seq: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
@@ -272,6 +319,7 @@ pub const DnsCache = struct {
 
         const shards = try allocator.alloc(CacheShard, num_shards);
         errdefer allocator.free(shards);
+        const hash_seed = generateHashSeed(@intFromPtr(shards.ptr));
 
         for (shards, 0..) |*shard, i| {
             const cap = if (max_size > 0)
@@ -279,7 +327,7 @@ pub const DnsCache = struct {
             else
                 0;
             const reserve = if (cap > 0) @min(cap, 16) else 0;
-            shard.* = CacheShard.init(allocator, reserve, cap);
+            shard.* = CacheShard.initWithSeed(allocator, reserve, cap, hash_seed);
         }
         errdefer for (shards) |*s| s.deinit();
 
@@ -288,6 +336,7 @@ pub const DnsCache = struct {
             .allocator = allocator,
             .shards = shards,
             .shard_mask = shard_mask,
+            .hash_seed = hash_seed,
             .max_size = max_size,
             .shard_max_size = shard_max_size,
             .max_memory_bytes = std.atomic.Value(usize).init(max_memory_bytes),
@@ -349,8 +398,7 @@ pub const DnsCache = struct {
             shard.lock.lock();
             var it = shard.entries.iterator();
             while (it.next()) |entry| {
-                shard.allocator.free(entry.key_ptr.*);
-                shard.allocator.free(entry.value_ptr.data);
+                freeEntryBuf(shard.allocator, entry.key_ptr.*, entry.value_ptr.data);
             }
             shard.entries.clearAndFree();
             const freed = shard.bytes_used;
@@ -389,7 +437,7 @@ pub const DnsCache = struct {
     }
 
     pub fn getShardIndex(self: *const DnsCache, key: CacheKey) usize {
-        const h = std.hash.Wyhash.hash(0, key);
+        const h = std.hash.Wyhash.hash(self.hash_seed, key);
         return self.shardIndexFromHash(h);
     }
 
@@ -443,7 +491,7 @@ pub const DnsCache = struct {
         }
 
         const now = nowSeconds();
-        const h = std.hash.Wyhash.hash(0, key);
+        const h = std.hash.Wyhash.hash(self.hash_seed, key);
         const idx = self.shardIndexFromHash(h);
         const shard = &self.shards[idx];
         const prehashed = PrehashedKey{ .key = key, .hash = h };
@@ -489,7 +537,7 @@ pub const DnsCache = struct {
         }
 
         const now = nowSeconds();
-        const h = std.hash.Wyhash.hash(0, key);
+        const h = std.hash.Wyhash.hash(self.hash_seed, key);
         const idx = self.shardIndexFromHash(h);
         const shard = &self.shards[idx];
         const prehashed = PrehashedKey{ .key = key, .hash = h };
@@ -645,6 +693,7 @@ pub const DnsCache = struct {
             }
         } else {
             if (self.evicting_global.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {
+                self.evict_retry.store(true, .release);
                 return;
             }
         }
@@ -658,10 +707,11 @@ pub const DnsCache = struct {
             else
                 0;
 
+            const retry_requested = self.evict_retry.swap(false, .acq_rel);
             self.evicting_global.store(false, .seq_cst);
 
             round += 1;
-            if (round >= 4 or freed == 0) break;
+            if (round >= 4 or (freed == 0 and !retry_requested)) break;
 
             const latest_limit = self.max_memory_bytes.load(.seq_cst);
             const check_target = if (latest_limit > 0) latest_limit else target_bytes;
@@ -701,7 +751,7 @@ pub const DnsCache = struct {
 
         const new_bytes = entryByteSize(key.len, data.len);
         const max_mem = self.max_memory_bytes.load(.monotonic);
-        const h = std.hash.Wyhash.hash(0, key);
+        const h = std.hash.Wyhash.hash(self.hash_seed, key);
         const idx = self.shardIndexFromHash(h);
         const shard = &self.shards[idx];
         const prehashed = PrehashedKey{ .key = key, .hash = h };
@@ -720,8 +770,7 @@ pub const DnsCache = struct {
                 if (freed > 0) {
                     _ = self.memory_bytes.fetchSub(freed, .seq_cst);
                 }
-                shard.allocator.free(kv.key);
-                shard.allocator.free(kv.value.data);
+                freeEntryBuf(shard.allocator, kv.key, kv.value.data);
             }
             shard.lock.unlock();
             return true;
@@ -738,12 +787,14 @@ pub const DnsCache = struct {
                 }
             }
 
-            if (shard.entries.getPtrAdapted(prehashed, PrehashedAdapter{})) |entry| {
+            if (shard.entries.getEntryAdapted(prehashed, PrehashedAdapter{})) |kv| {
+                const entry = kv.value_ptr;
                 const old_bytes = entryByteSize(key.len, entry.data.len);
                 if (entry.data.len != data.len) {
-                    const new_data = try shard.allocator.dupe(u8, data);
-                    shard.allocator.free(entry.data);
-                    entry.data = new_data;
+                    const combined = try allocEntryBuf(shard.allocator, key, data);
+                    freeEntryBuf(shard.allocator, kv.key_ptr.*, entry.data);
+                    kv.key_ptr.* = combined.key;
+                    entry.data = combined.data;
                 } else {
                     @memcpy(entry.data, data);
                 }
@@ -764,9 +815,9 @@ pub const DnsCache = struct {
                     _ = self.memory_bytes.fetchSub(delta, .seq_cst);
                 }
 
-                // Allow per-shard skew up to 8x share (or 1/2 global limit); global eviction handles overall cap.
+                // Allow bounded per-shard skew up to 4x share (or 1/3 global limit); global eviction handles overall cap.
                 const base_smb = self.shardMaxBytes(max_mem, idx);
-                const relaxed_smb = if (self.shards.len > 1) @max(base_smb *| 8, max_mem / 2) else base_smb;
+                const relaxed_smb = if (self.shards.len > 1) @min(max_mem, @max(base_smb *| 4, max_mem / 3)) else base_smb;
                 if (relaxed_smb > 0 and shard.bytes_used > relaxed_smb and relaxed_smb >= new_bytes and shard.entries.count() > 1) {
                     const freed = evictShardWithBytes(shard, std.math.maxInt(usize), relaxed_smb, 0, now, self.stale_sec, key);
                     if (freed > 0) {
@@ -777,7 +828,7 @@ pub const DnsCache = struct {
                 if (shard.max_size == 0) return true;
 
                 const base_smb = self.shardMaxBytes(max_mem, idx);
-                const relaxed_smb = if (self.shards.len > 1) @max(base_smb *| 8, max_mem / 2) else base_smb;
+                const relaxed_smb = if (self.shards.len > 1) @min(max_mem, @max(base_smb *| 4, max_mem / 3)) else base_smb;
                 const effective_smb = if (relaxed_smb >= new_bytes) relaxed_smb else 0;
                 const need_count_evict = shard.entries.count() >= shard.max_size;
                 const need_byte_evict = effective_smb > 0 and shard.bytes_used +| new_bytes > effective_smb;
@@ -788,19 +839,16 @@ pub const DnsCache = struct {
                     }
                 }
 
-                const owned_key = try shard.allocator.dupe(u8, key);
-                errdefer shard.allocator.free(owned_key);
-
-                const owned_data = try shard.allocator.dupe(u8, data);
-                errdefer shard.allocator.free(owned_data);
+                const combined = try allocEntryBuf(shard.allocator, key, data);
+                errdefer freeEntryBuf(shard.allocator, combined.key, combined.data);
 
                 const gop = try shard.entries.getOrPutAdapted(prehashed, PrehashedAdapter{});
-                gop.key_ptr.* = owned_key;
+                gop.key_ptr.* = combined.key;
                 gop.value_ptr.* = .{
-                    .data = owned_data,
+                    .data = combined.data,
                     .expires_at = expires_at,
-                    .original_ttl = original_ttl,
                     .last_accessed = std.atomic.Value(isize).init(clampToIsize(now)),
+                    .original_ttl = original_ttl,
                 };
                 shard.bytes_used += new_bytes;
                 const after = self.memory_bytes.fetchAdd(new_bytes, .seq_cst) + new_bytes;
@@ -935,37 +983,25 @@ pub const DnsCache = struct {
 
     fn evictExpiredOnly(shard: *CacheShard, now: i64, stale_sec: i32, protected_key: ?[]const u8) usize {
         var freed_bytes: usize = 0;
-        var keys_to_remove: [256][]const u8 = undefined;
-        while (true) {
-            var remove_count: usize = 0;
-            var it = shard.entries.iterator();
-            while (it.next()) |entry| {
-                if (protected_key) |pk| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, pk)) continue;
-                }
-                const stale_until = if (stale_sec > 0)
-                    entry.value_ptr.expires_at +| stale_sec
-                else
-                    entry.value_ptr.expires_at;
-
-                if (stale_until <= now) {
-                    keys_to_remove[remove_count] = entry.key_ptr.*;
-                    remove_count += 1;
-                    if (remove_count == keys_to_remove.len) break;
-                }
+        var it = shard.entries.iterator();
+        while (it.next()) |entry| {
+            if (protected_key) |pk| {
+                if (std.mem.eql(u8, entry.key_ptr.*, pk)) continue;
             }
+            const stale_until = if (stale_sec > 0)
+                entry.value_ptr.expires_at +| stale_sec
+            else
+                entry.value_ptr.expires_at;
 
-            if (remove_count == 0) break;
-            for (keys_to_remove[0..remove_count]) |k| {
-                if (shard.entries.fetchRemove(k)) |kv| {
-                    const b = entryByteSize(kv.key.len, kv.value.data.len);
-                    shard.bytes_used -|= b;
-                    freed_bytes += b;
-                    shard.allocator.free(kv.key);
-                    shard.allocator.free(kv.value.data);
-                }
+            if (stale_until <= now) {
+                const k = entry.key_ptr.*;
+                const d = entry.value_ptr.data;
+                const b = entryByteSize(k.len, d.len);
+                shard.entries.removeByPtr(entry.key_ptr);
+                shard.bytes_used -|= b;
+                freed_bytes += b;
+                freeEntryBuf(shard.allocator, k, d);
             }
-            if (remove_count < keys_to_remove.len) break;
         }
         return freed_bytes;
     }
@@ -1043,8 +1079,7 @@ pub const DnsCache = struct {
                         const b = entryByteSize(kv.key.len, kv.value.data.len);
                         shard.bytes_used -|= b;
                         freed_bytes += b;
-                        shard.allocator.free(kv.key);
-                        shard.allocator.free(kv.value.data);
+                        freeEntryBuf(shard.allocator, kv.key, kv.value.data);
                     }
                 }
                 remaining -= heap_len;
@@ -1103,8 +1138,7 @@ pub const DnsCache = struct {
                         const b = entryByteSize(kv.key.len, kv.value.data.len);
                         shard.bytes_used -|= b;
                         freed_bytes += b;
-                        shard.allocator.free(kv.key);
-                        shard.allocator.free(kv.value.data);
+                        freeEntryBuf(shard.allocator, kv.key, kv.value.data);
                     }
                 }
             }
@@ -1117,7 +1151,7 @@ pub const DnsCache = struct {
             shard.entries.clearAndFree();
         } else if (current_cap > CACHE_SHRINK_MIN_CAPACITY and current_len * 4 < current_cap) {
             const target_capacity = @min(@max(current_len + current_len / 4, CACHE_SHRINK_TRIGGER_CAPACITY), std.math.maxInt(u32));
-            var new_map = std.StringHashMap(CacheEntry).init(shard.allocator);
+            var new_map = ShardMap.initContext(shard.allocator, shard.entries.ctx);
             if (new_map.ensureTotalCapacity(@intCast(target_capacity))) |_| {
                 if (new_map.capacity() < current_cap) {
                     var shrink_it = shard.entries.iterator();
@@ -1439,7 +1473,7 @@ pub const DnsCache = struct {
             br.readExact(&dlen_buf) catch break;
             const dlen = std.mem.readInt(u32, &dlen_buf, .big);
             const CACHE_MAX_RECORD_WIRE_LEN: usize = 65535;
-            if (dlen == 0 or dlen > CACHE_MAX_RECORD_WIRE_LEN) {
+            if (dlen < dns_msg.HEADER_SIZE or dlen > CACHE_MAX_RECORD_WIRE_LEN) {
                 if (dlen > max_skip_len) break;
                 br.skipExact(@as(usize, dlen) + 20) catch break;
                 continue;
@@ -1460,7 +1494,9 @@ pub const DnsCache = struct {
 
             var rec_meta: [20]u8 = undefined;
             br.readExact(&rec_meta) catch break;
-            const original_ttl = std.mem.readInt(u32, rec_meta[0..4], .big);
+            if (dns_msg.DnsView.parseHeaderOnly(data) == null) continue;
+            const raw_original_ttl = std.mem.readInt(u32, rec_meta[0..4], .big);
+            const original_ttl: u32 = @min(raw_original_ttl, 0x7FFF_FFFF);
             const rem_ttl = std.mem.readInt(i64, rec_meta[4..12], .big) -| offline_sec;
             const rem_stale = std.mem.readInt(i64, rec_meta[12..20], .big) -| offline_sec;
 
@@ -1537,7 +1573,11 @@ fn fileCreate(path: []const u8) !i32 {
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
 
-    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    var res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    if (os_compat.linux.errno(res) == .EXIST) {
+        _ = os_compat.linux.unlink(&path_z);
+        res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    }
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.SystemResources;
     return @intCast(signed_res);
@@ -1712,8 +1752,8 @@ test "cache persistence save and load" {
     const cache1 = try DnsCache.init(allocator, 100, 60, 50, 60);
     defer cache1.deinit();
 
-    const data1 = [_]u8{ 10, 20, 30 };
-    const data2 = [_]u8{ 40, 50, 60 };
+    const data1 = [_]u8{ 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 10, 20, 30 };
+    const data2 = [_]u8{ 0x56, 0x78, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 40, 50, 60 };
     try cache1.insert("baidu.com:1", &data1, 100);
     try cache1.insert("google.com:28", &data2, 200);
 
@@ -2176,7 +2216,7 @@ test "cache persistence rem_ttl preservation across save and load" {
     const cache1 = try DnsCache.init(allocator, 100, 60, null, 60);
     defer cache1.deinit();
 
-    const data = [_]u8{ 1, 2, 3, 4 };
+    const data = [_]u8{ 0x11, 0x22, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4 };
     try cache1.insert("remttl.test:1", &data, 200);
 
     // Fast-forward / adjust entry times:
@@ -2244,7 +2284,7 @@ test "cache saveToDb creates missing parent directories with makePath" {
     const cache = try DnsCache.init(allocator, 10, 60, null, 60);
     defer cache.deinit();
 
-    const data = [_]u8{ 99, 88 };
+    const data = [_]u8{ 0x33, 0x44, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 99, 88 };
     try cache.insert("parentdir.test:1", &data, 60);
 
     // Should create missing parent directories and save successfully
@@ -2795,7 +2835,7 @@ test "cache loadFromDb skips oversized records without aborting rest of DB" {
 
         // Record 3: valid record
         const k3 = "survivor.test:1";
-        const v3 = [_]u8{ 9, 8, 7, 6 };
+        const v3 = [_]u8{ 0x99, 0x88, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 9, 8, 7, 6 };
         std.mem.writeInt(u32, &len_buf, k3.len, .big);
         try fileWriteAll(fd, &len_buf);
         try fileWriteAll(fd, k3);
@@ -2812,7 +2852,7 @@ test "cache loadFromDb skips oversized records without aborting rest of DB" {
     var out: [64]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), cache.stats().size);
     const res = cache.getCopy("survivor.test:1", &out).?;
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 9, 8, 7, 6 }, res.dataSlice(&out));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x99, 0x88, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 9, 8, 7, 6 }, res.dataSlice(&out));
 }
 
 test "cache loadFromDb rejects corrupt header with InvalidDatabase" {
@@ -2905,4 +2945,57 @@ test "cache monotonic clock helpers return non-negative values" {
     const us2 = nowMicros();
     try std.testing.expect(s1 >= 0 and s2 >= s1);
     try std.testing.expect(us1 >= 0 and us2 >= us1);
+}
+
+test "cache loadFromDb skips sub-12-byte payloads and clamps negative original_ttl" {
+    const allocator = std.testing.allocator;
+    const db_path = if (os_compat.is_windows) "test_polardns_validate_rec.db" else "/tmp/test_polardns_validate_rec.db";
+    defer fileDelete(db_path);
+
+    const fd = try fileCreate(db_path);
+    {
+        defer fileClose(fd);
+        var hdr: [16]u8 = undefined;
+        @memcpy(hdr[0..8], "CDNSCACH");
+        std.mem.writeInt(u32, hdr[8..12], 1, .big);
+        std.mem.writeInt(u32, hdr[12..16], 2, .big);
+        try fileWriteAll(fd, &hdr);
+
+        var len_buf: [4]u8 = undefined;
+        var meta: [20]u8 = undefined;
+
+        // Record 1: short 4-byte payload (< 12-byte DNS header) must be skipped
+        std.mem.writeInt(u32, meta[0..4], 120, .big);
+        std.mem.writeInt(i64, meta[4..12], 120, .big);
+        std.mem.writeInt(i64, meta[12..20], 180, .big);
+        std.mem.writeInt(u32, &len_buf, "short.test:1".len, .big);
+        try fileWriteAll(fd, &len_buf);
+        try fileWriteAll(fd, "short.test:1");
+        std.mem.writeInt(u32, &len_buf, 4, .big);
+        try fileWriteAll(fd, &len_buf);
+        try fileWriteAll(fd, &[_]u8{ 1, 2, 3, 4 });
+        try fileWriteAll(fd, &meta);
+
+        // Record 2: valid 12-byte DNS header with original_ttl > 0x7FFF_FFFF (clamped)
+        const v_ok = [_]u8{ 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, meta[0..4], 0xFFFF_FFFF, .big);
+        std.mem.writeInt(u32, &len_buf, "clampedttl.test:1".len, .big);
+        try fileWriteAll(fd, &len_buf);
+        try fileWriteAll(fd, "clampedttl.test:1");
+        std.mem.writeInt(u32, &len_buf, v_ok.len, .big);
+        try fileWriteAll(fd, &len_buf);
+        try fileWriteAll(fd, &v_ok);
+        try fileWriteAll(fd, &meta);
+    }
+
+    const cache = try DnsCache.init(allocator, 64, 60, null, 60);
+    defer cache.deinit();
+    try cache.loadFromDb(db_path);
+
+    try std.testing.expectEqual(@as(usize, 1), cache.stats().size);
+    const idx = cache.getShardIndex("clampedttl.test:1");
+    cache.shards[idx].lock.lockShared();
+    defer cache.shards[idx].lock.unlockShared();
+    const e = cache.shards[idx].entries.getPtr("clampedttl.test:1").?;
+    try std.testing.expectEqual(@as(u32, 0x7FFF_FFFF), e.original_ttl);
 }

@@ -24,10 +24,10 @@ pub const NGTCP2_SECONDS: u64 = 1_000_000_000;
 pub const NGTCP2_MILLISECONDS: u64 = 1_000_000;
 
 pub const NGTCP2_ERR_DONE: c_int = -207;
-pub const NGTCP2_ERR_WRITE_MORE: c_int = -228;
-pub const NGTCP2_ERR_STREAM_DATA_BLOCKED: c_int = -233;
-pub const NGTCP2_ERR_STREAM_SHUT_WR: c_int = -234;
-pub const NGTCP2_ERR_STREAM_NOT_FOUND: c_int = -235;
+pub const NGTCP2_ERR_STREAM_DATA_BLOCKED: c_int = -208;
+pub const NGTCP2_ERR_STREAM_SHUT_WR: c_int = -219;
+pub const NGTCP2_ERR_STREAM_NOT_FOUND: c_int = -220;
+pub const NGTCP2_ERR_WRITE_MORE: c_int = -230;
 
 pub const NGTCP2_WRITE_STREAM_FLAG_NONE: u32 = 0;
 pub const NGTCP2_WRITE_STREAM_FLAG_MORE: u32 = 1;
@@ -45,7 +45,6 @@ pub const ngtcp2_cid = extern struct {
 pub const ngtcp2_addr = extern struct {
     addr: ?*posix.sockaddr,
     addrlen: posix.socklen_t,
-    user_data: ?*anyopaque = null,
 };
 
 pub const ngtcp2_path = extern struct {
@@ -500,6 +499,25 @@ pub extern "c" fn polardns_quic_server_set_max_conns(
     server: *polardns_quic_server_t,
     max_conns: usize,
 ) void;
+
+pub extern "c" fn polardns_quic_server_set_limits(
+    server: *polardns_quic_server_t,
+    max_conn_window: u64,
+    max_stream_window: u64,
+    max_streams_bidi: u64,
+    max_header_list_size: u64,
+) void;
+
+pub extern "c" fn polardns_quic_server_set_doh_path(
+    server: *polardns_quic_server_t,
+    doh_path: [*:0]const u8,
+) void;
+
+pub extern "c" fn polardns_quic_server_reset_stream(
+    server: *polardns_quic_server_t,
+    conn_id: u64,
+    stream_id: i64,
+) c_int;
 
 pub extern "c" fn wolfSSL_get_servername(ssl: *WOLFSSL, @"type": u8) ?[*:0]const u8;
 pub extern "c" fn wolfSSL_set_SSL_CTX(ssl: *WOLFSSL, ctx: *WOLFSSL_CTX) ?*WOLFSSL_CTX;

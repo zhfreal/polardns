@@ -20,10 +20,11 @@ const timer = @import("../timer.zig");
 pub const DNS_MAX_PACKET_SIZE: usize = 4096;
 pub const BATCH_SIZE: usize = 16;
 
-/// Shared worker pool & response scratch pool passed by ListenerManager to stream/TLS/QUIC servers.
+/// Shared worker pool, response scratch pool, and optional global connection counter passed by ListenerManager.
 pub const SharedPools = struct {
     worker_pool: *event_loop.TaskWorkerPool,
     resp_pool: *RespBufPool,
+    global_conn_count: ?*std.atomic.Value(usize) = null,
 };
 
 /// Reusable per-server pool of response scratch buffers for worker threads,
@@ -203,6 +204,32 @@ pub const UdpServer = struct {
         self.allocator.destroy(self);
     }
 
+    fn isValidPktInfoCmsg(is_v4: bool, flags: u32, ctrl: []const u8, ctrl_len: usize) bool {
+        if (comptime !os_compat.is_linux) return false;
+        if ((flags & linux.MSG.CTRUNC) != 0) return false;
+        const cap = @min(ctrl_len, ctrl.len);
+        const CmsgHdr = extern struct {
+            cmsg_len: usize,
+            cmsg_level: c_int,
+            cmsg_type: c_int,
+        };
+        const hdr_size = @sizeOf(CmsgHdr);
+        const align_mask: usize = @alignOf(usize) - 1;
+        var off: usize = 0;
+        while (off + hdr_size <= cap) {
+            var hdr: CmsgHdr = undefined;
+            @memcpy(std.mem.asBytes(&hdr), ctrl[off .. off + hdr_size]);
+            if (hdr.cmsg_len < hdr_size or hdr.cmsg_len > cap - off) return false;
+            const valid_v4 = is_v4 and hdr.cmsg_level == @as(c_int, @intCast(posix.IPPROTO.IP)) and hdr.cmsg_type == @as(c_int, @intCast(linux.IP.PKTINFO));
+            const valid_v6 = !is_v4 and hdr.cmsg_level == @as(c_int, @intCast(posix.IPPROTO.IPV6)) and hdr.cmsg_type == @as(c_int, @intCast(linux.IPV6.PKTINFO));
+            if (valid_v4 or valid_v6) return true;
+            const step = (hdr.cmsg_len + align_mask) & ~align_mask;
+            if (step == 0 or step > cap - off) break;
+            off += step;
+        }
+        return false;
+    }
+
     fn sendReply(
         self: *UdpServer,
         payload: []const u8,
@@ -366,6 +393,8 @@ pub const UdpServer = struct {
                 for (0..packets_received) |i| {
                     const pkt_len = msgvec[i].len;
                     const recv_ctrl_len = msgvec[i].hdr.controllen;
+                    const cmsg_valid = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msgvec[i].hdr.flags, &ctrl_buffers[i], recv_ctrl_len);
+                    const reply_ctrl_len: usize = if (cmsg_valid) recv_ctrl_len else 0;
 
                     if (pkt_len >= 12) {
                         const client_addr = parseSockAddrStorageLen(&sockaddrs[i], msgvec[i].hdr.namelen);
@@ -385,8 +414,8 @@ pub const UdpServer = struct {
                                             .namelen = msgvec[i].hdr.namelen,
                                             .iov = @ptrCast(&tx_iovs[tx_count]),
                                             .iovlen = 1,
-                                            .control = if (self.is_wildcard and recv_ctrl_len > 0) &ctrl_buffers[i] else null,
-                                            .controllen = if (self.is_wildcard and recv_ctrl_len > 0) recv_ctrl_len else 0,
+                                            .control = if (cmsg_valid) &ctrl_buffers[i] else null,
+                                            .controllen = reply_ctrl_len,
                                             .flags = 0,
                                         },
                                         .len = 0,
@@ -402,8 +431,8 @@ pub const UdpServer = struct {
                                         tx_buffer[0..resp_len],
                                         &sockaddrs[i],
                                         msgvec[i].hdr.namelen,
-                                        if (self.is_wildcard and recv_ctrl_len > 0) &ctrl_buffers[i] else null,
-                                        recv_ctrl_len,
+                                        if (cmsg_valid) &ctrl_buffers[i] else null,
+                                        reply_ctrl_len,
                                     );
                                 }
                             }
@@ -440,12 +469,13 @@ pub const UdpServer = struct {
                         while (sent < tx_count) : (sent += 1) {
                             const idx = tx_indices[sent];
                             const r_ctrl_len = msgvec[idx].hdr.controllen;
+                            const r_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msgvec[idx].hdr.flags, &ctrl_buffers[idx], r_ctrl_len);
                             self.sendReply(
                                 tx_buffers[sent][0..tx_iovs[sent].len],
                                 &sockaddrs[idx],
                                 msgvec[idx].hdr.namelen,
-                                if (self.is_wildcard and r_ctrl_len > 0) &ctrl_buffers[idx] else null,
-                                r_ctrl_len,
+                                if (r_cmsg_ok) &ctrl_buffers[idx] else null,
+                                if (r_cmsg_ok) r_ctrl_len else 0,
                             );
                         }
                     }
@@ -492,14 +522,15 @@ pub const UdpServer = struct {
             if (signed_n >= 12 and signed_n <= buf.len) {
                 const client_addr = parseSockAddrStorageLen(&from_sa, msg.namelen);
                 const query_slice = buf[0..@intCast(signed_n)];
+                const fb_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msg.flags, &ctrl_buf, msg.controllen);
                 if (self.handler(self.handler_ctx, query_slice, client_addr, true, &resp_buf)) |resp_len| {
                     if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
                         self.sendReply(
                             resp_buf[0..resp_len],
                             &from_sa,
                             msg.namelen,
-                            if (self.is_wildcard and msg.controllen > 0) &ctrl_buf else null,
-                            msg.controllen,
+                            if (fb_cmsg_ok) &ctrl_buf else null,
+                            if (fb_cmsg_ok) msg.controllen else 0,
                         );
                     }
                 }

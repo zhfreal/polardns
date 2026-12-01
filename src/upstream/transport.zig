@@ -4,8 +4,9 @@ const std = @import("std");
 pub const DNS_MIN_QUERY_LEN: usize = 2;
 pub const DNS_MIN_RESP_LEN: usize = 12;
 pub const DNS_MAX_MSG_LEN: usize = 65535;
-pub const H2_MAX_FRAME_PAYLOAD_LEN: usize = 1024 * 1024;
+pub const H2_MAX_FRAME_PAYLOAD_LEN: usize = 16384;
 pub const H2_MAX_HEADER_BLOCK_LEN: usize = 16384;
+pub const H2_MAX_FRAMES_PER_EXCHANGE: usize = 64;
 const os_compat = @import("../os_compat.zig");
 const build_options = @import("build_options");
 const utils = @import("../utils.zig");
@@ -192,6 +193,20 @@ pub fn validateUpstreamResponse(query: []const u8, resp: []const u8) bool {
 }
 
 /// Strictly parse options appended after '#' or '|'. Returns null on unknown keys or invalid values.
+fn hasControlChars(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch < 0x20 or ch == 0x7F) return true;
+    }
+    return false;
+}
+
+fn hasWhitespaceOrControl(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch <= 0x20 or ch == 0x7F) return true;
+    }
+    return false;
+}
+
 pub fn parseUpstreamOptionsStrict(raw_opts: []const u8) ?UpstreamOptions {
     var opts = UpstreamOptions{};
     var it = std.mem.tokenizeAny(u8, raw_opts, ",;|#");
@@ -205,10 +220,14 @@ pub fn parseUpstreamOptionsStrict(raw_opts: []const u8) ?UpstreamOptions {
             if (std.mem.eql(u8, key, "mark")) {
                 opts.mark = std.fmt.parseInt(u32, val, 10) catch return null;
             } else if (std.mem.eql(u8, key, "ca") or std.mem.eql(u8, key, "ca_certs")) {
-                if (val.len == 0) return null;
+                if (val.len == 0 or hasControlChars(val)) return null;
                 opts.ca_certs = val;
+                if (!opts.cert_verify_set) {
+                    opts.cert_verify = true;
+                    opts.cert_verify_set = true;
+                }
             } else if (std.mem.eql(u8, key, "bootstrap")) {
-                if (val.len == 0) return null;
+                if (val.len == 0 or hasControlChars(val)) return null;
                 opts.bootstrap = val;
             } else if (std.mem.eql(u8, key, "cert_verify") or std.mem.eql(u8, key, "verify_cert")) {
                 if (std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1")) {
@@ -221,7 +240,7 @@ pub fn parseUpstreamOptionsStrict(raw_opts: []const u8) ?UpstreamOptions {
                     return null;
                 }
             } else if (std.mem.eql(u8, key, "user_agent") or std.mem.eql(u8, key, "ua")) {
-                if (val.len == 0) return null;
+                if (val.len == 0 or hasControlChars(val)) return null;
                 opts.user_agent = val;
             } else {
                 return null;
@@ -520,12 +539,32 @@ pub fn resolveViaUdpCancel(
     const conn_rc = os_compat.posix.system.connect(fd, &sa_res.sa.any, sa_res.len);
     if (os_compat.posix.errno(conn_rc) != .SUCCESS) return null;
 
+    var send_stack: [4096]u8 = undefined;
+    var send_heap: ?[]u8 = null;
+    defer if (send_heap) |sh| allocator.free(sh);
+    const wire_txid = udp_mux.nextRandomTxid();
+    const orig_id0 = query[0];
+    const orig_id1 = query[1];
+    const send_buf: []const u8 = if (query.len >= 2) blk: {
+        const dst = if (query.len <= send_stack.len)
+            send_stack[0..query.len]
+        else blk2: {
+            const h = try allocator.alloc(u8, query.len);
+            send_heap = h;
+            break :blk2 h;
+        };
+        @memcpy(dst, query);
+        dst[0] = @intCast((wire_txid >> 8) & 0xFF);
+        dst[1] = @intCast(wire_txid & 0xFF);
+        break :blk dst;
+    } else query;
+
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
     while (true) {
         if (cancel) |cs| {
             if (cs.isCancelled()) return error.Cancelled;
         }
-        const send_rc = os_compat.posix.system.sendto(fd, query.ptr, query.len, 0, null, 0);
+        const send_rc = os_compat.posix.system.sendto(fd, send_buf.ptr, send_buf.len, 0, null, 0);
         const s_err = os_compat.posix.errno(send_rc);
         if (s_err == .SUCCESS) break;
         if (s_err == .INTR) continue;
@@ -539,6 +578,7 @@ pub fn resolveViaUdpCancel(
         return null;
     }
     var buf: [udp_mux.MAX_UDP_PAYLOAD_SIZE]u8 = undefined;
+    const recv_flags: u32 = if (comptime os_compat.is_linux) linux.MSG.TRUNC else 0;
 
     while (true) {
         switch (pollFdDeadlineCancel(fd, os_compat.posix.POLL.IN, deadline_ms, cancel)) {
@@ -547,13 +587,18 @@ pub fn resolveViaUdpCancel(
             .timed_out_or_failed => return null,
         }
 
-        const recv_rc = os_compat.posix.system.recvfrom(fd, &buf, buf.len, 0, null, null);
+        const recv_rc = os_compat.posix.system.recvfrom(fd, &buf, buf.len, recv_flags, null, null);
         const r_err = os_compat.posix.errno(recv_rc);
         if (r_err == .AGAIN or r_err == .INTR) continue;
         if (r_err != .SUCCESS or recv_rc <= 0) return null;
 
         const len: usize = @intCast(recv_rc);
-        if (!validateUpstreamResponse(query, buf[0..len])) continue;
+        if (len > buf.len) continue;
+        if (!validateUpstreamResponse(send_buf, buf[0..len])) continue;
+        if (len >= 2) {
+            buf[0] = orig_id0;
+            buf[1] = orig_id1;
+        }
         return try allocator.dupe(u8, buf[0..len]);
     }
 }
@@ -893,6 +938,7 @@ const ParsedDohUrl = struct {
 };
 
 fn parseDohUrl(raw_url: []const u8) !ParsedDohUrl {
+    if (hasWhitespaceOrControl(raw_url)) return error.InvalidUrl;
     var is_https = true;
     var rest: []const u8 = undefined;
     if (std.mem.startsWith(u8, raw_url, "https://")) {
@@ -983,6 +1029,7 @@ fn hostMatchesNoProxy(host: []const u8, no_proxy_list: []const u8) bool {
 }
 
 fn parseProxySpec(raw: []const u8) ?ProxySpec {
+    if (hasWhitespaceOrControl(raw)) return null;
     var kind: ProxyKind = .http_connect;
     var rest = raw;
     var default_port: u16 = 8080;
@@ -1067,6 +1114,7 @@ const IoStream = struct {
             if (cancel) |cs| {
                 if (cs.isCancelled()) return error.Cancelled;
             }
+            if (timer.nowMs() >= deadline_ms) return false;
             if (build_options.enable_tls and self.ssl != null) {
                 const ssl = self.ssl.?;
                 const chunk: c_int = @intCast(@min(data.len - off, 16384));
@@ -1118,6 +1166,7 @@ const IoStream = struct {
             if (cancel) |cs| {
                 if (cs.isCancelled()) return error.Cancelled;
             }
+            if (timer.nowMs() >= deadline_ms) return null;
             if (build_options.enable_tls and self.ssl != null) {
                 const ssl = self.ssl.?;
                 tls.c.ERR_clear_error();
@@ -1477,7 +1526,7 @@ const HpackValKind = enum(u8) {
 };
 
 const HpackDynTable = struct {
-    const MAX_SLOTS: usize = 64;
+    const MAX_SLOTS: usize = 128;
     const Entry = struct {
         name_kind: HpackNameKind = .other,
         val_kind: HpackValKind = .other,
@@ -1537,12 +1586,19 @@ const HpackDynTable = struct {
     }
 };
 
+const STATIC_HPACK_NAME_LENS: [62]u8 = .{
+    0, 10, 7, 7, 5, 5, 7, 7, 7, 7, // 0..9
+    7, 7, 7, 7, 7, 14, 15, 15, 13, 6, // 10..19
+    27, 3, 5, 13, 13, 19, 16, 16, 14, 16, // 20..29
+    13, 12, 6, 4, 4, 6, 7, 4, 4, 8, // 30..39
+    17, 13, 8, 19, 13, 4, 8, 12, 18, 19, // 40..49
+    5, 7, 7, 11, 6, 10, 25, 17, 10, 4, // 50..59
+    3, 16, // 60..61
+};
+
 fn staticHpackNameLen(idx: usize) usize {
-    return switch (idx) {
-        8...14 => 7, // ":status"
-        31 => 12, // "content-type"
-        else => 0,
-    };
+    if (idx < STATIC_HPACK_NAME_LENS.len) return STATIC_HPACK_NAME_LENS[idx];
+    return 0;
 }
 
 fn verifyH2HeadersBlockWithDyn(block: []const u8, dyn: *HpackDynTable) bool {
@@ -1851,7 +1907,21 @@ const DohConn = struct {
         var headers_checked = false;
         var stream_consumed: u32 = 0;
 
+        var frame_count: usize = 0;
+
         while (true) {
+            if (cancel) |cs| {
+                if (cs.isCancelled()) return error.Cancelled;
+            }
+            if (timer.nowMs() >= deadline_ms) {
+                self.dead = true;
+                return null;
+            }
+            frame_count += 1;
+            if (frame_count > H2_MAX_FRAMES_PER_EXCHANGE) {
+                self.dead = true;
+                return null;
+            }
             const frame = (readH2FrameSlice(&self.io, allocator, deadline_ms, cancel, &frame_stack, &frame_heap) catch |err| {
                 self.dead = true;
                 if (err == error.Cancelled) return error.Cancelled;
@@ -1861,6 +1931,11 @@ const DohConn = struct {
                 return null;
             };
             const payload = frame.payload;
+
+            if (waiting_continuation and (frame.frame_type != 0x09 or frame.stream_id != stream_id)) {
+                self.dead = true;
+                return null;
+            }
 
             switch (frame.frame_type) {
                 0x04 => { // SETTINGS
@@ -1894,12 +1969,16 @@ const DohConn = struct {
                     if (frame.stream_id == stream_id) return null;
                 },
                 0x01 => { // HEADERS
-                    if (frame.stream_id != stream_id) continue;
+                    if (frame.stream_id != stream_id) {
+                        self.keep_alive_ok = false;
+                        continue;
+                    }
                     const end_headers = (frame.flags & 0x04) != 0;
                     const end_stream = (frame.flags & 0x01) != 0;
                     if (end_stream) end_stream_received = true;
 
                     if (headers_checked) {
+                        self.keep_alive_ok = false;
                         if (!end_headers) {
                             waiting_continuation = true;
                             ignore_continuation = true;
@@ -2053,14 +2132,31 @@ const DohConn = struct {
         return try allocator.dupe(u8, body_slice);
     }
 
-    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-        if (needle.len == 0) return true;
-        if (haystack.len < needle.len) return false;
-        var i: usize = 0;
-        while (i + needle.len <= haystack.len) : (i += 1) {
-            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    fn parseAsciiDecimal(s: []const u8) ?usize {
+        if (s.len == 0) return null;
+        var val: usize = 0;
+        for (s) |ch| {
+            if (ch < '0' or ch > '9') return null;
+            val = std.math.mul(usize, val, 10) catch return null;
+            val = std.math.add(usize, val, ch - '0') catch return null;
         }
-        return false;
+        return val;
+    }
+
+    fn parseAsciiHex(s: []const u8) ?usize {
+        if (s.len == 0) return null;
+        var val: usize = 0;
+        for (s) |ch| {
+            const digit: usize = switch (ch) {
+                '0'...'9' => ch - '0',
+                'a'...'f' => ch - 'a' + 10,
+                'A'...'F' => ch - 'A' + 10,
+                else => return null,
+            };
+            val = std.math.mul(usize, val, 16) catch return null;
+            val = std.math.add(usize, val, digit) catch return null;
+        }
+        return val;
     }
 
     fn exchangeH1(
@@ -2109,6 +2205,7 @@ const DohConn = struct {
 
         var hdr_end_pos: ?usize = null;
         while (hdr_end_pos == null) {
+            const prev_len = if (using_heap) raw_heap.items.len else hdr_stack_len;
             const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                 self.dead = true;
                 return null;
@@ -2117,8 +2214,7 @@ const DohConn = struct {
                 self.dead = true;
                 return null;
             }
-            const cur_len = if (using_heap) raw_heap.items.len else hdr_stack_len;
-            if (cur_len + n > 16384 + MAX_DOH_RESPONSE_SIZE) {
+            if (prev_len + n > 16384 + MAX_DOH_RESPONSE_SIZE) {
                 self.dead = true;
                 return null;
             }
@@ -2133,8 +2229,9 @@ const DohConn = struct {
                 try raw_heap.appendSlice(allocator, chunk[0..n]);
             }
             const cur_slice = if (using_heap) raw_heap.items else hdr_stack[0..hdr_stack_len];
-            if (std.mem.indexOf(u8, cur_slice, "\r\n\r\n")) |p| {
-                hdr_end_pos = p;
+            const scan_off = if (prev_len >= 3) prev_len - 3 else 0;
+            if (std.mem.indexOf(u8, cur_slice[scan_off..], "\r\n\r\n")) |rel_p| {
+                hdr_end_pos = scan_off + rel_p;
                 break;
             }
         }
@@ -2166,20 +2263,38 @@ const DohConn = struct {
             if (std.ascii.eqlIgnoreCase(hname, "content-type")) {
                 ct_valid = quic_client.isValidDnsContentType(hval);
             } else if (std.ascii.eqlIgnoreCase(hname, "content-length")) {
-                content_length = std.fmt.parseInt(usize, hval, 10) catch {
+                const parsed_clen = parseAsciiDecimal(hval) orelse {
                     self.dead = true;
                     return null;
                 };
+                if (content_length) |prev| {
+                    if (prev != parsed_clen) {
+                        self.dead = true;
+                        return null;
+                    }
+                }
+                content_length = parsed_clen;
             } else if (std.ascii.eqlIgnoreCase(hname, "transfer-encoding")) {
-                if (containsIgnoreCase(hval, "chunked")) {
-                    is_chunked = true;
+                var te_it = std.mem.splitScalar(u8, hval, ',');
+                while (te_it.next()) |tok_raw| {
+                    const tok = std.mem.trim(u8, tok_raw, " \t");
+                    if (tok.len == 0) continue;
+                    if (std.ascii.eqlIgnoreCase(tok, "chunked")) {
+                        is_chunked = true;
+                    } else {
+                        self.dead = true;
+                        return null;
+                    }
                 }
             } else if (std.ascii.eqlIgnoreCase(hname, "connection")) {
-                if (containsIgnoreCase(hval, "close")) {
-                    connection_close = true;
-                }
-                if (containsIgnoreCase(hval, "keep-alive")) {
-                    connection_keep_alive = true;
+                var c_it = std.mem.splitScalar(u8, hval, ',');
+                while (c_it.next()) |tok_raw| {
+                    const tok = std.mem.trim(u8, tok_raw, " \t");
+                    if (std.ascii.eqlIgnoreCase(tok, "close")) {
+                        connection_close = true;
+                    } else if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) {
+                        connection_keep_alive = true;
+                    }
                 }
             }
         }
@@ -2189,7 +2304,8 @@ const DohConn = struct {
         if (!ct_valid) return null;
 
         if (is_chunked and content_length != null) {
-            self.keep_alive_ok = false;
+            self.dead = true;
+            return null;
         }
 
         if (is_chunked) {
@@ -2203,7 +2319,9 @@ const DohConn = struct {
             var decoded: std.ArrayList(u8) = .empty;
             defer decoded.deinit(allocator);
             while (true) {
-                while (std.mem.indexOf(u8, raw_heap.items[pos..], "\r\n") == null) {
+                var line_crlf_rel: ?usize = std.mem.indexOf(u8, raw_heap.items[pos..], "\r\n");
+                while (line_crlf_rel == null) {
+                    const prev_items_len = raw_heap.items.len;
                     const n = (try self.io.readSomeCancel(&chunk, deadline_ms, cancel)) orelse {
                         self.dead = true;
                         return null;
@@ -2212,18 +2330,22 @@ const DohConn = struct {
                         self.dead = true;
                         return null;
                     }
-                    if ((raw_heap.items.len - chunk_base) + n > MAX_DOH_RESPONSE_SIZE + 8192) {
+                    if ((prev_items_len - chunk_base) + n > MAX_DOH_RESPONSE_SIZE + 8192) {
                         self.dead = true;
                         return null;
                     }
                     try raw_heap.appendSlice(allocator, chunk[0..n]);
+                    const search_from = if (prev_items_len > pos) prev_items_len - 1 else pos;
+                    if (std.mem.indexOf(u8, raw_heap.items[search_from..], "\r\n")) |rel| {
+                        line_crlf_rel = (search_from - pos) + rel;
+                    }
                 }
-                const crlf_rel = std.mem.indexOf(u8, raw_heap.items[pos..], "\r\n").?;
+                const crlf_rel = line_crlf_rel.?;
                 var size_slice = raw_heap.items[pos .. pos + crlf_rel];
                 if (std.mem.indexOfScalar(u8, size_slice, ';')) |semi| {
                     size_slice = size_slice[0..semi];
                 }
-                const chunk_len = std.fmt.parseInt(usize, std.mem.trim(u8, size_slice, " \t"), 16) catch {
+                const chunk_len = parseAsciiHex(std.mem.trim(u8, size_slice, " \t")) orelse {
                     self.dead = true;
                     return null;
                 };
@@ -2339,6 +2461,7 @@ const SingleDohPool = struct {
     lock: timer.SpinLock = .{},
     conns: std.ArrayList(DohConn) = .empty,
     active_leases: usize = 0,
+    in_use_refs: usize = 0,
     cached_session: ?*tls.c.SSL_SESSION = null,
     last_used_ms: i64 = 0,
 
@@ -2383,6 +2506,7 @@ pub const DohClientPool = struct {
     https_proxy_spec: ?ProxySpec = null,
     closing: bool = false,
     active_pruners: usize = 0,
+    active_ops: usize = 0,
 
     fn loadProxyConfig(self: *DohClientPool) void {
         if (getEnvNonEmpty("NO_PROXY") orelse getEnvNonEmpty("no_proxy")) |np| {
@@ -2442,7 +2566,7 @@ pub const DohClientPool = struct {
     pub fn deinit(self: *DohClientPool) void {
         self.lock.lock();
         self.closing = true;
-        while (self.active_pruners > 0) {
+        while (self.active_pruners > 0 or self.active_ops > 0) {
             self.lock.unlock();
             std.Thread.yield() catch {};
             self.lock.lock();
@@ -2551,6 +2675,7 @@ pub const DohClientPool = struct {
                     var pit = self.pools.iterator();
                     while (pit.next()) |entry| {
                         const p = entry.value_ptr.*;
+                        if (p.in_use_refs > 0) continue;
                         p.lock.lock();
                         const is_empty = (p.conns.items.len == 0 and p.active_leases == 0 and
                             (scan_now - p.last_used_ms >= empty_pool_ttl_ms));
@@ -2594,16 +2719,46 @@ pub const DohClientPool = struct {
             var keep = false;
             item.pool.lock.lock();
             if (item.pool.active_leases + item.pool.conns.items.len < self.max_conns_per_upstream) {
-                item.pool.conns.append(self.allocator, item.conn) catch {
+                if (item.pool.conns.append(self.allocator, item.conn)) |_| {
+                    keep = true;
+                } else |_| {
                     keep = false;
-                };
-                keep = true;
+                }
             }
             item.pool.lock.unlock();
 
             if (!keep) {
                 item.conn.close();
                 pruned += 1;
+            }
+        }
+
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (pruner_active) {
+                if (self.active_pruners > 0) self.active_pruners -= 1;
+                pruner_active = false;
+            }
+            if (!self.closing and self.active_pruners == 0) {
+                var pit = self.pools.iterator();
+                while (pit.next()) |entry| {
+                    const p = entry.value_ptr.*;
+                    if (p.in_use_refs > 0) continue;
+                    p.lock.lock();
+                    const is_empty = (p.conns.items.len == 0 and p.active_leases == 0 and
+                        (now - p.last_used_ms >= empty_pool_ttl_ms));
+                    p.lock.unlock();
+                    if (is_empty) {
+                        evicted_pools.append(self.allocator, .{
+                            .key = entry.key_ptr.*,
+                            .pool = p,
+                        }) catch break;
+                    }
+                }
+                for (evicted_pools.items) |ep| {
+                    _ = self.pools.remove(ep.key);
+                }
             }
         }
 
@@ -2680,12 +2835,11 @@ pub const DohClientPool = struct {
             .ip4 => |v4| try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}:{d}", .{ v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3], v4.port }),
             .ip6 => |v6| if (v6.interface.index != 0)
                 try std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}%{d}]:{d}", .{
-                    v6.bytes[0],  v6.bytes[1],  v6.bytes[2],  v6.bytes[3],
-                    v6.bytes[4],  v6.bytes[5],  v6.bytes[6],  v6.bytes[7],
-                    v6.bytes[8],  v6.bytes[9],  v6.bytes[10], v6.bytes[11],
-                    v6.bytes[12], v6.bytes[13], v6.bytes[14], v6.bytes[15],
-                    v6.interface.index,
-                    v6.port,
+                    v6.bytes[0],        v6.bytes[1],  v6.bytes[2],  v6.bytes[3],
+                    v6.bytes[4],        v6.bytes[5],  v6.bytes[6],  v6.bytes[7],
+                    v6.bytes[8],        v6.bytes[9],  v6.bytes[10], v6.bytes[11],
+                    v6.bytes[12],       v6.bytes[13], v6.bytes[14], v6.bytes[15],
+                    v6.interface.index, v6.port,
                 })
             else
                 try std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}]:{d}", .{
@@ -2699,7 +2853,7 @@ pub const DohClientPool = struct {
 
         var proxy_buf: [320]u8 = undefined;
         const proxy_str = if (proxy_opt) |p|
-            try std.fmt.bufPrint(&proxy_buf, "{d}:{s}:{d}:{s}", .{ @intFromEnum(p.kind), p.host, p.port, p.user orelse "" })
+            try std.fmt.bufPrint(&proxy_buf, "{d}:{s}:{d}:{s}", .{ @backingInt(p.kind), p.host, p.port, p.user orelse "" })
         else
             "none";
 
@@ -2723,23 +2877,43 @@ pub const DohClientPool = struct {
         limit_reached: void,
     };
 
-    fn getOrCreatePool(self: *DohClientPool, key: []const u8) !*SingleDohPool {
+    fn acquirePoolRef(self: *DohClientPool, key: []const u8, create: bool) !?*SingleDohPool {
         self.lock.lock();
         defer self.lock.unlock();
 
         if (self.closing) return error.PoolClosing;
-        if (self.pools.get(key)) |p| return p;
+        if (self.pools.get(key)) |p| {
+            p.in_use_refs += 1;
+            self.active_ops += 1;
+            p.last_used_ms = timer.nowMs();
+            return p;
+        }
+        if (!create) return null;
+
         const key_dupe = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_dupe);
         const p = try self.allocator.create(SingleDohPool);
         errdefer self.allocator.destroy(p);
-        p.* = .{};
+        p.* = .{
+            .in_use_refs = 1,
+            .last_used_ms = timer.nowMs(),
+        };
         try self.pools.put(self.allocator, key_dupe, p);
+        self.active_ops += 1;
         return p;
     }
 
+    fn releasePoolRef(self: *DohClientPool, p: *SingleDohPool) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (p.in_use_refs > 0) p.in_use_refs -= 1;
+        if (self.active_ops > 0) self.active_ops -= 1;
+        p.last_used_ms = timer.nowMs();
+    }
+
     fn acquireOrReserve(self: *DohClientPool, key: []const u8) !AcquireRes {
-        const p = try self.getOrCreatePool(key);
+        const p = (try self.acquirePoolRef(key, true)).?;
+        defer self.releasePoolRef(p);
         var holding_slot = false;
         while (true) {
             const popped: ?DohConn = blk: {
@@ -2773,12 +2947,9 @@ pub const DohClientPool = struct {
     }
 
     fn releaseSlot(self: *DohClientPool, key: []const u8) void {
-        const pool_opt = blk: {
-            self.lock.lock();
-            defer self.lock.unlock();
-            break :blk self.pools.get(key);
-        };
+        const pool_opt = self.acquirePoolRef(key, false) catch return;
         if (pool_opt) |p| {
+            defer self.releasePoolRef(p);
             p.lock.lock();
             defer p.lock.unlock();
             if (p.active_leases > 0) p.active_leases -= 1;
@@ -2788,19 +2959,45 @@ pub const DohClientPool = struct {
     fn returnOrClose(self: *DohClientPool, key: []const u8, conn_in: DohConn) void {
         var c = conn_in;
         const now = timer.nowMs();
-        const unusable = c.dead or !c.keep_alive_ok or c.io.isDead(c.is_h2);
+        const unusable = c.dead or !c.keep_alive_ok or c.io.fd < 0;
         var should_close = unusable;
 
-        const pool_opt = blk: {
-            self.lock.lock();
-            defer self.lock.unlock();
-            if (self.closing) break :blk null;
-            break :blk self.pools.get(key);
-        };
+        var new_sess_to_cache: ?*tls.c.SSL_SESSION = null;
+        if (build_options.enable_tls and !unusable) {
+            if (c.io.ssl) |ssl| {
+                if (tls.c.SSL_get1_session(ssl)) |new_sess| {
+                    if (c.last_cached_session == null or c.last_cached_session.? != new_sess) {
+                        if (tls.c.SSL_SESSION_is_resumable(new_sess) == 1) {
+                            new_sess_to_cache = new_sess;
+                        } else {
+                            tls.c.SSL_SESSION_free(new_sess);
+                        }
+                    } else {
+                        tls.c.SSL_SESSION_free(new_sess);
+                    }
+                }
+            }
+        }
+
+        var old_pool_sess_to_free: ?*tls.c.SSL_SESSION = null;
+        var old_last_sess_to_free: ?*tls.c.SSL_SESSION = null;
+        const pool_opt = self.acquirePoolRef(key, false) catch null;
         if (pool_opt) |p| {
+            defer self.releasePoolRef(p);
             p.lock.lock();
             defer p.lock.unlock();
             if (p.active_leases > 0) p.active_leases -= 1;
+
+            if (build_options.enable_tls) {
+                if (new_sess_to_cache) |sess| {
+                    const held_ref = (tls.c.SSL_SESSION_up_ref(sess) == 1);
+                    old_pool_sess_to_free = p.cached_session;
+                    p.cached_session = sess;
+                    new_sess_to_cache = null;
+                    old_last_sess_to_free = c.last_cached_session;
+                    c.last_cached_session = if (held_ref) sess else null;
+                }
+            }
 
             if (!unusable) {
                 if (p.active_leases + p.conns.items.len < self.max_conns_per_upstream) {
@@ -2814,6 +3011,11 @@ pub const DohClientPool = struct {
             }
         } else {
             should_close = true;
+        }
+        if (build_options.enable_tls) {
+            if (old_pool_sess_to_free) |old| tls.c.SSL_SESSION_free(old);
+            if (old_last_sess_to_free) |old| tls.c.SSL_SESSION_free(old);
+            if (new_sess_to_cache) |sess| tls.c.SSL_SESSION_free(sess);
         }
         if (should_close) {
             c.close();
@@ -2835,16 +3037,8 @@ pub const DohClientPool = struct {
 
     fn getCachedSession(self: *DohClientPool, key: []const u8) ?*tls.c.SSL_SESSION {
         if (!build_options.enable_tls) return null;
-        self.lock.lock();
-        if (self.closing) {
-            self.lock.unlock();
-            return null;
-        }
-        const p = self.pools.get(key) orelse {
-            self.lock.unlock();
-            return null;
-        };
-        self.lock.unlock();
+        const p = (self.acquirePoolRef(key, false) catch return null) orelse return null;
+        defer self.releasePoolRef(p);
 
         p.lock.lock();
         defer p.lock.unlock();
@@ -2863,18 +3057,14 @@ pub const DohClientPool = struct {
             tls.c.SSL_SESSION_free(sess);
             return;
         }
-        self.lock.lock();
-        if (self.closing) {
-            self.lock.unlock();
+        const p = (self.acquirePoolRef(key, false) catch {
             tls.c.SSL_SESSION_free(sess);
             return;
-        }
-        const p = self.pools.get(key) orelse {
-            self.lock.unlock();
+        }) orelse {
             tls.c.SSL_SESSION_free(sess);
             return;
         };
-        self.lock.unlock();
+        defer self.releasePoolRef(p);
 
         p.lock.lock();
         const old = p.cached_session;
@@ -2933,14 +3123,23 @@ pub const DohClientPool = struct {
         if (url.is_https and build_options.enable_tls) {
             const ctx = try self.getOrCreateSslCtx(opts.cert_verify, opts.ca_certs);
             defer tls.c.SSL_CTX_free(ctx);
-            const ssl = tls.c.SSL_new(ctx) orelse return null;
+            const ssl = tls.c.SSL_new(ctx) orelse {
+                tls.c.ERR_clear_error();
+                return null;
+            };
             var ssl_handed_off = false;
             defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
 
             const native_fd = os_compat.nativeSocketForSsl(tcp_conn.fd);
-            if (native_fd < 0 or tls.c.SSL_set_fd(ssl, native_fd) != 1) return null;
+            if (native_fd < 0 or tls.c.SSL_set_fd(ssl, native_fd) != 1) {
+                tls.c.ERR_clear_error();
+                return null;
+            }
             const verify_addr = target_ip_opt orelse connect_addr;
-            if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) return null;
+            if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) {
+                tls.c.ERR_clear_error();
+                return null;
+            }
 
             if (self.getCachedSession(key)) |cached| {
                 defer tls.c.SSL_SESSION_free(cached);
@@ -3048,13 +3247,27 @@ pub const DohClientPool = struct {
                     conn.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
                     conn.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
-                if (res catch null) |resp| {
-                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex0));
-                    self.returnOrClose(pool_key, conn);
-                    return resp;
+                if (res) |opt_resp| {
+                    if (opt_resp) |resp| {
+                        if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex0));
+                        self.returnOrClose(pool_key, conn);
+                        return resp;
+                    }
+                } else |err| {
+                    if (err == error.Cancelled) {
+                        conn.close();
+                        self.releaseSlot(pool_key);
+                        return error.Cancelled;
+                    }
                 }
                 // Stale pooled connection failed; close and retry once on a fresh connection using our slot
                 conn.close();
+                if (cancel) |c| {
+                    if (c.isCancelled()) {
+                        self.releaseSlot(pool_key);
+                        return error.Cancelled;
+                    }
+                }
                 if (timer.nowMs() >= deadline_ms) {
                     self.releaseSlot(pool_key);
                     return null;
@@ -3071,10 +3284,18 @@ pub const DohClientPool = struct {
                     fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
                     fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
-                if (retry_res catch null) |resp| {
-                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
-                    self.returnOrClose(pool_key, fresh);
-                    return resp;
+                if (retry_res) |opt_resp| {
+                    if (opt_resp) |resp| {
+                        if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
+                        self.returnOrClose(pool_key, fresh);
+                        return resp;
+                    }
+                } else |err| {
+                    if (err == error.Cancelled) {
+                        fresh.close();
+                        self.releaseSlot(pool_key);
+                        return error.Cancelled;
+                    }
                 }
                 fresh.close();
                 self.releaseSlot(pool_key);
@@ -3094,10 +3315,18 @@ pub const DohClientPool = struct {
                     fresh.exchangeH2(allocator, &parsed, query_bytes, opts, deadline_ms, cancel)
                 else
                     fresh.exchangeH1(allocator, &parsed, query_bytes, opts, deadline_ms, cancel);
-                if (res catch null) |resp| {
-                    if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
-                    self.returnOrClose(pool_key, fresh);
-                    return resp;
+                if (res) |opt_resp| {
+                    if (opt_resp) |resp| {
+                        if (out_exchange_rtt_ms) |p| p.* = @intCast(@max(1, timer.nowMs() - ex1));
+                        self.returnOrClose(pool_key, fresh);
+                        return resp;
+                    }
+                } else |err| {
+                    if (err == error.Cancelled) {
+                        fresh.close();
+                        self.releaseSlot(pool_key);
+                        return error.Cancelled;
+                    }
                 }
                 fresh.close();
                 self.releaseSlot(pool_key);

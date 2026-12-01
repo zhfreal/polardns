@@ -11,7 +11,8 @@ var configured_worker_threads: std.atomic.Value(usize) = std.atomic.Value(usize)
 var configured_stack_size: std.atomic.Value(usize) = std.atomic.Value(usize).init(512 * 1024);
 
 pub fn setRuntimeConfig(worker_threads: ?usize, stack_size: usize) void {
-    configured_worker_threads.store(worker_threads orelse 0, .release);
+    const clamped_wt: usize = if (worker_threads) |wt| std.math.clamp(wt, 1, 256) else 0;
+    configured_worker_threads.store(clamped_wt, .release);
     const effective = if (stack_size > 0) @max(stack_size, MIN_STACK_SIZE) else 512 * 1024;
     configured_stack_size.store(effective, .release);
 }
@@ -36,6 +37,8 @@ pub const HandlerRegistration = struct {
     handler: EventHandler,
     ctx: ?*anyopaque,
     events: u32,
+    gen_id: u64 = 0,
+    dispatching_tid: ?std.Thread.Id = null,
     dispatching: bool = false,
 };
 
@@ -48,6 +51,7 @@ pub const EventLoop = struct {
     timers: timer.TimerHeap,
     lock: timer.SpinLock,
     allocator: std.mem.Allocator,
+    next_gen_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) !*EventLoop {
         const ep_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
@@ -137,10 +141,15 @@ pub const EventLoop = struct {
         if (linux.errno(rc) != .SUCCESS) return error.EpollCtlFailed;
         errdefer _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
 
+        const gen_id = self.next_gen_id;
+        self.next_gen_id +%= 1;
+        if (self.next_gen_id == 0) self.next_gen_id = 1;
+
         try self.handlers.put(fd, .{
             .handler = handler,
             .ctx = ctx,
             .events = events,
+            .gen_id = gen_id,
         });
     }
 
@@ -162,12 +171,33 @@ pub const EventLoop = struct {
         reg.events = events;
     }
 
-    /// Unregister a file descriptor from the reactor.
+    /// Unregister a file descriptor from the reactor, waiting for any active
+    /// handler invocation on another thread to finish before returning.
     pub fn unregister(self: *EventLoop, fd: os_compat.posix.system.fd_t) !void {
         self.lock.lock();
         defer self.lock.unlock();
 
         _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_DEL, fd, null);
+        const my_tid = std.Thread.getCurrentId();
+        var wait_spins: usize = 0;
+        while (wait_spins < 1000) : (wait_spins += 1) {
+            const ptr = self.handlers.getPtr(fd) orelse break;
+            if (!ptr.dispatching) break;
+            if (ptr.dispatching_tid) |tid| {
+                if (tid == my_tid) break;
+            }
+            const target_gen = ptr.gen_id;
+            self.lock.unlock();
+            if (wait_spins < 16) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+            }
+            self.lock.lock();
+            if (self.handlers.getPtr(fd)) |ptr2| {
+                if (ptr2.gen_id != target_gen) break;
+            } else break;
+        }
         _ = self.handlers.remove(fd);
 
         const cnt = self.handlers.count();
@@ -300,12 +330,14 @@ pub const EventLoop = struct {
                 continue;
             }
 
+            const my_tid = std.Thread.getCurrentId();
             const reg_opt: ?HandlerRegistration = r: {
                 self.lock.lock();
                 defer self.lock.unlock();
                 const ptr = self.handlers.getPtr(fd) orelse break :r null;
                 if (ptr.dispatching) break :r null;
                 ptr.dispatching = true;
+                ptr.dispatching_tid = my_tid;
                 break :r ptr.*;
             };
 
@@ -314,7 +346,10 @@ pub const EventLoop = struct {
                     self.lock.lock();
                     defer self.lock.unlock();
                     if (self.handlers.getPtr(fd)) |ptr| {
-                        ptr.dispatching = false;
+                        if (ptr.gen_id == r.gen_id) {
+                            ptr.dispatching = false;
+                            ptr.dispatching_tid = null;
+                        }
                     }
                 }
                 r.handler(r.ctx, ev.events);
@@ -640,6 +675,10 @@ pub const TaskWorkerPool = struct {
             const p_err = linux.errno(rc);
             if (p_err != .SUCCESS) {
                 if (p_err == .INTR) continue;
+                if (p_err == .NOMEM or p_err == .AGAIN) {
+                    sleepMs(10);
+                    continue;
+                }
                 break;
             }
             if (rc > 0) {
@@ -861,4 +900,39 @@ test "event_loop: stepTimeout(0) returns 0 and unregister shrinks handlers map" 
     loop.lock.unlock();
     try std.testing.expectEqual(@as(@TypeOf(cnt), 0), cnt);
     try std.testing.expect(cap <= 64);
+}
+
+test "event_loop: unregister inside callback does not deadlock and gen_id increments" {
+    const allocator = std.testing.allocator;
+    const loop = try EventLoop.init(allocator);
+    defer loop.deinit();
+
+    const rc = linux.eventfd(1, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    try std.testing.expect(linux.errno(rc) == .SUCCESS);
+    const fd: os_compat.posix.system.fd_t = @intCast(rc);
+    defer _ = os_compat.posix.system.close(fd);
+
+    const Ctx = struct {
+        loop: *EventLoop,
+        fd: os_compat.posix.system.fd_t,
+        ran: bool = false,
+
+        fn onEv(raw: ?*anyopaque, _: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ran = true;
+            self.loop.unregister(self.fd) catch {};
+        }
+    };
+
+    var ctx = Ctx{ .loop = loop, .fd = fd };
+    const gen_before = loop.next_gen_id;
+    try loop.register(fd, EPOLLIN, Ctx.onEv, &ctx);
+    try std.testing.expect(loop.next_gen_id > gen_before);
+    _ = try loop.stepTimeout(8, 50);
+    try std.testing.expect(ctx.ran);
+
+    loop.lock.lock();
+    const still_present = loop.handlers.contains(fd);
+    loop.lock.unlock();
+    try std.testing.expect(!still_present);
 }

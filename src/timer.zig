@@ -181,9 +181,32 @@ pub const TimerHeap = struct {
         if (self.heap.items.len == 0) return null;
         const earliest = self.heap.items[0].deadline_ms;
         if (earliest <= current_time_ms) return 0;
-        const diff = earliest - current_time_ms;
+        const diff = earliest -| current_time_ms;
         if (diff > std.math.maxInt(i32)) return std.math.maxInt(i32);
         return @intCast(diff);
+    }
+
+    /// Pop one expired timer into `out_timer` without invoking its callback.
+    /// Recurring timers are automatically re-inserted with the next deadline.
+    pub fn popOneExpired(self: *TimerHeap, current_time_ms: i64) ?ExpiredTimer {
+        if (self.heap.items.len == 0) return null;
+        const top = self.heap.items[0];
+        if (top.deadline_ms > current_time_ms) return null;
+
+        const out = ExpiredTimer{
+            .id = top.id,
+            .callback = top.callback,
+            .ctx = top.ctx,
+        };
+
+        // Reschedule periodic timers in-place without fallible reinsertion
+        if (top.interval_ms > 0) {
+            self.heap.items[0].deadline_ms = addDuration(current_time_ms, top.interval_ms);
+            self.siftDown(0);
+        } else {
+            _ = self.popMin();
+        }
+        return out;
     }
 
     /// Pop expired timers into `out_batch` without invoking their callbacks.
@@ -191,48 +214,23 @@ pub const TimerHeap = struct {
     /// Returns the number of popped expired timers.
     pub fn popExpiredBatch(self: *TimerHeap, current_time_ms: i64, out_batch: []ExpiredTimer) usize {
         var n: usize = 0;
-        while (n < out_batch.len and self.heap.items.len > 0) {
-            if (self.heap.items[0].deadline_ms > current_time_ms) {
-                break;
-            }
-
-            const top = self.heap.items[0];
-            out_batch[n] = .{
-                .id = top.id,
-                .callback = top.callback,
-                .ctx = top.ctx,
-            };
+        while (n < out_batch.len) {
+            const item = self.popOneExpired(current_time_ms) orelse break;
+            out_batch[n] = item;
             n += 1;
-
-            // Reschedule periodic timers in-place without fallible reinsertion
-            if (top.interval_ms > 0) {
-                self.heap.items[0].deadline_ms = addDuration(current_time_ms, top.interval_ms);
-                self.siftDown(0);
-            } else {
-                _ = self.popMin();
-            }
         }
         return n;
     }
 
     /// Process and fire all expired timers whose deadline is <= current_time_ms.
-    /// Recurring timers are automatically re-inserted with the next deadline.
-    /// Callbacks are executed outside internal heap mutation.
+    /// Pops one timer per iteration so callbacks cancelling subsequent timers take effect immediately.
     /// Returns the number of fired timers.
     pub fn fireExpired(self: *TimerHeap, current_time_ms: i64) usize {
         var total_fired: usize = 0;
-
-        while (true) {
-            var batch: [32]ExpiredTimer = undefined;
-            const n = self.popExpiredBatch(current_time_ms, &batch);
-            if (n == 0) break;
-            total_fired += n;
-
-            for (batch[0..n]) |item| {
-                item.callback(item.ctx);
-            }
+        while (self.popOneExpired(current_time_ms)) |item| {
+            total_fired += 1;
+            item.callback(item.ctx);
         }
-
         return total_fired;
     }
 
@@ -269,17 +267,30 @@ pub const TimerHeap = struct {
             return;
         }
         if (self.heap.capacity > 256 and len * 4 <= self.heap.capacity) {
-            self.heap.shrinkToLen(self.allocator) catch {};
+            const target_heap_cap = @max(@as(usize, 64), len * 2);
+            if (target_heap_cap < self.heap.capacity) {
+                if (std.ArrayListUnmanaged(TimerEntry).initCapacity(self.allocator, target_heap_cap)) |compact_heap| {
+                    var ch = compact_heap;
+                    ch.appendSliceAssumeCapacity(self.heap.items);
+                    self.heap.deinit(self.allocator);
+                    self.heap = ch;
+                } else |_| {}
+            }
         }
-        if (self.id_to_index.capacity() > 256 and self.id_to_index.count() * 4 <= self.id_to_index.capacity()) {
+        const cur_map_cap = self.id_to_index.capacity();
+        if (cur_map_cap > 256 and self.id_to_index.count() * 4 <= cur_map_cap) {
             var compact = std.AutoHashMap(TimerId, usize).init(self.allocator);
-            const target_cap: u32 = @max(@as(u32, 16), @as(u32, @intCast(len * 2)));
+            const target_cap: u32 = @max(@as(u32, 64), @as(u32, @intCast(len * 2)));
             if (compact.ensureTotalCapacity(target_cap)) |_| {
-                for (self.heap.items, 0..) |entry, idx| {
-                    compact.putAssumeCapacity(entry.id, idx);
+                if (compact.capacity() < cur_map_cap) {
+                    for (self.heap.items, 0..) |entry, idx| {
+                        compact.putAssumeCapacity(entry.id, idx);
+                    }
+                    self.id_to_index.deinit();
+                    self.id_to_index = compact;
+                } else {
+                    compact.deinit();
                 }
-                self.id_to_index.deinit();
-                self.id_to_index = compact;
             } else |_| {
                 compact.deinit();
             }
@@ -599,4 +610,41 @@ test "timer: TimerHeap hole-sifting and empty/sparse shrinking" {
     try std.testing.expectEqual(@as(usize, 0), heap.count());
     try std.testing.expectEqual(@as(usize, 0), heap.heap.capacity);
     try std.testing.expect(heap.id_to_index.capacity() <= 64);
+}
+
+test "timer: callback cancelling same-deadline peer prevents peer from firing" {
+    const allocator = std.testing.allocator;
+    var heap = TimerHeap.init(allocator);
+    defer heap.deinit();
+
+    const CancelCtx = struct {
+        heap: *TimerHeap,
+        target_id: TimerId = 0,
+        a_fired: usize = 0,
+        b_fired: usize = 0,
+
+        fn onA(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.a_fired += 1;
+            _ = self.heap.cancel(self.target_id);
+        }
+
+        fn onB(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.b_fired += 1;
+        }
+    };
+
+    var ctx = CancelCtx{ .heap = &heap };
+    _ = try heap.addTimer(0, CancelCtx.onA, &ctx);
+    ctx.target_id = try heap.addTimer(0, CancelCtx.onB, &ctx);
+
+    // Wait: both may be at same deadline; if B fires first by heap order, schedule B at +1ms so A runs first
+    _ = heap.cancel(ctx.target_id);
+    ctx.target_id = try heap.addTimer(1, CancelCtx.onB, &ctx);
+
+    const fired = heap.fireExpired(nowMs() + 100);
+    try std.testing.expectEqual(@as(usize, 1), fired);
+    try std.testing.expectEqual(@as(usize, 1), ctx.a_fired);
+    try std.testing.expectEqual(@as(usize, 0), ctx.b_fired);
 }

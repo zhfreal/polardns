@@ -569,6 +569,40 @@ pub const HotReloadWatcher = struct {
         }
     }
 
+    pub fn isActivelyWatching(self: *HotReloadWatcher, path: []const u8) bool {
+        if (!enable_hot_reload or self.inotify_fd < 0) return false;
+        const watch_path = watchFilePath(path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.state_lock.lockUncancelable(io);
+        defer self.state_lock.unlock(io);
+
+        for (self.file_watches.items) |*w| {
+            if (!std.mem.eql(u8, w.path, watch_path)) continue;
+            if (w.file_wd >= 0) return true;
+            for (self.dir_watches.items) |*dw| {
+                if (dw.dir_wd >= 0 and std.mem.eql(u8, dw.dir_path, w.dir_path)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn safeRemoveDirWatch(self: *HotReloadWatcher, dir_idx: usize) void {
+        if (dir_idx >= self.dir_watches.items.len) return;
+        const target_dir = self.dir_watches.items[dir_idx].dir_path;
+        for (self.file_watches.items) |*w| {
+            if (std.mem.eql(u8, w.dir_path, target_dir)) return;
+        }
+        const dw = self.dir_watches.swapRemove(dir_idx);
+        if (dw.dir_wd >= 0 and self.inotify_fd >= 0) {
+            if (comptime @hasDecl(os_compat.linux, "inotify_rm_watch")) {
+                _ = os_compat.linux.inotify_rm_watch(self.inotify_fd, dw.dir_wd);
+            }
+        }
+        self.allocator.free(dw.dir_path);
+    }
+
     pub fn refreshWatches(self: *HotReloadWatcher) void {
         if (!enable_hot_reload or self.inotify_fd < 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -657,8 +691,8 @@ pub const HotReloadWatcher = struct {
                     while (offset + @sizeOf(os_compat.linux.inotify_event) <= total_bytes) {
                         const ev: *const os_compat.linux.inotify_event = @ptrCast(@alignCast(&ev_buf[offset]));
                         const name_start = offset + @sizeOf(os_compat.linux.inotify_event);
-                        if (name_start + ev.len > total_bytes) break;
-                        offset = name_start + ev.len;
+                        if (ev.len > total_bytes - name_start) break;
+                        offset = name_start + @as(usize, ev.len);
 
                         if ((ev.mask & os_compat.linux.IN.Q_OVERFLOW) != 0 or ev.wd < 0) {
                             reload_adblock = true;
@@ -702,7 +736,9 @@ pub const HotReloadWatcher = struct {
                                         .adblock => reload_adblock = true,
                                         .routing => reload_routing = true,
                                     }
-                                    if ((ev.mask & (os_compat.linux.IN.DELETE_SELF | os_compat.linux.IN.MOVE_SELF | os_compat.linux.IN.IGNORED)) != 0) {
+                                    if ((ev.mask & (os_compat.linux.IN.DELETE_SELF | os_compat.linux.IN.MOVE_SELF | os_compat.linux.IN.IGNORED)) != 0 or
+                                        ((ev.mask & os_compat.linux.IN.CLOSE_WRITE) != 0 and w.file_wd < 0))
+                                    {
                                         self.readdFileWatch(w);
                                     }
                                 }
@@ -835,9 +871,10 @@ pub const HotReloadWatcher = struct {
 
         self.engine.lock.lockShared();
         const store_patterns = self.engine.hasLogger() or self.engine.adblock.store_patterns;
+        const adblock_seed = self.engine.adblock.hash_seed;
         self.engine.lock.unlockShared();
 
-        var new_adblock = try DnlMatcher.init(self.allocator);
+        var new_adblock = try DnlMatcher.initWithSeed(self.allocator, adblock_seed);
         errdefer new_adblock.deinit();
         new_adblock.setStorePatterns(store_patterns);
 
@@ -887,9 +924,10 @@ pub const HotReloadWatcher = struct {
 
         self.engine.lock.lockShared();
         const store_patterns = self.engine.hasLogger() or self.engine.routing.store_patterns;
+        const routing_seed = self.engine.routing.hash_seed;
         self.engine.lock.unlockShared();
 
-        var new_routing = try DnlMatcher.init(self.allocator);
+        var new_routing = try DnlMatcher.initWithSeed(self.allocator, routing_seed);
         errdefer new_routing.deinit();
         new_routing.setStorePatterns(store_patterns);
 

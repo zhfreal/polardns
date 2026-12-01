@@ -485,8 +485,9 @@ pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnm
     ensureWsa();
     // GAA_FLAG_SKIP_ANYCAST (0x2) | GAA_FLAG_SKIP_MULTICAST (0x4) | GAA_FLAG_SKIP_DNS_SERVER (0x8)
     const flags: u32 = 0x0002 | 0x0004 | 0x0008;
+    const addr_align: std.mem.Alignment = .fromByteUnits(@alignOf(WinC.IP_ADAPTER_ADDRESSES_LH));
     var buf_len: u32 = 16384;
-    var buf = try allocator.alloc(u8, buf_len);
+    var buf = try allocator.alignedAlloc(u8, addr_align, buf_len);
     defer allocator.free(buf);
 
     var ok = false;
@@ -498,7 +499,7 @@ pub fn winEnumerateAdapters(allocator: std.mem.Allocator, out: *std.ArrayListUnm
             break;
         }
         if (rc == 111 and buf_len > buf.len and buf_len <= WIN_ADAPTER_BUF_MAX_BYTES) { // ERROR_BUFFER_OVERFLOW
-            const new_buf = try allocator.alloc(u8, buf_len);
+            const new_buf = try allocator.alignedAlloc(u8, addr_align, buf_len);
             allocator.free(buf);
             buf = new_buf;
             continue;
@@ -726,9 +727,10 @@ fn mapWsaError(wsa: c_int) PortableLinux.E {
 }
 
 // Convert portable sockaddr (u16 family) to/from BSD sockaddr (u8 len, u8 family) on macOS
-fn toNativeSockaddr(addr: ?*const anyopaque, len: u32, out_buf: *[128]u8) ?*const anyopaque {
+pub fn toNativeSockaddr(addr: ?*const anyopaque, len: u32, out_buf: *[128]u8) ?*const anyopaque {
     const ptr = addr orelse return null;
-    if (!is_macos or len < 2 or len > 128) return ptr;
+    if (len > 128) return null;
+    if (!is_macos or len < 2) return ptr;
     const src: [*]const u8 = @ptrCast(ptr);
     @memcpy(out_buf[0..len], src[0..len]);
     const fam_u16 = std.mem.readInt(u16, out_buf[0..2], .little);
@@ -739,13 +741,11 @@ fn toNativeSockaddr(addr: ?*const anyopaque, len: u32, out_buf: *[128]u8) ?*cons
     return @ptrCast(out_buf);
 }
 
-fn fromNativeSockaddr(addr: ?*anyopaque, len: u32) void {
+pub fn fromNativeSockaddr(addr: ?*anyopaque, len: u32) void {
     if (!is_macos or addr == null or len < 2) return;
     const dst: [*]u8 = @ptrCast(addr.?);
-    if (dst[1] != 0) {
-        const fam: u16 = dst[1];
-        std.mem.writeInt(u16, dst[0..2], fam, .little);
-    }
+    const fam: u16 = dst[1];
+    std.mem.writeInt(u16, dst[0..2], fam, .little);
 }
 
 // Portable Epoll Emulation Table (backed by poll / WSAPoll on macOS & Windows)
@@ -765,6 +765,7 @@ const EpollSlotEntry = struct {
     disarmed: bool = false,
     fd: i32 = -1,
     events: u32 = 0,
+    mod_seq: u64 = 0,
     data: PortableLinux.epoll_data = .{ .u64 = 0 },
 };
 
@@ -772,14 +773,35 @@ const EpollInstance = struct {
     active: bool = false,
     generation: u64 = 0,
     rr_cursor: usize = 0,
+    wake_fds: [2]i32 = .{ -1, -1 },
     entries: std.ArrayListUnmanaged(EpollSlotEntry) = .empty,
     scratch_pfds: std.ArrayListUnmanaged(PortableLinux.pollfd) = .empty,
     scratch_req: std.ArrayListUnmanaged(u32) = .empty,
+    scratch_mod_seqs: std.ArrayListUnmanaged(u64) = .empty,
     scratch_datas: std.ArrayListUnmanaged(PortableLinux.epoll_data) = .empty,
+
+    fn closeWakePipe(self: *EpollInstance) void {
+        if (self.wake_fds[0] >= 0) {
+            _ = PortableLinux.close(self.wake_fds[0]);
+            self.wake_fds[0] = -1;
+        }
+        if (self.wake_fds[1] >= 0) {
+            _ = PortableLinux.close(self.wake_fds[1]);
+            self.wake_fds[1] = -1;
+        }
+    }
+
+    fn signalWakePipe(self: *const EpollInstance) void {
+        if (self.wake_fds[1] >= 0) {
+            const b = [1]u8{1};
+            _ = PortableLinux.write(self.wake_fds[1], &b, 1);
+        }
+    }
 
     fn deinitScratch(self: *EpollInstance) void {
         self.scratch_pfds.deinit(std.heap.c_allocator);
         self.scratch_req.deinit(std.heap.c_allocator);
+        self.scratch_mod_seqs.deinit(std.heap.c_allocator);
         self.scratch_datas.deinit(std.heap.c_allocator);
     }
 
@@ -820,6 +842,7 @@ fn purgeFdFromEpollTables(fd: i32) void {
         defer unlockEpollTable();
         for (epoll_table.items) |*inst| {
             if (!inst.active) continue;
+            var inst_removed = false;
             var i: usize = inst.entries.items.len;
             while (i > 0) {
                 i -= 1;
@@ -827,8 +850,10 @@ fn purgeFdFromEpollTables(fd: i32) void {
                 if (e.in_use and e.fd == fd) {
                     _ = inst.entries.swapRemove(i);
                     removed_any = true;
+                    inst_removed = true;
                 }
             }
+            if (inst_removed) inst.signalWakePipe();
             inst.shrinkEntriesIfNeeded();
         }
     }
@@ -1217,9 +1242,10 @@ pub const PortableLinux = struct {
             if (flags.EXCL) oflag |= 0x0800;
             if (flags.APPEND) oflag |= 0x0008;
             if (flags.NONBLOCK) oflag |= 0x0004;
+            if (flags.NOFOLLOW) oflag |= 0x0100;
+            if (flags.CLOEXEC) oflag |= 0x1000000; // O_CLOEXEC on macOS
             const fd = DarwinC.open(path, oflag, @as(c_int, @intCast(mode)));
             if (fd < 0) return negErrno(mapPosixErrno(DarwinC.__error().*));
-            if (flags.CLOEXEC) _ = DarwinC.fcntl(fd, 2, @as(c_int, 1));
             return @intCast(fd);
         } else if (is_windows) {
             var oflag: c_int = switch (flags.ACCMODE) {
@@ -1228,6 +1254,7 @@ pub const PortableLinux = struct {
                 .RDWR => 0x0002,
             };
             oflag |= 0x8000; // _O_BINARY
+            if (flags.CLOEXEC) oflag |= 0x0080; // _O_NOINHERIT
             if (flags.CREAT) oflag |= 0x0100;
             if (flags.TRUNC) oflag |= 0x0200;
             if (flags.EXCL) oflag |= 0x0400;
@@ -1250,6 +1277,7 @@ pub const PortableLinux = struct {
                 defer unlockEpollTable();
                 if (idx < epoll_table.items.len and epoll_table.items[idx].active) {
                     const next_gen = epoll_table.items[idx].generation +% 1;
+                    epoll_table.items[idx].closeWakePipe();
                     epoll_table.items[idx].entries.deinit(std.heap.c_allocator);
                     epoll_table.items[idx].deinitScratch();
                     epoll_table.items[idx] = .{ .generation = next_gen };
@@ -1541,7 +1569,7 @@ pub const PortableLinux = struct {
 
     pub fn clock_gettime(clk: CLOCK, ts: *timespec) usize {
         if (is_macos) {
-            if (DarwinC.clock_gettime(@intFromEnum(clk), ts) != 0) {
+            if (DarwinC.clock_gettime(@backingInt(clk), ts) != 0) {
                 ts.* = .{ .sec = 0, .nsec = 0 };
                 return negErrno(mapPosixErrno(DarwinC.__error().*));
             }
@@ -1679,7 +1707,7 @@ pub const PortableLinux = struct {
 
     pub fn bind(fd: i32, addr: ?*const anyopaque, len: socklen_t) usize {
         var native_buf: [128]u8 = undefined;
-        const native_ptr = toNativeSockaddr(addr, len, &native_buf);
+        const native_ptr = toNativeSockaddr(addr, len, &native_buf) orelse return negErrno(.INVAL);
         if (is_macos) {
             if (DarwinC.bind(fd, native_ptr, len) == 0) return 0;
             return negErrno(mapPosixErrno(DarwinC.__error().*));
@@ -1738,7 +1766,7 @@ pub const PortableLinux = struct {
 
     pub fn connect(fd: i32, addr: ?*const anyopaque, len: socklen_t) usize {
         var native_buf: [128]u8 = undefined;
-        const native_ptr = toNativeSockaddr(addr, len, &native_buf);
+        const native_ptr = toNativeSockaddr(addr, len, &native_buf) orelse return negErrno(.INVAL);
         if (is_macos) {
             if (DarwinC.connect(fd, native_ptr, len) == 0) return 0;
             return negErrno(mapPosixErrno(DarwinC.__error().*));
@@ -1839,6 +1867,7 @@ pub const PortableLinux = struct {
     }
 
     pub fn sendto(fd: i32, buf: [*]const u8, len: usize, flags: u32, addr: ?*const anyopaque, addrlen: socklen_t) usize {
+        if (addr != null and addrlen > 128) return negErrno(.INVAL);
         var native_buf: [128]u8 = undefined;
         const native_ptr = toNativeSockaddr(addr, addrlen, &native_buf);
         if (is_macos) {
@@ -2078,18 +2107,32 @@ pub const PortableLinux = struct {
 
     /// Portable `epoll_create1` backed by `poll` / `WSAPoll`.
     pub fn epoll_create1(_: u32) usize {
+        var wake_fds: [2]i32 = .{ -1, -1 };
+        if (comptime is_macos) {
+            if (errno(pipe2(&wake_fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
+                wake_fds = .{ -1, -1 };
+            }
+        }
         lockEpollTable();
         defer unlockEpollTable();
         for (epoll_table.items, 0..) |*inst, idx| {
             if (!inst.active) {
                 const next_gen = inst.generation +% 1;
-                inst.* = .{ .active = true, .generation = next_gen };
+                inst.* = .{ .active = true, .generation = next_gen, .wake_fds = wake_fds };
                 return @as(usize, @intCast(EPOLL_FD_BASE)) + idx;
             }
         }
         const idx = epoll_table.items.len;
-        if (idx > @as(usize, @intCast(std.math.maxInt(i32) - EPOLL_FD_BASE))) return negErrno(.NOMEM);
-        epoll_table.append(std.heap.c_allocator, .{ .active = true, .generation = 1 }) catch return negErrno(.NOMEM);
+        if (idx > @as(usize, @intCast(std.math.maxInt(i32) - EPOLL_FD_BASE))) {
+            if (wake_fds[0] >= 0) _ = close(wake_fds[0]);
+            if (wake_fds[1] >= 0) _ = close(wake_fds[1]);
+            return negErrno(.NOMEM);
+        }
+        epoll_table.append(std.heap.c_allocator, .{ .active = true, .generation = 1, .wake_fds = wake_fds }) catch {
+            if (wake_fds[0] >= 0) _ = close(wake_fds[0]);
+            if (wake_fds[1] >= 0) _ = close(wake_fds[1]);
+            return negErrno(.NOMEM);
+        };
         return @as(usize, @intCast(EPOLL_FD_BASE)) + idx;
     }
 
@@ -2110,8 +2153,10 @@ pub const PortableLinux = struct {
                         if (e.in_use and e.fd == fd) {
                             e.disarmed = false;
                             e.events = ev.events;
+                            e.mod_seq +%= 1;
                             e.data = ev.data;
                             need_wake = true;
+                            inst.signalWakePipe();
                             break :blk 0;
                         }
                     }
@@ -2120,9 +2165,11 @@ pub const PortableLinux = struct {
                         .disarmed = false,
                         .fd = fd,
                         .events = ev.events,
+                        .mod_seq = 1,
                         .data = ev.data,
                     }) catch break :blk negErrno(.NOMEM);
                     need_wake = true;
+                    inst.signalWakePipe();
                     break :blk 0;
                 },
                 EPOLL.CTL_MOD => {
@@ -2131,8 +2178,10 @@ pub const PortableLinux = struct {
                         if (e.in_use and e.fd == fd) {
                             e.disarmed = false;
                             e.events = ev.events;
+                            e.mod_seq +%= 1;
                             e.data = ev.data;
                             need_wake = true;
+                            inst.signalWakePipe();
                             break :blk 0;
                         }
                     }
@@ -2143,6 +2192,8 @@ pub const PortableLinux = struct {
                         if (e.in_use and e.fd == fd) {
                             _ = inst.entries.swapRemove(i);
                             inst.shrinkEntriesIfNeeded();
+                            need_wake = true;
+                            inst.signalWakePipe();
                             break :blk 0;
                         }
                     }
@@ -2176,11 +2227,13 @@ pub const PortableLinux = struct {
 
         var stack_pfds: [128]pollfd = undefined;
         var stack_req: [128]u32 = undefined;
+        var stack_mod_seqs: [128]u64 = undefined;
         var stack_datas: [128]epoll_data = undefined;
 
         var taken_scratch = false;
         var local_pfds: std.ArrayListUnmanaged(pollfd) = .empty;
         var local_req: std.ArrayListUnmanaged(u32) = .empty;
+        var local_mod_seqs: std.ArrayListUnmanaged(u64) = .empty;
         var local_datas: std.ArrayListUnmanaged(epoll_data) = .empty;
         var inst_gen: u64 = 0;
         defer if (taken_scratch) {
@@ -2194,22 +2247,28 @@ pub const PortableLinux = struct {
                 if (local_pfds.capacity > EPOLL_SCRATCH_DEFER_SHRINK_THRESHOLD and local_pfds.items.len * TABLE_SHRINK_RATIO <= local_pfds.capacity) {
                     local_pfds.shrinkToLen(std.heap.c_allocator) catch {};
                     local_req.shrinkToLen(std.heap.c_allocator) catch {};
+                    local_mod_seqs.shrinkToLen(std.heap.c_allocator) catch {};
                     local_datas.shrinkToLen(std.heap.c_allocator) catch {};
                 }
                 epoll_table.items[idx].scratch_pfds = local_pfds;
                 epoll_table.items[idx].scratch_req = local_req;
+                epoll_table.items[idx].scratch_mod_seqs = local_mod_seqs;
                 epoll_table.items[idx].scratch_datas = local_datas;
             } else {
                 local_pfds.deinit(std.heap.c_allocator);
                 local_req.deinit(std.heap.c_allocator);
+                local_mod_seqs.deinit(std.heap.c_allocator);
                 local_datas.deinit(std.heap.c_allocator);
             }
         };
 
         var pfds: []pollfd = &stack_pfds;
         var req_events: []u32 = &stack_req;
+        var mod_seqs: []u64 = &stack_mod_seqs;
         var datas: []epoll_data = &stack_datas;
         var count: usize = 0;
+        var poll_count: usize = 0;
+        var wake_fd_read: i32 = -1;
         var rr_start: usize = 0;
 
         while (true) {
@@ -2222,13 +2281,16 @@ pub const PortableLinux = struct {
                 const inst = &epoll_table.items[idx];
                 inst_gen = inst.generation;
                 rr_start = inst.rr_cursor;
+                wake_fd_read = inst.wake_fds[0];
+                const extra_wake: usize = if (wake_fd_read >= 0) 1 else 0;
                 var active_count: usize = 0;
                 for (inst.entries.items) |e| {
                     if (e.in_use and !e.disarmed) active_count += 1;
                 }
                 if (active_count == 0) {
                     count = 0;
-                } else if (active_count <= stack_pfds.len) {
+                    poll_count = 0;
+                } else if (active_count + extra_wake <= stack_pfds.len) {
                     count = 0;
                     for (inst.entries.items) |e| {
                         if (e.in_use and !e.disarmed) {
@@ -2241,33 +2303,49 @@ pub const PortableLinux = struct {
                                 .revents = 0,
                             };
                             stack_req[count] = e.events;
+                            stack_mod_seqs[count] = e.mod_seq;
                             stack_datas[count] = e.data;
                             count += 1;
                         }
                     }
-                    pfds = stack_pfds[0..count];
+                    poll_count = count;
+                    if (wake_fd_read >= 0) {
+                        stack_pfds[poll_count] = .{
+                            .fd = wake_fd_read,
+                            .events = POLL.IN,
+                            .revents = 0,
+                        };
+                        poll_count += 1;
+                    }
+                    pfds = stack_pfds[0..poll_count];
                     req_events = stack_req[0..count];
+                    mod_seqs = stack_mod_seqs[0..count];
                     datas = stack_datas[0..count];
                 } else {
                     local_pfds = inst.scratch_pfds;
                     local_req = inst.scratch_req;
+                    local_mod_seqs = inst.scratch_mod_seqs;
                     local_datas = inst.scratch_datas;
                     inst.scratch_pfds = .empty;
                     inst.scratch_req = .empty;
+                    inst.scratch_mod_seqs = .empty;
                     inst.scratch_datas = .empty;
                     taken_scratch = true;
 
-                    if (local_pfds.capacity > EPOLL_SCRATCH_SHRINK_THRESHOLD and active_count * TABLE_SHRINK_RATIO <= local_pfds.capacity) {
+                    if (local_pfds.capacity > EPOLL_SCRATCH_SHRINK_THRESHOLD and (active_count + extra_wake) * TABLE_SHRINK_RATIO <= local_pfds.capacity) {
                         local_pfds.clearAndFree(std.heap.c_allocator);
                         local_req.clearAndFree(std.heap.c_allocator);
+                        local_mod_seqs.clearAndFree(std.heap.c_allocator);
                         local_datas.clearAndFree(std.heap.c_allocator);
                     } else {
                         local_pfds.clearRetainingCapacity();
                         local_req.clearRetainingCapacity();
+                        local_mod_seqs.clearRetainingCapacity();
                         local_datas.clearRetainingCapacity();
                     }
-                    local_pfds.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
+                    local_pfds.ensureTotalCapacity(std.heap.c_allocator, active_count + extra_wake) catch return negErrno(.NOMEM);
                     local_req.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
+                    local_mod_seqs.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
                     local_datas.ensureTotalCapacity(std.heap.c_allocator, active_count) catch return negErrno(.NOMEM);
 
                     for (inst.entries.items) |e| {
@@ -2281,18 +2359,46 @@ pub const PortableLinux = struct {
                                 .revents = 0,
                             });
                             local_req.appendAssumeCapacity(e.events);
+                            local_mod_seqs.appendAssumeCapacity(e.mod_seq);
                             local_datas.appendAssumeCapacity(e.data);
                         }
                     }
-                    count = local_pfds.items.len;
+                    count = local_req.items.len;
+                    if (wake_fd_read >= 0) {
+                        local_pfds.appendAssumeCapacity(.{
+                            .fd = wake_fd_read,
+                            .events = POLL.IN,
+                            .revents = 0,
+                        });
+                    }
+                    poll_count = local_pfds.items.len;
                     pfds = local_pfds.items;
                     req_events = local_req.items;
+                    mod_seqs = local_mod_seqs.items;
                     datas = local_datas.items;
                 }
             }
 
-            if (count > 0) break;
+            if (count > 0) {
+                const prc = poll(pfds.ptr, poll_count, timeout);
+                if (errno(prc) != .SUCCESS) return prc;
+                if (wake_fd_read >= 0 and poll_count > count and (pfds[count].revents & POLL.IN) != 0) {
+                    var drain: [64]u8 = undefined;
+                    while (errno(read(wake_fd_read, &drain, drain.len)) == .SUCCESS) {}
+                    if (prc == 1) continue;
+                }
+                break;
+            }
             if (timeout == 0) return 0;
+            if (wake_fd_read >= 0) {
+                var wpfd = [1]pollfd{.{ .fd = wake_fd_read, .events = POLL.IN, .revents = 0 }};
+                const wrc = poll(&wpfd, 1, timeout);
+                if (errno(wrc) != .SUCCESS) return wrc;
+                if (wrc == 0) return 0;
+                var drain: [64]u8 = undefined;
+                while (errno(read(wake_fd_read, &drain, drain.len)) == .SUCCESS) {}
+                continue;
+            }
             if (timeout > 0) {
                 var ts = timespec{ .sec = @intCast(@divTrunc(timeout, 1000)), .nsec = @intCast(@rem(timeout, 1000) * 1_000_000) };
                 _ = nanosleep(&ts, null);
@@ -2301,11 +2407,6 @@ pub const PortableLinux = struct {
             const io = std.Io.Threaded.global_single_threaded.io();
             io.futexWaitUncancelable(u32, &epoll_change_seq.raw, obs_seq);
         }
-
-        const prc = poll(pfds.ptr, count, timeout);
-        if (errno(prc) != .SUCCESS) return prc;
-        const ready_total: usize = prc;
-        if (ready_total == 0) return 0;
 
         const start_idx: usize = rr_start % count;
         var out_idx: usize = 0;
@@ -2338,10 +2439,10 @@ pub const PortableLinux = struct {
                 const inst = &epoll_table.items[idx];
                 inst.rr_cursor = next_cursor;
                 if (disarm_any) {
-                    for (pfds) |pfd| {
+                    for (pfds[0..count], 0..) |pfd, p_i| {
                         if (pfd.events != -1) continue;
                         for (inst.entries.items) |*e| {
-                            if (e.in_use and e.fd == pfd.fd and (e.events & EPOLL.ONESHOT) != 0) {
+                            if (e.in_use and e.fd == pfd.fd and e.mod_seq == mod_seqs[p_i] and (e.events & EPOLL.ONESHOT) != 0) {
                                 e.disarmed = true;
                             }
                         }

@@ -10,6 +10,7 @@
 const std = @import("std");
 pub const DEFAULT_QUIC_IDLE_TIMEOUT_MS: u32 = 30_000;
 const os_compat = @import("../os_compat.zig");
+const config = @import("../config.zig");
 const build_options = @import("build_options");
 const enable_server_dot: bool = if (@hasDecl(build_options, "enable_server_dot")) build_options.enable_server_dot else build_options.enable_tls;
 const enable_server_doh: bool = if (@hasDecl(build_options, "enable_server_doh")) build_options.enable_server_doh else build_options.enable_tls;
@@ -239,7 +240,9 @@ pub const ListenerManager = struct {
     buffer_size: usize,
     idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
+    global_conn_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     tls_config: tls_server.TlsServerConfig = .{},
+    tls_config_owned: bool = false,
     quic_idle_timeout_ms: u32 = DEFAULT_QUIC_IDLE_TIMEOUT_MS,
     dynamic_config_set: bool = false,
     dyn_bind_dynamic: bool = false,
@@ -324,8 +327,61 @@ pub const ListenerManager = struct {
         return self;
     }
 
+    fn dupeTlsConfig(allocator: std.mem.Allocator, cfg: tls_server.TlsServerConfig) !tls_server.TlsServerConfig {
+        var out = cfg;
+        out.cert_file = if (cfg.cert_file) |cf| try allocator.dupe(u8, cf) else null;
+        errdefer if (out.cert_file) |cf| allocator.free(cf);
+        out.key_file = if (cfg.key_file) |kf| try allocator.dupe(u8, kf) else null;
+        errdefer if (out.key_file) |kf| allocator.free(kf);
+        out.doh_path = try allocator.dupe(u8, cfg.doh_path);
+        errdefer allocator.free(out.doh_path);
+        out.h3_profile = if (cfg.h3_profile) |hp| try allocator.dupe(u8, hp) else null;
+        errdefer if (out.h3_profile) |hp| allocator.free(hp);
+
+        if (cfg.cert_pairs.len > 0) {
+            const pairs = try allocator.alloc(config.CertPair, cfg.cert_pairs.len);
+            errdefer allocator.free(pairs);
+            var n: usize = 0;
+            errdefer for (pairs[0..n]) |p| {
+                allocator.free(p.cert);
+                if (p.key) |k| allocator.free(k);
+            };
+            for (cfg.cert_pairs) |cp| {
+                const cert_dup = try allocator.dupe(u8, cp.cert);
+                errdefer allocator.free(cert_dup);
+                const key_dup: ?[]const u8 = if (cp.key) |k| try allocator.dupe(u8, k) else null;
+                pairs[n] = .{ .cert = cert_dup, .key = key_dup };
+                n += 1;
+            }
+            out.cert_pairs = pairs;
+        } else {
+            out.cert_pairs = &.{};
+        }
+        return out;
+    }
+
+    fn freeTlsConfig(allocator: std.mem.Allocator, cfg: *tls_server.TlsServerConfig, owned: bool) void {
+        if (!owned) return;
+        if (cfg.cert_file) |cf| allocator.free(cf);
+        if (cfg.key_file) |kf| allocator.free(kf);
+        allocator.free(cfg.doh_path);
+        if (cfg.h3_profile) |hp| allocator.free(hp);
+        if (cfg.cert_pairs.len > 0) {
+            for (cfg.cert_pairs) |cp| {
+                allocator.free(cp.cert);
+                if (cp.key) |k| allocator.free(k);
+            }
+            allocator.free(cfg.cert_pairs);
+        }
+        cfg.* = .{};
+    }
+
     pub fn setTlsConfig(self: *ListenerManager, cfg: tls_server.TlsServerConfig, quic_idle_timeout_ms: u32) void {
-        self.tls_config = cfg;
+        if (dupeTlsConfig(self.allocator, cfg)) |copied| {
+            freeTlsConfig(self.allocator, &self.tls_config, self.tls_config_owned);
+            self.tls_config = copied;
+            self.tls_config_owned = true;
+        } else |_| {}
         self.quic_idle_timeout_ms = if (quic_idle_timeout_ms > 0) quic_idle_timeout_ms else DEFAULT_QUIC_IDLE_TIMEOUT_MS;
     }
 
@@ -465,6 +521,8 @@ pub const ListenerManager = struct {
         freeStringSlice(self.allocator, self.dyn_except_interfaces);
         freeStringSlice(self.allocator, self.dyn_tls_interfaces);
         freeStringSlice(self.allocator, self.dyn_tls_except_interfaces);
+        freeTlsConfig(self.allocator, &self.tls_config, self.tls_config_owned);
+        self.tls_config_owned = false;
         self.allocator.destroy(self);
     }
 
@@ -484,6 +542,7 @@ pub const ListenerManager = struct {
         return udp.SharedPools{
             .worker_pool = wp,
             .resp_pool = &self.shared_resp_pool,
+            .global_conn_count = &self.global_conn_count,
         };
     }
 
@@ -832,6 +891,55 @@ pub const ListenerManager = struct {
                 }
             },
             .ResyncRequired => {
+                if (iface_watcher.queryInitialAddresses(self.allocator)) |live_events| {
+                    defer self.allocator.free(live_events);
+                    if (live_events.len > 0) {
+                        for (live_events) |lev| {
+                            switch (lev) {
+                                .AddressAdded => |add| {
+                                    if (!add.is_deprecated) {
+                                        self.ensureDynamicTargetsForAddr(add.addr, add.getIface(), add.ifindex);
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                        var ti: usize = 0;
+                        while (ti < self.targets.items.len) {
+                            const t = &self.targets.items[ti];
+                            if (t.is_dynamic and !isLoopbackTarget(t.key)) {
+                                var still_live = false;
+                                for (live_events) |lev| {
+                                    switch (lev) {
+                                        .AddressAdded => |add| {
+                                            if (!add.is_deprecated and targetMatchesAddrEvent(t.key, add.addr, add.getIface(), add.ifindex)) {
+                                                still_live = true;
+                                                break;
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                }
+                                if (!still_live) {
+                                    if (t.state == .Active) {
+                                        self.generation_counter += 1;
+                                        t.state = .{ .Debouncing = .{
+                                            .generation_id = self.generation_counter,
+                                            .deadline_ms = now + IFACE_DEBOUNCE_DURATION_MS,
+                                        } };
+                                        t.remove_on_drain = true;
+                                    } else if (t.state == .Debouncing) {
+                                        t.remove_on_drain = true;
+                                    } else if (t.handle == null) {
+                                        _ = self.targets.swapRemove(ti);
+                                        continue;
+                                    }
+                                }
+                            }
+                            ti += 1;
+                        }
+                    }
+                } else |_| {}
                 self.evaluateAllTargets();
             },
             else => {},

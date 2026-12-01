@@ -84,6 +84,7 @@ pub const TcpServer = struct {
     idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    global_conn_count: ?*std.atomic.Value(usize) = null,
     conns: std.AutoHashMapUnmanaged(i32, *TcpConn) = .empty,
     next_conn_id: u64 = 1,
     next_sweep_ms: ?i64 = null,
@@ -166,7 +167,7 @@ pub const TcpServer = struct {
             };
         }
 
-        const listen_rc = linux.listen(fd, 128);
+        const listen_rc = linux.listen(fd, 512);
         if (linux.errno(listen_rc) != .SUCCESS) {
             return error.ListenFailed;
         }
@@ -212,6 +213,7 @@ pub const TcpServer = struct {
             .idle_timeout_ms = if (idle_timeout_ms > 0) idle_timeout_ms else 10000,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .active_connections = std.atomic.Value(usize).init(0),
+            .global_conn_count = if (shared_pools) |sp| sp.global_conn_count else null,
             .resp_pool_ptr = undefined,
             .allocator = allocator,
         };
@@ -245,12 +247,16 @@ pub const TcpServer = struct {
         self.completed_lock.unlock();
         self.scratch_batch.deinit(self.allocator);
 
+        const rem_conns = self.conns.count();
         var it = self.conns.valueIterator();
         while (it.next()) |conn_ptr| {
             conn_ptr.*.deinit(self.allocator);
         }
         self.conns.deinit(self.allocator);
         self.active_connections.store(0, .release);
+        if (self.global_conn_count) |gc| {
+            if (rem_conns > 0) _ = gc.fetchSub(rem_conns, .release);
+        }
 
         _ = linux.close(self.epoll_fd);
         _ = linux.close(self.fd);
@@ -292,6 +298,9 @@ pub const TcpServer = struct {
             }
             kv.value.deinit(self.allocator);
             _ = self.active_connections.fetchSub(1, .release);
+            if (self.global_conn_count) |gc| {
+                _ = gc.fetchSub(1, .release);
+            }
         }
     }
 
@@ -373,7 +382,8 @@ pub const TcpServer = struct {
     }
 
     fn acceptPending(self: *TcpServer) void {
-        while (self.running.load(.acquire)) {
+        var accepted: usize = 0;
+        while (accepted < 32 and self.running.load(.acquire)) : (accepted += 1) {
             var client_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
             var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
 
@@ -412,6 +422,16 @@ pub const TcpServer = struct {
                 _ = linux.close(client_fd);
                 continue;
             }
+            var reserved_global = false;
+            if (self.global_conn_count) |gc| {
+                const prev = gc.fetchAdd(1, .acq_rel);
+                if (self.max_client_connections > 0 and prev >= self.max_client_connections) {
+                    _ = gc.fetchSub(1, .release);
+                    _ = linux.close(client_fd);
+                    continue;
+                }
+                reserved_global = true;
+            }
 
             const opt_one: c_int = 1;
             _ = posix.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&opt_one)) catch {};
@@ -421,10 +441,12 @@ pub const TcpServer = struct {
             _ = posix.setsockopt(client_fd, posix.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&opt_one)) catch {};
 
             const read_buf = self.allocator.alloc(u8, INITIAL_CONN_BUF_SIZE) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = linux.close(client_fd);
                 continue;
             };
             const conn = self.allocator.create(TcpConn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 self.allocator.free(read_buf);
                 _ = linux.close(client_fd);
                 continue;
@@ -442,11 +464,13 @@ pub const TcpServer = struct {
             };
 
             self.conns.put(self.allocator, client_fd, conn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 conn.deinit(self.allocator);
                 continue;
             };
             var ev = linux.epoll_event{ .events = conn.events, .data = .{ .fd = client_fd } };
             if (linux.errno(linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, client_fd, &ev)) != .SUCCESS) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = self.conns.remove(client_fd);
                 conn.deinit(self.allocator);
                 continue;
@@ -462,11 +486,7 @@ pub const TcpServer = struct {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
 
-        if ((events & linux.EPOLL.ERR) != 0 and (events & linux.EPOLL.IN) == 0) {
-            self.closeConn(fd);
-            return;
-        }
-        if ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0 and !conn.in_flight and (!conn.peer_eof or (events & linux.EPOLL.OUT) == 0)) {
+        if ((events & linux.EPOLL.ERR) != 0 or ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0)) {
             self.closeConn(fd);
             return;
         }
@@ -785,10 +805,11 @@ pub const TcpServer = struct {
                 }
             }
         }
+        const floor_ms = now + @min(timeout_i64, 500);
         self.next_sweep_ms = if (self.conns.count() == 0)
             null
         else
-            earliest orelse (now + timeout_i64);
+            @max(earliest orelse (now + timeout_i64), floor_ms);
     }
 };
 

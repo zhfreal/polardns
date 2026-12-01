@@ -30,11 +30,44 @@ pub const UnixQueryHandlerFn = *const fn (
 ) ?usize;
 
 pub fn unlinkFile(path: []const u8) void {
-    if (path.len >= 256) return;
+    if (path.len >= 256 or std.mem.indexOfScalar(u8, path, 0) != null) return;
     var buf: [256]u8 = undefined;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     _ = linux.unlink(@ptrCast(&buf));
+}
+
+fn ensureSafeSocketUnlink(path: []const u8) !void {
+    if (path.len == 0 or path.len >= MAX_SUN_PATH or std.mem.indexOfScalar(u8, path, 0) != null) {
+        return error.InvalidPath;
+    }
+    var buf: [256]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const c_path: [*:0]const u8 = @ptrCast(&buf);
+    if (comptime os_compat.is_linux) {
+        var stx: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, c_path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stx);
+        const err = linux.errno(rc);
+        if (err == .NOENT) return;
+        if (err != .SUCCESS) return error.BindFailed;
+        if ((stx.mode & linux.S.IFMT) != linux.S.IFSOCK) return error.BindFailed;
+        _ = linux.unlink(c_path);
+    } else if (comptime !os_compat.is_windows) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(posix.AT.FDCWD, c_path, &st, posix.AT.SYMLINK_NOFOLLOW) != 0) return;
+        if ((st.mode & 0o170000) != 0o140000) return error.BindFailed;
+        _ = std.c.unlink(c_path);
+    }
+}
+
+fn chmodSocket(path: []const u8, mode: std.c.mode_t) void {
+    if (comptime os_compat.is_windows) return;
+    if (path.len >= 256 or std.mem.indexOfScalar(u8, path, 0) != null) return;
+    var buf: [256]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = std.c.chmod(@ptrCast(&buf), mode);
 }
 
 const UnixConn = struct {
@@ -85,6 +118,7 @@ pub const UnixStreamServer = struct {
     tcp_idle_timeout_ms: u32,
     max_client_connections: usize = 1024,
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    global_conn_count: ?*std.atomic.Value(usize) = null,
     conns: std.AutoHashMapUnmanaged(i32, *UnixConn) = .empty,
     next_conn_id: u64 = 1,
     next_sweep_ms: ?i64 = null,
@@ -122,7 +156,7 @@ pub const UnixStreamServer = struct {
         else
             path_raw;
 
-        if (path.len == 0 or path.len >= MAX_SUN_PATH) return error.InvalidPath;
+        if (path.len == 0 or path.len >= MAX_SUN_PATH or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
 
         const fd_raw = linux.socket(
             linux.AF.UNIX,
@@ -152,12 +186,13 @@ pub const UnixStreamServer = struct {
         addr_un.family = linux.AF.UNIX;
         @memcpy(addr_un.path[0..path.len], path);
 
-        unlinkFile(path);
+        try ensureSafeSocketUnlink(path);
         const bind_rc = linux.bind(fd, @ptrCast(&addr_un), @sizeOf(linux.sockaddr.un));
         if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
         errdefer unlinkFile(path);
+        chmodSocket(path, 0o660);
 
-        const listen_rc = linux.listen(fd, 128);
+        const listen_rc = linux.listen(fd, 512);
         if (linux.errno(listen_rc) != .SUCCESS) return error.ListenFailed;
 
         var ev_listen = linux.epoll_event{ .events = linux.EPOLL.IN, .data = .{ .fd = fd } };
@@ -200,6 +235,7 @@ pub const UnixStreamServer = struct {
             .tcp_idle_timeout_ms = if (tcp_idle_timeout_ms > 0) tcp_idle_timeout_ms else 10000,
             .max_client_connections = if (max_client_connections > 0) max_client_connections else 1024,
             .active_connections = std.atomic.Value(usize).init(0),
+            .global_conn_count = if (shared_pools) |sp| sp.global_conn_count else null,
             .resp_pool_ptr = undefined,
             .allocator = allocator,
         };
@@ -232,12 +268,16 @@ pub const UnixStreamServer = struct {
         self.completed_lock.unlock();
         self.scratch_batch.deinit(self.allocator);
 
+        const rem_conns = self.conns.count();
         var it = self.conns.valueIterator();
         while (it.next()) |conn_ptr| {
             conn_ptr.*.deinit(self.allocator);
         }
         self.conns.deinit(self.allocator);
         self.active_connections.store(0, .release);
+        if (self.global_conn_count) |gc| {
+            if (rem_conns > 0) _ = gc.fetchSub(rem_conns, .release);
+        }
 
         _ = linux.close(self.epoll_fd);
         _ = linux.close(self.fd);
@@ -278,6 +318,9 @@ pub const UnixStreamServer = struct {
             }
             kv.value.deinit(self.allocator);
             _ = self.active_connections.fetchSub(1, .release);
+            if (self.global_conn_count) |gc| {
+                _ = gc.fetchSub(1, .release);
+            }
         }
     }
 
@@ -361,7 +404,8 @@ pub const UnixStreamServer = struct {
             .port = 0,
         };
 
-        while (self.running.load(.acquire)) {
+        var accepted: usize = 0;
+        while (accepted < 32 and self.running.load(.acquire)) : (accepted += 1) {
             const client_fd_raw = linux.accept4(
                 self.fd,
                 null,
@@ -397,12 +441,24 @@ pub const UnixStreamServer = struct {
                 _ = linux.close(client_fd);
                 continue;
             }
+            var reserved_global = false;
+            if (self.global_conn_count) |gc| {
+                const prev = gc.fetchAdd(1, .acq_rel);
+                if (self.max_client_connections > 0 and prev >= self.max_client_connections) {
+                    _ = gc.fetchSub(1, .release);
+                    _ = linux.close(client_fd);
+                    continue;
+                }
+                reserved_global = true;
+            }
 
             const read_buf = self.allocator.alloc(u8, INITIAL_CONN_BUF_SIZE) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = linux.close(client_fd);
                 continue;
             };
             const conn = self.allocator.create(UnixConn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 self.allocator.free(read_buf);
                 _ = linux.close(client_fd);
                 continue;
@@ -420,11 +476,13 @@ pub const UnixStreamServer = struct {
             };
 
             self.conns.put(self.allocator, client_fd, conn) catch {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 conn.deinit(self.allocator);
                 continue;
             };
             var ev = linux.epoll_event{ .events = conn.events, .data = .{ .fd = client_fd } };
             if (linux.errno(linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_ADD, client_fd, &ev)) != .SUCCESS) {
+                if (reserved_global) _ = self.global_conn_count.?.fetchSub(1, .release);
                 _ = self.conns.remove(client_fd);
                 conn.deinit(self.allocator);
                 continue;
@@ -440,11 +498,7 @@ pub const UnixStreamServer = struct {
         const conn = self.conns.get(fd) orelse return;
         const now = timer.nowMs();
 
-        if ((events & linux.EPOLL.ERR) != 0 and (events & linux.EPOLL.IN) == 0) {
-            self.closeConn(fd);
-            return;
-        }
-        if ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0 and !conn.in_flight and (!conn.peer_eof or (events & linux.EPOLL.OUT) == 0)) {
+        if ((events & linux.EPOLL.ERR) != 0 or ((events & linux.EPOLL.HUP) != 0 and (events & linux.EPOLL.IN) == 0)) {
             self.closeConn(fd);
             return;
         }
@@ -762,10 +816,11 @@ pub const UnixStreamServer = struct {
                 }
             }
         }
+        const floor_ms = now + @min(timeout_i64, 500);
         self.next_sweep_ms = if (self.conns.count() == 0)
             null
         else
-            earliest orelse (now + timeout_i64);
+            @max(earliest orelse (now + timeout_i64), floor_ms);
     }
 };
 
@@ -790,7 +845,7 @@ pub const UnixDatagramServer = struct {
         else
             path_raw;
 
-        if (path.len == 0 or path.len >= MAX_SUN_PATH) return error.InvalidPath;
+        if (path.len == 0 or path.len >= MAX_SUN_PATH or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
 
         const fd_raw = linux.socket(
             linux.AF.UNIX,
@@ -810,10 +865,11 @@ pub const UnixDatagramServer = struct {
         addr_un.family = linux.AF.UNIX;
         @memcpy(addr_un.path[0..path.len], path);
 
-        unlinkFile(path);
+        try ensureSafeSocketUnlink(path);
         const bind_rc = linux.bind(fd, @ptrCast(&addr_un), @sizeOf(linux.sockaddr.un));
         if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
         errdefer unlinkFile(path);
+        chmodSocket(path, 0o660);
 
         const cpus = std.Thread.getCpuCount() catch 1;
         const worker_count: usize = @min(@max(cpus, 1), 8);
@@ -989,7 +1045,8 @@ pub const UnixDatagramServer = struct {
                 if (self.handler(self.handler_ctx, query_buf[0..query_len], dummy_addr, true, resp_buf)) |resp_len| {
                     if (resp_len > 0 and resp_len <= resp_buf.len and has_peer) {
                         while (true) {
-                            const send_rc = linux.sendto(self.fd, resp_buf.ptr, resp_len, 0, @ptrCast(&peer_sa), sa_len);
+                            const send_flags: u32 = if (comptime os_compat.is_linux) linux.MSG.NOSIGNAL else 0;
+                            const send_rc = linux.sendto(self.fd, resp_buf.ptr, resp_len, send_flags, @ptrCast(&peer_sa), sa_len);
                             if (linux.errno(send_rc) == .INTR) continue;
                             break;
                         }

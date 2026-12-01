@@ -20,7 +20,7 @@ const tomlc = if (build_info.enable_toml) struct {
         ok: c_int,
         u: extern union {
             ts: ?*toml_timestamp_t,
-            s: [*:0]u8,
+            s: ?[*:0]u8,
             b: c_int,
             i: i64,
             d: f64,
@@ -47,7 +47,7 @@ const tomlc = if (build_info.enable_toml) struct {
         ok: c_int,
         u: extern union {
             ts: ?*anyopaque,
-            s: [*:0]u8,
+            s: ?[*:0]u8,
             b: c_int,
             i: i64,
             d: f64,
@@ -132,9 +132,10 @@ fn getTomlString(allocator: std.mem.Allocator, tab: ?*tomlc.toml_table_t, key: [
     if (tab == null) return null;
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        return try allocator.dupe(u8, slice);
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            return try allocator.dupe(u8, std.mem.span(s_ptr));
+        }
     }
     return null;
 }
@@ -147,10 +148,12 @@ fn getTomlBool(tab: ?*tomlc.toml_table_t, key: [:0]const u8) ?bool {
     }
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        if (parseYamlBool(slice)) return true;
-        if (isExplicitFalse(slice)) return false;
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            const slice = std.mem.span(s_ptr);
+            if (parseYamlBool(slice)) return true;
+            if (isExplicitFalse(slice)) return false;
+        }
     }
     return null;
 }
@@ -163,9 +166,10 @@ fn getTomlInt(comptime T: type, tab: ?*tomlc.toml_table_t, key: [:0]const u8) ?T
     }
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        return std.fmt.parseInt(T, slice, 10) catch null;
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            return std.fmt.parseInt(T, std.mem.span(s_ptr), 10) catch null;
+        }
     }
     return null;
 }
@@ -178,9 +182,10 @@ fn getTomlSize(tab: ?*tomlc.toml_table_t, key: [:0]const u8) ?u64 {
     }
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        return parseSize(slice);
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            return parseSize(std.mem.span(s_ptr));
+        }
     }
     return null;
 }
@@ -198,24 +203,26 @@ fn getTomlStringOrArray(allocator: std.mem.Allocator, tab: ?*tomlc.toml_table_t,
         while (i < n) : (i += 1) {
             const s_dat = tomlc.toml_string_at(arr, i);
             if (s_dat.ok != 0) {
-                defer std.c.free(s_dat.u.s);
-                const slice = std.mem.span(s_dat.u.s);
-                try appendDupedStr(allocator, &list, slice);
+                if (s_dat.u.s) |s_ptr| {
+                    defer std.c.free(s_ptr);
+                    try appendDupedStr(allocator, &list, std.mem.span(s_ptr));
+                }
             }
         }
         return try list.toOwnedSlice(allocator);
     }
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        var list = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (list.items) |item| allocator.free(item);
-            list.deinit(allocator);
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            var list = std.ArrayListUnmanaged([]const u8).empty;
+            errdefer {
+                for (list.items) |item| allocator.free(item);
+                list.deinit(allocator);
+            }
+            try appendDupedStr(allocator, &list, std.mem.span(s_ptr));
+            return try list.toOwnedSlice(allocator);
         }
-        try appendDupedStr(allocator, &list, slice);
-        return try list.toOwnedSlice(allocator);
     }
     return null;
 }
@@ -236,9 +243,10 @@ fn getTomlU16OrArray(allocator: std.mem.Allocator, tab: ?*tomlc.toml_table_t, ke
             } else {
                 const s_dat = tomlc.toml_string_at(arr, i);
                 if (s_dat.ok != 0) {
-                    defer std.c.free(s_dat.u.s);
-                    const slice = std.mem.span(s_dat.u.s);
-                    try parseU16Array(allocator, slice, &list);
+                    if (s_dat.u.s) |s_ptr| {
+                        defer std.c.free(s_ptr);
+                        try parseU16Array(allocator, std.mem.span(s_ptr), &list);
+                    }
                 }
             }
         }
@@ -255,12 +263,13 @@ fn getTomlU16OrArray(allocator: std.mem.Allocator, tab: ?*tomlc.toml_table_t, ke
     }
     const s_dat = tomlc.toml_string_in(tab, key.ptr);
     if (s_dat.ok != 0) {
-        defer std.c.free(s_dat.u.s);
-        const slice = std.mem.span(s_dat.u.s);
-        var list = std.ArrayListUnmanaged(u16).empty;
-        errdefer list.deinit(allocator);
-        try parseU16Array(allocator, slice, &list);
-        return try list.toOwnedSlice(allocator);
+        if (s_dat.u.s) |s_ptr| {
+            defer std.c.free(s_ptr);
+            var list = std.ArrayListUnmanaged(u16).empty;
+            errdefer list.deinit(allocator);
+            try parseU16Array(allocator, std.mem.span(s_ptr), &list);
+            return try list.toOwnedSlice(allocator);
+        }
     }
     return null;
 }
@@ -273,17 +282,19 @@ fn appendTomlStringArray(allocator: std.mem.Allocator, list: *std.ArrayListUnman
         while (i < n) : (i += 1) {
             const s_dat = tomlc.toml_string_at(arr, i);
             if (s_dat.ok != 0) {
-                defer std.c.free(s_dat.u.s);
-                const slice = std.mem.span(s_dat.u.s);
-                try appendDupedStr(allocator, list, slice);
+                if (s_dat.u.s) |s_ptr| {
+                    defer std.c.free(s_ptr);
+                    try appendDupedStr(allocator, list, std.mem.span(s_ptr));
+                }
             }
         }
     } else {
         const s_dat = tomlc.toml_string_in(tab, key.ptr);
         if (s_dat.ok != 0) {
-            defer std.c.free(s_dat.u.s);
-            const slice = std.mem.span(s_dat.u.s);
-            try appendDupedStr(allocator, list, slice);
+            if (s_dat.u.s) |s_ptr| {
+                defer std.c.free(s_ptr);
+                try appendDupedStr(allocator, list, std.mem.span(s_ptr));
+            }
         }
     }
 }
@@ -750,7 +761,9 @@ pub const ConfigFile = struct {
             self.max_client_connections = v;
             self.max_client_connections_explicit = true;
         }
-        if (getTomlIntMulti(usize, tab, &.{ "worker_threads", "worker-threads", "threads" })) |v| self.worker_threads = v;
+        if (getTomlIntMulti(usize, tab, &.{ "worker_threads", "worker-threads", "threads" })) |v| {
+            self.worker_threads = @min(@max(v, 1), 256);
+        }
         if (getTomlBoolMulti(tab, &.{ "reuse_port", "reuse-port" })) |v| self.reuse_port = v;
         if (getTomlIntMulti(usize, tab, &.{ "max_upstream_conns", "max-upstream-conns" })) |v| self.max_upstream_conns = v;
         if (getTomlIntMulti(usize, tab, &.{ "max_background_refreshes", "max-background-refreshes" })) |v| self.max_background_refreshes = v;
@@ -768,7 +781,9 @@ pub const ConfigFile = struct {
         if (getTomlIntMulti(u32, tab, &.{ "rtt_samples", "rtt-samples" })) |v| self.rtt_samples = v;
         if (getTomlIntMulti(u32, tab, &.{ "rtt_failure_penalty", "rtt-failure-penalty" })) |v| self.rtt_failure_penalty = v;
         if (getTomlSizeMulti(tab, &.{ "thread_stack_size", "thread-stack-size" })) |v| {
-            if (std.math.cast(usize, v)) |sz| self.thread_stack_size = sz;
+            if (std.math.cast(usize, v)) |sz| {
+                self.thread_stack_size = std.math.clamp(sz, 64 * 1024, 16 * 1024 * 1024);
+            }
         }
         if (try getTomlStringMulti(self.allocator, tab, &.{ "h3_profile", "h3-profile" })) |v| {
             if (self.h3_profile) |old| self.allocator.free(old);
@@ -809,6 +824,7 @@ pub const ConfigFile = struct {
 
     pub fn parseTomlWithC(self: *ConfigFile, content: []const u8) !void {
         if (comptime !build_info.enable_toml) return error.TomlSupportDisabled;
+        if (std.mem.indexOfScalar(u8, content, 0) != null) return error.InvalidTomlSyntax;
         const buf = try self.allocator.allocSentinel(u8, content.len, 0);
         defer self.allocator.free(buf);
         @memcpy(buf, content);
@@ -916,41 +932,46 @@ pub const ConfigFile = struct {
 
                     const p_dat = tomlc.toml_string_in(tab, "path");
                     const u_dat = tomlc.toml_string_in(tab, "url");
-                    defer if (u_dat.ok != 0) std.c.free(u_dat.u.s);
+                    defer if (u_dat.ok != 0) if (u_dat.u.s) |u_ptr| std.c.free(u_ptr);
                     if (u_dat.ok != 0 and p_dat.ok == 0) {
                         self.adblock_url_missing_path = true;
                         continue;
                     }
 
                     if (p_dat.ok != 0) {
-                        defer std.c.free(p_dat.u.s);
-                        const path_str = std.mem.span(p_dat.u.s);
-                        try appendDupedStr(self.allocator, &adblock_list, path_str);
+                        if (p_dat.u.s) |p_ptr| {
+                            defer std.c.free(p_ptr);
+                            const path_str = std.mem.span(p_ptr);
+                            try appendDupedStr(self.allocator, &adblock_list, path_str);
 
-                        if (u_dat.ok != 0) {
-                            const url_str = std.mem.span(u_dat.u.s);
-                            const refresh_val = getTomlInt(u64, tab, "refresh") orelse 86400;
-                            const wr_tag = try self.allocator.dupe(u8, "adblock");
-                            errdefer self.allocator.free(wr_tag);
-                            const wr_url = try self.allocator.dupe(u8, url_str);
-                            errdefer self.allocator.free(wr_url);
-                            const wr_path = try self.allocator.dupe(u8, path_str);
-                            errdefer self.allocator.free(wr_path);
-                            try web_rules_list.append(self.allocator, .{
-                                .tag = wr_tag,
-                                .url = wr_url,
-                                .path = wr_path,
-                                .refresh = refresh_val,
-                                .domains = &.{},
-                            });
+                            if (u_dat.ok != 0) {
+                                if (u_dat.u.s) |u_ptr| {
+                                    const url_str = std.mem.span(u_ptr);
+                                    const refresh_val = getTomlInt(u64, tab, "refresh") orelse 86400;
+                                    const wr_tag = try self.allocator.dupe(u8, "adblock");
+                                    errdefer self.allocator.free(wr_tag);
+                                    const wr_url = try self.allocator.dupe(u8, url_str);
+                                    errdefer self.allocator.free(wr_url);
+                                    const wr_path = try self.allocator.dupe(u8, path_str);
+                                    errdefer self.allocator.free(wr_path);
+                                    try web_rules_list.append(self.allocator, .{
+                                        .tag = wr_tag,
+                                        .url = wr_url,
+                                        .path = wr_path,
+                                        .refresh = refresh_val,
+                                        .domains = &.{},
+                                    });
+                                }
+                            }
                         }
                     }
                 } else {
                     const s_dat = tomlc.toml_string_at(ab_arr, i);
                     if (s_dat.ok != 0) {
-                        defer std.c.free(s_dat.u.s);
-                        const slice = std.mem.span(s_dat.u.s);
-                        try appendDupedStr(self.allocator, &adblock_list, slice);
+                        if (s_dat.u.s) |s_ptr| {
+                            defer std.c.free(s_ptr);
+                            try appendDupedStr(self.allocator, &adblock_list, std.mem.span(s_ptr));
+                        }
                     }
                 }
             }
@@ -1178,7 +1199,7 @@ pub const ConfigFile = struct {
         // [upstreams.tuning]
         const tuning_tab = (if (upstreams_tab) |u| tomlc.toml_table_in(u, "tuning") else null) orelse tomlc.toml_table_in(root, "upstreams.tuning") orelse tomlc.toml_table_in(root, "tuning");
         if (tuning_tab) |tab| {
-            if (getTomlIntMulti(u8, tab, &.{ "repeat_times", "repeat-times" })) |v| self.repeat_times = v;
+            if (getTomlIntMulti(u8, tab, &.{ "repeat_times", "repeat-times" })) |v| self.repeat_times = @min(@max(v, 1), 16);
             if (getTomlIntMulti(u32, tab, &.{ "out_mark", "out-mark" })) |v| self.out_mark = v;
             if (getTomlBoolMulti(tab, &.{ "group_upstream_all", "group-upstream-all" })) |v| self.group_upstream_all = v;
             if (getTomlIntMulti(u64, tab, &.{ "rtt_probe_interval", "rtt-probe-interval" })) |v| {
@@ -1320,22 +1341,26 @@ pub const ConfigFile = struct {
                     while (j < nelem) : (j += 1) {
                         const s_dat = tomlc.toml_string_at(ip_arr, j);
                         if (s_dat.ok != 0) {
-                            defer std.c.free(s_dat.u.s);
-                            const ip = std.mem.span(s_dat.u.s);
-                            if (ip.len > 0) {
-                                const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ domain, ip });
-                                try appendOwnedStr(self.allocator, &dns_rr_ip_list, entry);
+                            if (s_dat.u.s) |s_ptr| {
+                                defer std.c.free(s_ptr);
+                                const ip = std.mem.span(s_ptr);
+                                if (ip.len > 0) {
+                                    const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ domain, ip });
+                                    try appendOwnedStr(self.allocator, &dns_rr_ip_list, entry);
+                                }
                             }
                         }
                     }
                 } else {
                     const s_dat = tomlc.toml_string_in(r_tab, k_ptr);
                     if (s_dat.ok != 0) {
-                        defer std.c.free(s_dat.u.s);
-                        const ip = std.mem.span(s_dat.u.s);
-                        if (ip.len > 0) {
-                            const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ domain, ip });
-                            try appendOwnedStr(self.allocator, &dns_rr_ip_list, entry);
+                        if (s_dat.u.s) |s_ptr| {
+                            defer std.c.free(s_ptr);
+                            const ip = std.mem.span(s_ptr);
+                            if (ip.len > 0) {
+                                const entry = try std.fmt.allocPrint(self.allocator, "{s}={s}", .{ domain, ip });
+                                try appendOwnedStr(self.allocator, &dns_rr_ip_list, entry);
+                            }
                         }
                     }
                 }
@@ -1691,11 +1716,13 @@ pub const ConfigFile = struct {
         defer if (active_list_key) |k| self.allocator.free(k);
         var active_list_indent: usize = 0;
 
+        const MAX_YAML_FLOW_BYTES: usize = 256 * 1024;
         var flow_buf = std.ArrayListUnmanaged(u8).empty;
         defer flow_buf.deinit(self.allocator);
 
         var line_it = std.mem.splitScalar(u8, content, '\n');
         while (line_it.next()) |raw_line| {
+            if (raw_line.len > MAX_YAML_FLOW_BYTES) return error.InvalidYamlSyntax;
             const stripped0 = stripYamlComment(raw_line);
             var line_indent: usize = 0;
             while (line_indent < stripped0.len and stripped0[line_indent] == ' ') line_indent += 1;
@@ -1709,9 +1736,12 @@ pub const ConfigFile = struct {
                 flow_buf.clearRetainingCapacity();
                 try flow_buf.appendSlice(self.allocator, trimmed0);
                 while (flow_depth > 0) {
-                    const next_raw = line_it.next() orelse break;
+                    const next_raw = line_it.next() orelse return error.InvalidYamlSyntax;
                     const next_stripped = std.mem.trim(u8, stripYamlComment(next_raw), " \t\r");
                     if (next_stripped.len == 0) continue;
+                    if (flow_buf.items.len + 1 + next_stripped.len > MAX_YAML_FLOW_BYTES) {
+                        return error.InvalidYamlSyntax;
+                    }
                     try flow_buf.append(self.allocator, ' ');
                     try flow_buf.appendSlice(self.allocator, next_stripped);
                     flow_depth += yamlFlowDelta(next_stripped);
@@ -2252,7 +2282,8 @@ pub const ConfigFile = struct {
                     }
                 } else if (std.mem.eql(u8, current_section, "upstreams.tuning")) {
                     if (eqlAny(key, &.{ "repeat_times", "repeat-times" })) {
-                        self.repeat_times = std.fmt.parseInt(u8, parseYamlString(val), 10) catch 1;
+                        const rv = std.fmt.parseInt(u8, parseYamlString(val), 10) catch 1;
+                        self.repeat_times = @min(@max(rv, 1), 16);
                     } else if (eqlAny(key, &.{ "out_mark", "out-mark" })) {
                         self.out_mark = std.fmt.parseInt(u32, parseYamlString(val), 0) catch null;
                     } else if (eqlAny(key, &.{ "group_upstream_all", "group-upstream-all" })) {
@@ -2337,7 +2368,9 @@ pub const ConfigFile = struct {
                         self.max_client_connections = std.fmt.parseInt(usize, parseYamlString(val), 10) catch 1024;
                         self.max_client_connections_explicit = true;
                     } else if (eqlAny(key, &.{ "worker_threads", "worker-threads", "threads" })) {
-                        self.worker_threads = std.fmt.parseInt(usize, parseYamlString(val), 10) catch null;
+                        if (std.fmt.parseInt(usize, parseYamlString(val), 10)) |wt| {
+                            self.worker_threads = @min(@max(wt, 1), 256);
+                        } else |_| self.worker_threads = null;
                     } else if (eqlAny(key, &.{ "reuse_port", "reuse-port" })) {
                         self.reuse_port = parseYamlBool(val);
                     } else if (eqlAny(key, &.{ "max_upstream_conns", "max-upstream-conns" })) {
@@ -2360,7 +2393,9 @@ pub const ConfigFile = struct {
                         self.rtt_failure_penalty = std.fmt.parseInt(u32, parseYamlString(val), 10) catch 1000;
                     } else if (eqlAny(key, &.{ "thread_stack_size", "thread-stack-size" })) {
                         if (parseSize(val)) |sz| {
-                            if (std.math.cast(usize, sz)) |usz| self.thread_stack_size = usz;
+                            if (std.math.cast(usize, sz)) |usz| {
+                                self.thread_stack_size = std.math.clamp(usz, 64 * 1024, 16 * 1024 * 1024);
+                            }
                         }
                     } else if (eqlAny(key, &.{ "h3_profile", "h3-profile" })) {
                         try replaceOptStr(self.allocator, &self.h3_profile, parseYamlString(val));

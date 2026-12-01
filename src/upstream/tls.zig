@@ -312,6 +312,9 @@ fn encodePunycodeLabel(label: []const u8, out: []u8) ![]const u8 {
 
 /// Convert an IDNA hostname into ASCII Punycode into `out`.
 pub fn toAsciiHostnameBuf(hostname: []const u8, out: []u8) ![]const u8 {
+    for (hostname) |ch| {
+        if (ch < 0x20 or ch == 0x7F) return error.InvalidHostname;
+    }
     var pos: usize = 0;
     var iter = std.mem.splitScalar(u8, hostname, '.');
     var first = true;
@@ -332,19 +335,23 @@ pub fn toAsciiHostnameBuf(hostname: []const u8, out: []u8) ![]const u8 {
 /// When `ca_certs` is provided, ONLY that CA file is loaded (no fallback to system store).
 var wolfssl_client_init_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=done
 
+pub fn ensureWolfsslInit() void {
+    if (!build_options.enable_tls) return;
+    if (wolfssl_client_init_state.load(.acquire) == 2) return;
+    if (wolfssl_client_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        _ = c.wolfSSL_Init();
+        wolfssl_client_init_state.store(2, .release);
+    } else {
+        while (wolfssl_client_init_state.load(.acquire) != 2) {
+            std.atomic.spinLoopHint();
+        }
+    }
+}
+
 pub fn createClientSslCtx(cert_verify: bool, ca_certs: ?[]const u8, alpn_wire: ?[]const u8) !*c.SSL_CTX {
     if (!build_options.enable_tls) return error.TlsDisabled;
 
-    if (wolfssl_client_init_state.load(.acquire) != 2) {
-        if (wolfssl_client_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            _ = c.wolfSSL_Init();
-            wolfssl_client_init_state.store(2, .release);
-        } else {
-            while (wolfssl_client_init_state.load(.acquire) != 2) {
-                std.atomic.spinLoopHint();
-            }
-        }
-    }
+    ensureWolfsslInit();
 
     c.ERR_clear_error();
     const meth = c.TLS_client_method() orelse {
@@ -956,12 +963,11 @@ fn formatKey(buf: []u8, addr: net.IpAddress, hostname: []const u8, opts: transpo
         }),
         .ip6 => |ip6| if (ip6.interface.index != 0)
             std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}%{d}]:{d}", .{
-                ip6.bytes[0],  ip6.bytes[1],  ip6.bytes[2],  ip6.bytes[3],
-                ip6.bytes[4],  ip6.bytes[5],  ip6.bytes[6],  ip6.bytes[7],
-                ip6.bytes[8],  ip6.bytes[9],  ip6.bytes[10], ip6.bytes[11],
-                ip6.bytes[12], ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
-                ip6.interface.index,
-                ip6.port,
+                ip6.bytes[0],        ip6.bytes[1],  ip6.bytes[2],  ip6.bytes[3],
+                ip6.bytes[4],        ip6.bytes[5],  ip6.bytes[6],  ip6.bytes[7],
+                ip6.bytes[8],        ip6.bytes[9],  ip6.bytes[10], ip6.bytes[11],
+                ip6.bytes[12],       ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
+                ip6.interface.index, ip6.port,
             })
         else
             std.fmt.bufPrint(&ip_buf, "[{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}]:{d}", .{
@@ -1330,7 +1336,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
 
     fn returnConn(self: *DotConnectionPool, key: []const u8, conn: DotConn) void {
         const now = timer.nowMs();
-        const dead = conn.isDead();
+        const dead = (conn.fd < 0);
         var should_close = dead;
         var updated = conn;
 
@@ -1349,6 +1355,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
             }
         }
 
+        var old_pool_sess_to_free: ?*c.SSL_SESSION = null;
         var old_last_sess_to_free: ?*c.SSL_SESSION = null;
         lock_blk: {
             self.lock.lock();
@@ -1368,9 +1375,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
 
             if (new_sess_to_cache) |sess| {
                 const held_ref = (c.SSL_SESSION_up_ref(sess) == 1);
-                if (pool.cached_session) |old| {
-                    c.SSL_SESSION_free(old);
-                }
+                old_pool_sess_to_free = pool.cached_session;
                 pool.cached_session = sess;
                 new_sess_to_cache = null;
                 old_last_sess_to_free = updated.last_cached_session;
@@ -1387,6 +1392,9 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                     should_close = true;
                 }
             }
+        }
+        if (old_pool_sess_to_free) |old| {
+            c.SSL_SESSION_free(old);
         }
         if (old_last_sess_to_free) |old| {
             c.SSL_SESSION_free(old);
@@ -1419,24 +1427,28 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
     }
 
     fn cacheSession(self: *DotConnectionPool, key: []const u8, session: *c.SSL_SESSION) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        var old_to_free: ?*c.SSL_SESSION = null;
+        var reject_session = false;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
 
-        if (self.closing) {
-            c.SSL_SESSION_free(session);
-            return;
+            if (self.closing) {
+                reject_session = true;
+            } else if (self.getOrCreatePoolLocked(key)) |pool| {
+                pool.last_used_ms = timer.nowMs();
+                old_to_free = pool.cached_session;
+                pool.cached_session = session;
+            } else |_| {
+                reject_session = true;
+            }
         }
-
-        const pool = self.getOrCreatePoolLocked(key) catch {
+        if (reject_session) {
             c.SSL_SESSION_free(session);
-            return;
-        };
-        pool.last_used_ms = timer.nowMs();
-
-        if (pool.cached_session) |old| {
+        }
+        if (old_to_free) |old| {
             c.SSL_SESSION_free(old);
         }
-        pool.cached_session = session;
     }
 
     fn connectFresh(

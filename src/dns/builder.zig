@@ -120,10 +120,17 @@ pub fn setTtlToOne(bytes: []u8) void {
 
 fn skipUncompressedName(bytes: []const u8, pos: usize) ?usize {
     var p = pos;
+    var wire_len: usize = 0;
     while (p < bytes.len) {
         const b = bytes[p];
-        if (b == 0) return p + 1;
+        if (b == 0) {
+            wire_len += 1;
+            if (wire_len > 255) return null;
+            return p + 1;
+        }
         if ((b & 0xC0) != 0) return null; // Reject compression pointers and reserved label types
+        wire_len += 1 + @as(usize, b);
+        if (wire_len > 254) return null;
         p += 1;
         if (p + @as(usize, b) > bytes.len) return null;
         p += @as(usize, b);
@@ -434,24 +441,24 @@ test "restoreQuestionCaseInPlace restores 0x20 QNAME case and rejects compressio
 
     // Compression pointer (>= 0xC0) in query or reply question must be rejected without modifying reply
     var ptr_reply = [_]u8{
-        0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0,
-        0xC0, 'a', 0, 1, 0, 1,
+        0,    1,   0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 'a', 0,    1,    0, 1,
     };
     const ptr_query = [_]u8{
-        0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-        0xC0, 'A', 0, 1, 0, 1,
+        0,    1,   0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+        0xC0, 'A', 0,    1,    0, 1,
     };
     restoreQuestionCaseInPlace(&ptr_reply, &ptr_query);
     try std.testing.expectEqual(@as(u8, 'a'), ptr_reply[13]);
 
     // Label length collision / mismatch must not mutate reply
     var diff_reply = [_]u8{
-        0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0,
-        3, 'a', 'b', 'c', 0, 0, 1, 0, 1,
+        0, 1,   0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0,
+        3, 'a', 'b',  'c',  0, 0, 1, 0, 1,
     };
     const diff_query = [_]u8{
-        0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-        2, 'A', 'B', 1, 'C', 0, 0, 1, 0, 1,
+        0, 1,   0x01, 0x00, 0,   1, 0, 0, 0, 0, 0, 0,
+        2, 'A', 'B',  1,    'C', 0, 0, 1, 0, 1,
     };
     restoreQuestionCaseInPlace(&diff_reply, &diff_query);
     try std.testing.expectEqual(@as(u8, 'a'), diff_reply[13]);
@@ -486,10 +493,9 @@ test "buildProbeQuery and buildHostsReply" {
 
 test "builder: preserves EDNS0 OPT record when query has OPT" {
     const q_edns = [_]u8{
-        0x42, 0x42, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
-        3, 'w', 'w', 'w', 3, 'c', 'o', 'm', 0,
-        0, 1, 0, 1,
-        0, 0, 41, 0x05, 0x00, 0, 0, 0, 0, 0, 0,
+        0x42, 0x42, 0x01, 0x00, 0,    1,    0,   0,   0, 0, 0, 1,
+        3,    'w',  'w',  'w',  3,    'c',  'o', 'm', 0, 0, 1, 0,
+        1,    0,    0,    41,   0x05, 0x00, 0,   0,   0, 0, 0, 0,
     };
     var out_buf: [128]u8 = undefined;
     const nx = buildNxdomain(&q_edns, &out_buf).?;

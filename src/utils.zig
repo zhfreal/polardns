@@ -5,9 +5,15 @@ const os_compat = @import("os_compat.zig");
 const builtin = @import("builtin");
 pub const net = std.Io.net;
 
-/// Parse a string into a port number (1..65535).
+/// Parse a string into a valid TCP/UDP port number (1..65535).
 pub fn parsePort(s: []const u8) ?u16 {
-    return std.fmt.parseInt(u16, s, 10) catch null;
+    if (s.len == 0 or s.len > 5) return null;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+    }
+    const p = std.fmt.parseUnsigned(u16, s, 10) catch return null;
+    if (p == 0) return null;
+    return p;
 }
 
 pub const SockAddr = extern union {
@@ -148,7 +154,7 @@ pub fn resolveScopeId(iface: []const u8) ?u32 {
     }
     if (iface.len >= 16) return null;
 
-    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM | os_compat.posix.SOCK.CLOEXEC, 0);
     if (os_compat.posix.errno(rc) != .SUCCESS) return null;
     const fd: os_compat.posix.system.fd_t = @intCast(rc);
     defer _ = os_compat.posix.system.close(fd);
@@ -281,10 +287,7 @@ pub fn configureListenerSocket(
     // 1. Always set REUSEADDR
     try setReuseAddr(fd, true);
 
-    // 2. Set REUSEPORT
-    setReusePort(fd, true) catch {};
-
-    // 3. Configure IPV6_V6ONLY for IPv6 sockets
+    // 2. Configure IPV6_V6ONLY for IPv6 sockets
     const is_v6 = (addr == .ip6);
     if (is_v6) {
         setOnlyIpv6(fd, true) catch {};
@@ -330,7 +333,11 @@ pub fn configureOutboundSocket(
     }
     if (iface) |dev| {
         if (dev.len > 0) {
-            setBindToDeviceFamily(fd, dev, is_ipv6) catch {};
+            setBindToDeviceFamily(fd, dev, is_ipv6) catch |err| {
+                if (err != error.PermissionDenied and err != error.AccessDenied) {
+                    std.log.warn("SO_BINDTODEVICE('{s}') failed on outbound fd {d}: {}", .{ dev, fd, err });
+                }
+            };
         }
     }
     try setNonBlocking(fd, true);
@@ -615,7 +622,7 @@ test "utils: resolveScopeId" {
 }
 
 test "utils: socket options" {
-    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM, 0);
+    const rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.DGRAM | os_compat.posix.SOCK.CLOEXEC, 0);
     try std.testing.expect(os_compat.posix.errno(rc) == .SUCCESS);
     const fd: os_compat.posix.system.fd_t = @intCast(rc);
     defer _ = os_compat.posix.system.close(fd);

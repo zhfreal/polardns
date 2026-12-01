@@ -286,6 +286,19 @@ pub const QuicServer = if (enable_server_quic) struct {
             self,
         ) orelse return error.QuicServerInitFailed;
         quic_c.polardns_quic_server_set_max_conns(c_server, self.max_client_connections);
+        quic_c.polardns_quic_server_set_limits(
+            c_server,
+            limits.max_conn_data,
+            limits.max_stream_data,
+            MAX_STREAMS_PER_CONN,
+            limits.max_header_list_size,
+        );
+        if (tls_config.doh_path.len > 0 and tls_config.doh_path.len < 256) {
+            if (tls_server.dupeZ(allocator, tls_config.doh_path)) |path_z| {
+                defer allocator.free(path_z);
+                quic_c.polardns_quic_server_set_doh_path(c_server, path_z);
+            } else |_| {}
+        }
         self.c_server = c_server;
         errdefer {
             quic_c.polardns_quic_server_free(c_server);
@@ -376,12 +389,37 @@ pub const QuicServer = if (enable_server_quic) struct {
         user_data: ?*anyopaque,
     ) callconv(.c) void {
         const self: *QuicServer = @ptrCast(@alignCast(user_data.?));
-        const sa_storage: *const linux.sockaddr.storage = @ptrCast(@alignCast(peer_addr_ptr));
-        const peer_addr = udp.parseSockAddrStorageLen(sa_storage, peer_addrlen);
+        var sa_copy: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
+        const copy_len: usize = @min(@as(usize, peer_addrlen), @sizeOf(linux.sockaddr.storage));
+        const src_bytes: [*]const u8 = @ptrCast(peer_addr_ptr);
+        const dst_bytes: [*]u8 = @ptrCast(&sa_copy);
+        @memcpy(dst_bytes[0..copy_len], src_bytes[0..copy_len]);
+        if (comptime os_compat.is_macos) {
+            os_compat.fromNativeSockaddr(&sa_copy, @intCast(copy_len));
+        }
+        const peer_addr = udp.parseSockAddrStorageLen(&sa_copy, @intCast(copy_len));
 
-        const query_dupe = self.allocator.dupe(u8, query_ptr[0..query_len]) catch return;
+        self.completed_lock.lock();
+        if (self.submitted_jobs >= self.limits.client_max_pending) {
+            self.completed_lock.unlock();
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
+            return;
+        }
+        self.completed_lock.unlock();
+
+        const query_dupe = self.allocator.dupe(u8, query_ptr[0..query_len]) catch {
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
+            return;
+        };
         const job = self.allocator.create(QuicQueryJob) catch {
             self.allocator.free(query_dupe);
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
             return;
         };
         job.* = .{
@@ -394,9 +432,20 @@ pub const QuicServer = if (enable_server_quic) struct {
         };
 
         self.completed_lock.lock();
+        if (self.submitted_jobs >= self.limits.client_max_pending) {
+            self.completed_lock.unlock();
+            self.freeQueryJob(job);
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
+            return;
+        }
         self.completed_jobs.ensureTotalCapacity(self.allocator, self.submitted_jobs + 1) catch {
             self.completed_lock.unlock();
             self.freeQueryJob(job);
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
             return;
         };
         self.submitted_jobs += 1;
@@ -409,6 +458,9 @@ pub const QuicServer = if (enable_server_quic) struct {
             if (self.submitted_jobs > 0) self.submitted_jobs -= 1;
             self.completed_lock.unlock();
             self.freeQueryJob(job);
+            if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, conn_id, stream_id);
+            }
         };
     }
 
@@ -469,14 +521,19 @@ pub const QuicServer = if (enable_server_quic) struct {
                 defer self.freeQueryJob(job);
                 if (job.resp_data) |resp| {
                     if (self.c_server) |cs| {
-                        _ = quic_c.polardns_quic_server_send_response(
+                        const rc = quic_c.polardns_quic_server_send_response(
                             cs,
                             job.conn_id,
                             job.stream_id,
                             resp.ptr,
                             resp.len,
                         );
+                        if (rc != 0) {
+                            _ = quic_c.polardns_quic_server_reset_stream(cs, job.conn_id, job.stream_id);
+                        }
                     }
+                } else if (self.c_server) |cs| {
+                    _ = quic_c.polardns_quic_server_reset_stream(cs, job.conn_id, job.stream_id);
                 }
             }
             return;
@@ -494,14 +551,19 @@ pub const QuicServer = if (enable_server_quic) struct {
             defer self.freeQueryJob(job);
             if (job.resp_data) |resp| {
                 if (self.c_server) |cs| {
-                    _ = quic_c.polardns_quic_server_send_response(
+                    const rc = quic_c.polardns_quic_server_send_response(
                         cs,
                         job.conn_id,
                         job.stream_id,
                         resp.ptr,
                         resp.len,
                     );
+                    if (rc != 0) {
+                        _ = quic_c.polardns_quic_server_reset_stream(cs, job.conn_id, job.stream_id);
+                    }
                 }
+            } else if (self.c_server) |cs| {
+                _ = quic_c.polardns_quic_server_reset_stream(cs, job.conn_id, job.stream_id);
             }
         }
     }
@@ -509,7 +571,8 @@ pub const QuicServer = if (enable_server_quic) struct {
     fn handleIncomingDatagrams(self: *QuicServer) void {
         const cs = self.c_server orelse return;
         const buf = self.recv_buf;
-        while (true) {
+        var batch: usize = 0;
+        while (batch < 64) : (batch += 1) {
             var sa_storage: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
             var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
             const rc = linux.recvfrom(
@@ -529,11 +592,16 @@ pub const QuicServer = if (enable_server_quic) struct {
             if (rc == 0) break;
 
             const nread: usize = @intCast(rc);
+            var native_buf: [128]u8 = undefined;
+            const c_peer: *const posix.sockaddr = if (comptime os_compat.is_macos)
+                @ptrCast(@alignCast(os_compat.toNativeSockaddr(&sa_storage, sa_len, &native_buf) orelse continue))
+            else
+                @ptrCast(&sa_storage);
             _ = quic_c.polardns_quic_server_process_datagram(
                 cs,
                 buf[0..nread].ptr,
                 nread,
-                @ptrCast(&sa_storage),
+                c_peer,
                 sa_len,
             );
         }

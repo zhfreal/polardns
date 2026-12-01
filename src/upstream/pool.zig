@@ -182,6 +182,13 @@ const RaceWorkerPool = struct {
         _ = os_compat.posix.system.close(self.stop_fd);
     }
 
+    fn isHighLoad(self: *RaceWorkerPool) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const queued = self.queue.items.len - self.head;
+        return self.busy_workers + queued >= MAX_RACE_WORKERS / 2;
+    }
+
     fn submit(self: *RaceWorkerPool, func: RaceTaskFn, ctx: *anyopaque) !void {
         var need_spawn = false;
         {
@@ -656,7 +663,7 @@ pub const UpstreamPoolManager = struct {
         if (targets_slice.len == 0) return error.NoUpstreamsAvailable;
 
         if (all_mode and targets_slice.len > 1) {
-            return self.resolveAllMode(query, targets_slice, is_udp);
+            return self.resolveAllModeCancel(query, targets_slice, is_udp, cancel);
         } else {
             return self.resolveSequentialCancel(query, targets_slice, is_udp, cancel);
         }
@@ -711,7 +718,7 @@ pub const UpstreamPoolManager = struct {
             var measured_rtt: u32 = 0;
             const start = timer.nowMs();
             const res = if (self.repeat_times.load(.acquire) > 1)
-                self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false, &measured_rtt) catch null
+                self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false, &measured_rtt, cancel) catch null
             else
                 self.resolveSingleUpstreamMeasuredCancel(query, up, is_udp, self.timeout_ms, &measured_rtt, cancel) catch null;
 
@@ -746,6 +753,250 @@ pub const UpstreamPoolManager = struct {
         return null;
     }
 
+    const RaceWorkerResult = struct {
+        resp: ?[]u8 = null,
+        elapsed_ms: u32 = 0,
+        done: bool = false,
+        consumed: bool = false,
+    };
+
+    const TargetRaceState = struct {
+        rtt_recorded: bool = false,
+        remaining: usize = 0,
+        submitted: bool = false,
+        attempted: bool = false,
+        got_tc: bool = false,
+    };
+
+    const SharedRaceState = struct {
+        allocator: std.mem.Allocator,
+        manager: *UpstreamPoolManager,
+        query_copy: []u8,
+        targets_copy: []UpstreamProtocol,
+        results: []RaceWorkerResult,
+        target_states: []TargetRaceState,
+        inline_results: [16]RaceWorkerResult = undefined,
+        inline_target_states: [16]TargetRaceState = undefined,
+        inline_targets: [16]UpstreamProtocol = undefined,
+        inline_contexts: [16]RaceWorkerContext = undefined,
+        heap_results: bool = false,
+        heap_target_states: bool = false,
+        heap_targets: bool = false,
+        ref_count: std.atomic.Value(usize),
+        main_done: std.atomic.Value(bool),
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        cancel_deadline_ms: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+        parent_cancel: ?udp_mux.CancelSignal = null,
+        wake_fd: os_compat.posix.system.fd_t,
+        mutex: timer.SpinLock,
+
+        pub fn create(
+            allocator: std.mem.Allocator,
+            manager: *UpstreamPoolManager,
+            q: []const u8,
+            t_slice: []const UpstreamProtocol,
+            worker_count: usize,
+            w_fd: os_compat.posix.system.fd_t,
+            parent_cancel: ?udp_mux.CancelSignal,
+        ) !*@This() {
+            const state = try allocator.create(@This());
+            errdefer allocator.destroy(state);
+
+            const dupe_q = try allocator.dupe(u8, q);
+            errdefer allocator.free(dupe_q);
+
+            const init_dl = if (parent_cancel) |pc| pc.deadline_ms.load(.acquire) else std.math.maxInt(i64);
+
+            state.* = .{
+                .allocator = allocator,
+                .manager = manager,
+                .query_copy = dupe_q,
+                .targets_copy = undefined,
+                .results = undefined,
+                .target_states = undefined,
+                .heap_results = (worker_count > 16),
+                .heap_target_states = (t_slice.len > 16),
+                .heap_targets = (t_slice.len > 16),
+                .ref_count = .init(worker_count + 1),
+                .main_done = .init(false),
+                .cancel_flag = .init(false),
+                .cancel_deadline_ms = .init(init_dl),
+                .parent_cancel = parent_cancel,
+                .wake_fd = w_fd,
+                .mutex = .{},
+            };
+
+            if (state.heap_targets) {
+                state.targets_copy = try allocator.dupe(UpstreamProtocol, t_slice);
+            } else {
+                @memcpy(state.inline_targets[0..t_slice.len], t_slice);
+                state.targets_copy = state.inline_targets[0..t_slice.len];
+            }
+            errdefer if (state.heap_targets) allocator.free(state.targets_copy);
+
+            if (state.heap_results) {
+                state.results = try allocator.alloc(RaceWorkerResult, worker_count);
+            } else {
+                state.results = state.inline_results[0..worker_count];
+            }
+            errdefer if (state.heap_results) allocator.free(state.results);
+            for (state.results) |*r| r.* = .{};
+
+            if (state.heap_target_states) {
+                state.target_states = try allocator.alloc(TargetRaceState, t_slice.len);
+            } else {
+                state.target_states = state.inline_target_states[0..t_slice.len];
+            }
+            for (state.target_states) |*ts| ts.* = .{};
+
+            return state;
+        }
+
+        pub fn release(self_state: *@This()) void {
+            if (self_state.ref_count.fetchSub(1, .acq_rel) == 1) {
+                self_state.allocator.free(self_state.query_copy);
+                if (self_state.heap_targets) self_state.allocator.free(self_state.targets_copy);
+                for (self_state.results) |r| {
+                    if (r.resp) |buf| {
+                        self_state.allocator.free(buf);
+                    }
+                }
+                if (self_state.heap_results) self_state.allocator.free(self_state.results);
+                if (self_state.heap_target_states) self_state.allocator.free(self_state.target_states);
+                self_state.manager.releaseWakeFd(self_state.wake_fd);
+                const alloc = self_state.allocator;
+                alloc.destroy(self_state);
+            }
+        }
+    };
+
+    const RaceWorkerContext = struct {
+        shared: *SharedRaceState,
+        target_idx: usize,
+        is_udp: bool,
+        timeout_ms: u64,
+        worker_id: usize,
+        record_rtt: bool,
+        heap_allocated: bool = true,
+
+        pub fn runAny(raw_ctx: *anyopaque) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw_ctx));
+            ctx.run();
+        }
+
+        pub fn run(ctx: *@This()) void {
+            const shared = ctx.shared;
+            const manager = shared.manager;
+            const alloc = shared.allocator;
+            const is_heap = ctx.heap_allocated;
+            defer {
+                if (is_heap) alloc.destroy(ctx);
+                shared.release();
+                _ = manager.active_race_threads.fetchSub(1, .release);
+            }
+
+            // Shared cancellation: skip upstream I/O if winner already arrived or caller timed out/cancelled
+            const parent_cancelled = if (shared.parent_cancel) |pc| pc.isCancelled() else false;
+            if (shared.main_done.load(.acquire) or shared.cancel_flag.load(.acquire) or parent_cancelled) {
+                shared.mutex.lock();
+                const ts = &shared.target_states[ctx.target_idx];
+                if (ts.remaining > 0) {
+                    ts.remaining -= 1;
+                }
+                if (ctx.record_rtt and
+                    ts.attempted and
+                    ts.remaining == 0 and
+                    !ts.rtt_recorded and
+                    !ts.got_tc)
+                {
+                    var key_buf: [512]u8 = undefined;
+                    if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
+                        manager.rtt_tracker.recordFailure(up_key) catch {};
+                    } else |_| {}
+                    ts.rtt_recorded = true;
+                }
+                shared.results[ctx.worker_id].done = true;
+                shared.mutex.unlock();
+                return;
+            }
+
+            {
+                shared.mutex.lock();
+                shared.target_states[ctx.target_idx].attempted = true;
+                shared.mutex.unlock();
+            }
+
+            var exchange_rtt: u32 = 0;
+            const start = timer.nowMs();
+            const cancel_sig = udp_mux.CancelSignal{
+                .cancelled = &shared.cancel_flag,
+                .deadline_ms = &shared.cancel_deadline_ms,
+                .cancel_fd = if (shared.parent_cancel) |pc| pc.cancel_fd else -1,
+            };
+            const resp = manager.resolveSingleUpstreamMeasuredCancel(
+                shared.query_copy,
+                shared.targets_copy[ctx.target_idx],
+                ctx.is_udp,
+                ctx.timeout_ms,
+                &exchange_rtt,
+                cancel_sig,
+            ) catch null;
+            const elapsed: u32 = if (exchange_rtt > 0) exchange_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
+
+            var should_wake = false;
+            {
+                shared.mutex.lock();
+                defer shared.mutex.unlock();
+
+                const ts = &shared.target_states[ctx.target_idx];
+                if (ts.remaining > 0) {
+                    ts.remaining -= 1;
+                }
+
+                if (ctx.record_rtt and !ts.rtt_recorded) {
+                    var key_buf: [512]u8 = undefined;
+                    if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
+                        if (resp) |r| {
+                            if (UpstreamProtocol.isGoodResponse(r)) {
+                                manager.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
+                                ts.rtt_recorded = true;
+                            } else if (UpstreamProtocol.isTruncated(r)) {
+                                // Do not penalize TC=1 fallback response as an upstream failure
+                                ts.got_tc = true;
+                            } else if (ts.remaining == 0 and !ts.got_tc) {
+                                manager.rtt_tracker.recordFailure(up_key) catch {};
+                                ts.rtt_recorded = true;
+                            }
+                        } else if (ts.remaining == 0 and !ts.got_tc) {
+                            manager.rtt_tracker.recordFailure(up_key) catch {};
+                            ts.rtt_recorded = true;
+                        }
+                    } else |_| {}
+                }
+
+                if (!shared.main_done.load(.acquire) and resp != null) {
+                    shared.results[ctx.worker_id].resp = resp;
+                    shared.results[ctx.worker_id].elapsed_ms = elapsed;
+                    shared.results[ctx.worker_id].done = true;
+                    should_wake = true;
+                } else {
+                    if (resp) |r| {
+                        shared.allocator.free(r);
+                    }
+                    shared.results[ctx.worker_id].done = true;
+                    if (!shared.main_done.load(.acquire)) {
+                        should_wake = true;
+                    }
+                }
+            }
+
+            if (should_wake) {
+                const val: u64 = 1;
+                _ = os_compat.posix.system.write(shared.wake_fd, std.mem.asBytes(&val).ptr, 8);
+            }
+        }
+    };
+
     /// All-mode racing: queries all upstreams concurrently and takes the fastest good response.
     pub fn resolveAllMode(
         self: *UpstreamPoolManager,
@@ -753,7 +1004,17 @@ pub const UpstreamPoolManager = struct {
         targets: []const UpstreamProtocol,
         is_udp: bool,
     ) !?[]u8 {
-        return self.resolveAllModeInner(query, targets, is_udp, self.timeout_ms, true, null);
+        return self.resolveAllModeCancel(query, targets, is_udp, null);
+    }
+
+    pub fn resolveAllModeCancel(
+        self: *UpstreamPoolManager,
+        query: []const u8,
+        targets: []const UpstreamProtocol,
+        is_udp: bool,
+        cancel: ?udp_mux.CancelSignal,
+    ) !?[]u8 {
+        return self.resolveAllModeInner(query, targets, is_udp, self.timeout_ms, true, null, cancel);
     }
 
     fn resolveAllModeInner(
@@ -764,245 +1025,15 @@ pub const UpstreamPoolManager = struct {
         timeout_ms: u64,
         record_rtt: bool,
         out_winning_rtt_ms: ?*u32,
+        cancel: ?udp_mux.CancelSignal,
     ) !?[]u8 {
         if (targets.len == 0) return null;
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return null;
+        }
 
         const repeats: usize = @max(1, self.repeat_times.load(.acquire));
         const total_workers = targets.len * repeats;
-
-        const WorkerResult = struct {
-            resp: ?[]u8 = null,
-            elapsed_ms: u32 = 0,
-            done: bool = false,
-            consumed: bool = false,
-        };
-
-        const TargetRaceState = struct {
-            rtt_recorded: bool = false,
-            remaining: usize = 0,
-            submitted: bool = false,
-            attempted: bool = false,
-            got_tc: bool = false,
-        };
-
-        const SharedRaceState = struct {
-            allocator: std.mem.Allocator,
-            manager: *UpstreamPoolManager,
-            query_copy: []u8,
-            targets_copy: []UpstreamProtocol,
-            results: []WorkerResult,
-            target_states: []TargetRaceState,
-            inline_results: [16]WorkerResult = undefined,
-            inline_target_states: [16]TargetRaceState = undefined,
-            inline_targets: [16]UpstreamProtocol = undefined,
-            heap_results: bool = false,
-            heap_target_states: bool = false,
-            heap_targets: bool = false,
-            ref_count: std.atomic.Value(usize),
-            main_done: std.atomic.Value(bool),
-            cancel_flag: std.atomic.Value(bool) = .init(false),
-            cancel_deadline_ms: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
-            wake_fd: os_compat.posix.system.fd_t,
-            mutex: timer.SpinLock,
-
-            pub fn create(
-                allocator: std.mem.Allocator,
-                manager: *UpstreamPoolManager,
-                q: []const u8,
-                t_slice: []const UpstreamProtocol,
-                worker_count: usize,
-                w_fd: os_compat.posix.system.fd_t,
-            ) !*@This() {
-                const state = try allocator.create(@This());
-                errdefer allocator.destroy(state);
-
-                const dupe_q = try allocator.dupe(u8, q);
-                errdefer allocator.free(dupe_q);
-
-                state.* = .{
-                    .allocator = allocator,
-                    .manager = manager,
-                    .query_copy = dupe_q,
-                    .targets_copy = undefined,
-                    .results = undefined,
-                    .target_states = undefined,
-                    .heap_results = (worker_count > 16),
-                    .heap_target_states = (t_slice.len > 16),
-                    .heap_targets = (t_slice.len > 16),
-                    .ref_count = .init(worker_count + 1),
-                    .main_done = .init(false),
-                    .cancel_flag = .init(false),
-                    .cancel_deadline_ms = .init(std.math.maxInt(i64)),
-                    .wake_fd = w_fd,
-                    .mutex = .{},
-                };
-
-                if (state.heap_targets) {
-                    state.targets_copy = try allocator.dupe(UpstreamProtocol, t_slice);
-                } else {
-                    @memcpy(state.inline_targets[0..t_slice.len], t_slice);
-                    state.targets_copy = state.inline_targets[0..t_slice.len];
-                }
-                errdefer if (state.heap_targets) allocator.free(state.targets_copy);
-
-                if (state.heap_results) {
-                    state.results = try allocator.alloc(WorkerResult, worker_count);
-                } else {
-                    state.results = state.inline_results[0..worker_count];
-                }
-                errdefer if (state.heap_results) allocator.free(state.results);
-                for (state.results) |*r| r.* = .{};
-
-                if (state.heap_target_states) {
-                    state.target_states = try allocator.alloc(TargetRaceState, t_slice.len);
-                } else {
-                    state.target_states = state.inline_target_states[0..t_slice.len];
-                }
-                for (state.target_states) |*ts| ts.* = .{};
-
-                return state;
-            }
-
-            pub fn release(self_state: *@This()) void {
-                if (self_state.ref_count.fetchSub(1, .acq_rel) == 1) {
-                    self_state.allocator.free(self_state.query_copy);
-                    if (self_state.heap_targets) self_state.allocator.free(self_state.targets_copy);
-                    for (self_state.results) |r| {
-                        if (r.resp) |buf| {
-                            self_state.allocator.free(buf);
-                        }
-                    }
-                    if (self_state.heap_results) self_state.allocator.free(self_state.results);
-                    if (self_state.heap_target_states) self_state.allocator.free(self_state.target_states);
-                    self_state.manager.releaseWakeFd(self_state.wake_fd);
-                    const alloc = self_state.allocator;
-                    alloc.destroy(self_state);
-                }
-            }
-        };
-
-        const RaceWorkerContext = struct {
-            shared: *SharedRaceState,
-            target_idx: usize,
-            is_udp: bool,
-            timeout_ms: u64,
-            worker_id: usize,
-            record_rtt: bool,
-
-            pub fn runAny(raw_ctx: *anyopaque) void {
-                const ctx: *@This() = @ptrCast(@alignCast(raw_ctx));
-                ctx.run();
-            }
-
-            pub fn run(ctx: *@This()) void {
-                const shared = ctx.shared;
-                const manager = shared.manager;
-                const alloc = shared.allocator;
-                defer {
-                    alloc.destroy(ctx);
-                    shared.release();
-                    _ = manager.active_race_threads.fetchSub(1, .release);
-                }
-
-                // Shared cancellation: skip upstream I/O if winner already arrived or caller timed out
-                if (shared.main_done.load(.acquire)) {
-                    shared.mutex.lock();
-                    const ts = &shared.target_states[ctx.target_idx];
-                    if (ts.remaining > 0) {
-                        ts.remaining -= 1;
-                    }
-                    if (ctx.record_rtt and
-                        ts.attempted and
-                        ts.remaining == 0 and
-                        !ts.rtt_recorded and
-                        !ts.got_tc)
-                    {
-                        var key_buf: [512]u8 = undefined;
-                        if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
-                            manager.rtt_tracker.recordFailure(up_key) catch {};
-                        } else |_| {}
-                        ts.rtt_recorded = true;
-                    }
-                    shared.results[ctx.worker_id].done = true;
-                    shared.mutex.unlock();
-                    return;
-                }
-
-                {
-                    shared.mutex.lock();
-                    shared.target_states[ctx.target_idx].attempted = true;
-                    shared.mutex.unlock();
-                }
-
-                var exchange_rtt: u32 = 0;
-                const start = timer.nowMs();
-                const cancel_sig = udp_mux.CancelSignal{
-                    .cancelled = &shared.cancel_flag,
-                    .deadline_ms = &shared.cancel_deadline_ms,
-                };
-                const resp = manager.resolveSingleUpstreamMeasuredCancel(
-                    shared.query_copy,
-                    shared.targets_copy[ctx.target_idx],
-                    ctx.is_udp,
-                    ctx.timeout_ms,
-                    &exchange_rtt,
-                    cancel_sig,
-                ) catch null;
-                const elapsed: u32 = if (exchange_rtt > 0) exchange_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));
-
-                var should_wake = false;
-                {
-                    shared.mutex.lock();
-                    defer shared.mutex.unlock();
-
-                    const ts = &shared.target_states[ctx.target_idx];
-                    if (ts.remaining > 0) {
-                        ts.remaining -= 1;
-                    }
-
-                    if (ctx.record_rtt and !ts.rtt_recorded) {
-                        var key_buf: [512]u8 = undefined;
-                        if (shared.targets_copy[ctx.target_idx].format(&key_buf)) |up_key| {
-                            if (resp) |r| {
-                                if (UpstreamProtocol.isGoodResponse(r)) {
-                                    manager.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
-                                    ts.rtt_recorded = true;
-                                } else if (UpstreamProtocol.isTruncated(r)) {
-                                    // Do not penalize TC=1 fallback response as an upstream failure
-                                    ts.got_tc = true;
-                                } else if (ts.remaining == 0 and !ts.got_tc) {
-                                    manager.rtt_tracker.recordFailure(up_key) catch {};
-                                    ts.rtt_recorded = true;
-                                }
-                            } else if (ts.remaining == 0 and !ts.got_tc) {
-                                manager.rtt_tracker.recordFailure(up_key) catch {};
-                                ts.rtt_recorded = true;
-                            }
-                        } else |_| {}
-                    }
-
-                    if (!shared.main_done.load(.acquire) and resp != null) {
-                        shared.results[ctx.worker_id].resp = resp;
-                        shared.results[ctx.worker_id].elapsed_ms = elapsed;
-                        shared.results[ctx.worker_id].done = true;
-                        should_wake = true;
-                    } else {
-                        if (resp) |r| {
-                            shared.allocator.free(r);
-                        }
-                        shared.results[ctx.worker_id].done = true;
-                        if (!shared.main_done.load(.acquire)) {
-                            should_wake = true;
-                        }
-                    }
-                }
-
-                if (should_wake) {
-                    const val: u64 = 1;
-                    _ = os_compat.posix.system.write(shared.wake_fd, std.mem.asBytes(&val).ptr, 8);
-                }
-            }
-        };
 
         const wake_fd = self.acquireWakeFd() catch return null;
         var wake_handed_off = false;
@@ -1010,7 +1041,7 @@ pub const UpstreamPoolManager = struct {
             self.releaseWakeFd(wake_fd);
         };
 
-        const shared = try SharedRaceState.create(self.allocator, self, query, targets, total_workers, wake_fd);
+        const shared = try SharedRaceState.create(self.allocator, self, query, targets, total_workers, wake_fd, cancel);
         wake_handed_off = true;
 
         for (shared.target_states) |*ts| {
@@ -1020,23 +1051,27 @@ pub const UpstreamPoolManager = struct {
         var submitted_count: usize = 0;
         for (0..total_workers) |i| {
             const target_idx = i % targets.len;
-            const ctx = self.allocator.create(RaceWorkerContext) catch {
-                {
-                    shared.mutex.lock();
-                    const ts = &shared.target_states[target_idx];
-                    if (ts.remaining > 0) ts.remaining -= 1;
-                    if (record_rtt and ts.remaining == 0 and ts.attempted and !ts.rtt_recorded and !ts.got_tc) {
-                        var key_buf: [512]u8 = undefined;
-                        if (shared.targets_copy[target_idx].format(&key_buf)) |up_key| {
-                            self.rtt_tracker.recordFailure(up_key) catch {};
-                        } else |_| {}
-                        ts.rtt_recorded = true;
+            const use_inline = (i < shared.inline_contexts.len);
+            const ctx = if (use_inline)
+                &shared.inline_contexts[i]
+            else
+                self.allocator.create(RaceWorkerContext) catch {
+                    {
+                        shared.mutex.lock();
+                        const ts = &shared.target_states[target_idx];
+                        if (ts.remaining > 0) ts.remaining -= 1;
+                        if (record_rtt and ts.remaining == 0 and ts.attempted and !ts.rtt_recorded and !ts.got_tc) {
+                            var key_buf: [512]u8 = undefined;
+                            if (shared.targets_copy[target_idx].format(&key_buf)) |up_key| {
+                                self.rtt_tracker.recordFailure(up_key) catch {};
+                            } else |_| {}
+                            ts.rtt_recorded = true;
+                        }
+                        shared.mutex.unlock();
                     }
-                    shared.mutex.unlock();
-                }
-                _ = shared.ref_count.fetchSub(1, .release);
-                continue;
-            };
+                    _ = shared.ref_count.fetchSub(1, .release);
+                    continue;
+                };
             ctx.* = .{
                 .shared = shared,
                 .target_idx = target_idx,
@@ -1044,6 +1079,7 @@ pub const UpstreamPoolManager = struct {
                 .timeout_ms = timeout_ms,
                 .worker_id = i,
                 .record_rtt = record_rtt,
+                .heap_allocated = !use_inline,
             };
             _ = self.active_race_threads.fetchAdd(1, .release);
             self.race_pool.submit(RaceWorkerContext.runAny, ctx) catch {
@@ -1062,7 +1098,7 @@ pub const UpstreamPoolManager = struct {
                 }
                 _ = self.active_race_threads.fetchSub(1, .release);
                 _ = shared.ref_count.fetchSub(1, .release);
-                self.allocator.destroy(ctx);
+                if (!use_inline) self.allocator.destroy(ctx);
                 continue;
             };
             {
@@ -1086,20 +1122,37 @@ pub const UpstreamPoolManager = struct {
         const start_time = timer.nowMs();
 
         while (completed_count < submitted_count and winning_resp == null) {
+            if (cancel) |cs| {
+                if (cs.isCancelled()) break;
+            }
             const now = timer.nowMs();
             const elapsed = now - start_time;
             if (elapsed >= @as(i64, @intCast(timeout_ms))) break;
             const remaining_ms = @as(u64, @intCast(@as(i64, @intCast(timeout_ms)) - elapsed));
+            const wait_cap_ms: u64 = if (cancel != null) @min(remaining_ms, 150) else remaining_ms;
+            const wait_ms: i32 = @intCast(@min(wait_cap_ms, std.math.maxInt(i32)));
 
-            var pfd = [_]os_compat.posix.pollfd{
+            const parent_c_fd = if (cancel) |cs| cs.cancel_fd else -1;
+            var pfds = [_]os_compat.posix.pollfd{
                 .{ .fd = wake_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
+                .{ .fd = parent_c_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
             };
+            const nfds: usize = if (parent_c_fd >= 0) 2 else 1;
 
-            const poll_res = os_compat.posix.poll(&pfd, @intCast(@min(remaining_ms, std.math.maxInt(i32)))) catch |err| {
+            const poll_res = os_compat.posix.poll(pfds[0..nfds], wait_ms) catch |err| {
                 if (err == error.Interrupted) continue;
                 break;
             };
-            if (poll_res == 0) break;
+            if (cancel) |cs| {
+                if (cs.isCancelled()) break;
+            }
+            if (nfds == 2 and (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0)) {
+                break;
+            }
+            if (pfds[0].revents & (os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+                break;
+            }
+            if (poll_res == 0) continue;
 
             var drain_buf: [8]u8 = undefined;
             while (true) {
@@ -1182,8 +1235,14 @@ pub const UpstreamPoolManager = struct {
         }
 
         if (winning_resp) |win| {
-            // Grant a 150ms grace period so second finisher can complete and update its RTT
-            shared.cancel_deadline_ms.store(timer.nowMs() + 150, .release);
+            // Grant a 150ms grace period under normal load so second finisher can update its RTT;
+            // under high worker pool pressure cancel losers immediately to reclaim threads/FDs.
+            if (self.race_pool.isHighLoad()) {
+                shared.cancel_flag.store(true, .release);
+                shared.cancel_deadline_ms.store(0, .release);
+            } else {
+                shared.cancel_deadline_ms.store(timer.nowMs() + 150, .release);
+            }
             shared.main_done.store(true, .release);
             shared.mutex.unlock();
 
@@ -1305,7 +1364,7 @@ pub const UpstreamPoolManager = struct {
             .dot => |d| blk: {
                 if (!build_options.enable_tls) return error.TlsDisabled;
                 const t0 = timer.nowMs();
-                const target_addr = d.addr orelse (try self.resolveHostname(d.hostname, d.port, up_opts.bootstrap, timeout_ms)) orelse return null;
+                const target_addr = d.addr orelse (try self.resolveHostnameCancel(d.hostname, d.port, up_opts.bootstrap, timeout_ms, cancel)) orelse return null;
                 const rem_timeout_ms: u64 = if (d.addr == null) r: {
                     const spent_ms: u64 = @intCast(@max(0, timer.nowMs() - t0));
                     if (spent_ms >= timeout_ms) return null;
@@ -1317,7 +1376,7 @@ pub const UpstreamPoolManager = struct {
             .doq => |q| blk: {
                 if (!enable_upstream_quic) return error.QuicDisabled;
                 const t0 = timer.nowMs();
-                const target_addr = q.addr orelse (try self.resolveHostname(q.hostname, q.port, up_opts.bootstrap, timeout_ms)) orelse return null;
+                const target_addr = q.addr orelse (try self.resolveHostnameCancel(q.hostname, q.port, up_opts.bootstrap, timeout_ms, cancel)) orelse return null;
                 const rem_timeout_ms: u64 = if (q.addr == null) r: {
                     const spent_ms: u64 = @intCast(@max(0, timer.nowMs() - t0));
                     if (spent_ms >= timeout_ms) return null;
@@ -1375,13 +1434,13 @@ pub const UpstreamPoolManager = struct {
             port: u16,
 
             pub fn cb(ctx: *@This(), ip: dns.IpAddr) bool {
-                if (ctx.count >= ctx.ips.len) return false;
+                if (ctx.count >= ctx.ips.len) return true;
                 ctx.ips[ctx.count] = switch (ip) {
                     .v4 => |b| net.IpAddress{ .ip4 = .{ .bytes = b, .port = ctx.port } },
                     .v6 => |b| net.IpAddress{ .ip6 = .{ .bytes = b, .port = ctx.port } },
                 };
                 ctx.count += 1;
-                return true;
+                return ctx.count >= ctx.ips.len;
             }
         };
 
@@ -1404,6 +1463,20 @@ pub const UpstreamPoolManager = struct {
         bootstrap: ?[]const u8,
         timeout_ms: u64,
     ) anyerror!?net.IpAddress {
+        return self.resolveHostnameCancel(hostname, port, bootstrap, timeout_ms, null);
+    }
+
+    pub fn resolveHostnameCancel(
+        self: *UpstreamPoolManager,
+        hostname: []const u8,
+        port: u16,
+        bootstrap: ?[]const u8,
+        timeout_ms: u64,
+        cancel: ?udp_mux.CancelSignal,
+    ) anyerror!?net.IpAddress {
+        if (cancel) |cs| {
+            if (cs.isCancelled()) return null;
+        }
         var host_only = hostname;
         var effective_port = port;
 
@@ -1526,6 +1599,9 @@ pub const UpstreamPoolManager = struct {
         const query_types = [_]u16{ 1, 28 }; // A, then AAAA
 
         for (query_types) |qtype| {
+            if (cancel) |cs| {
+                if (cs.isCancelled()) break;
+            }
             const rem_qtype = deadline_ms - timer.nowMs();
             if (rem_qtype <= 0) break;
 
@@ -1540,7 +1616,7 @@ pub const UpstreamPoolManager = struct {
             if (effective_all_mode and targets_slice.len > 1) {
                 const rem_all = deadline_ms - timer.nowMs();
                 if (rem_all <= 0) break;
-                if (self.resolveAllModeInner(q_pkt, targets_slice, true, @intCast(rem_all), true, null) catch null) |resp| {
+                if (self.resolveAllModeInner(q_pkt, targets_slice, true, @intCast(rem_all), true, null, cancel) catch null) |resp| {
                     defer self.allocator.free(resp);
                     if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
                         cacheBootstrapResponse(cache_ptr, resp, lower_domain, qtype);
@@ -1549,13 +1625,16 @@ pub const UpstreamPoolManager = struct {
                 }
             } else {
                 for (targets_slice) |target| {
+                    if (cancel) |cs| {
+                        if (cs.isCancelled()) return stale_fallback_ip;
+                    }
                     const rem_target = deadline_ms - timer.nowMs();
                     if (rem_target <= 0) return stale_fallback_ip;
                     var key_buf: [512]u8 = undefined;
                     const up_key = target.format(&key_buf) catch "unknown";
                     var measured_rtt: u32 = 0;
                     const start = timer.nowMs();
-                    if (self.resolveSingleUpstreamMeasured(q_pkt, target, true, @intCast(rem_target), &measured_rtt) catch null) |resp| {
+                    if (self.resolveSingleUpstreamMeasuredCancel(q_pkt, target, true, @intCast(rem_target), &measured_rtt, cancel) catch null) |resp| {
                         defer self.allocator.free(resp);
                         if (pickRandomIpFromResponse(resp, effective_port, rand_seed)) |resolved_ip| {
                             const elapsed = if (measured_rtt > 0) measured_rtt else @as(u32, @intCast(@max(1, timer.nowMs() - start)));

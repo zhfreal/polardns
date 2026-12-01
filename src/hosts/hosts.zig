@@ -81,23 +81,30 @@ pub fn IpList(comptime T: type) type {
 
 pub const Hosts = struct {
     allocator: std.mem.Allocator,
+    string_arena: std.heap.ArenaAllocator,
     lock: RwLock = .{},
     v4: std.StringHashMap(IpList([4]u8)),
     v6: std.StringHashMap(IpList([16]u8)),
     ptr4: std.AutoHashMap([4]u8, []const u8),
     ptr6: std.AutoHashMap([16]u8, []const u8),
     enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    frozen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     no_ipv6: bool = false,
     ttl: u32 = 3600,
 
     pub fn init(allocator: std.mem.Allocator) Hosts {
         return .{
             .allocator = allocator,
+            .string_arena = std.heap.ArenaAllocator.init(allocator),
             .v4 = std.StringHashMap(IpList([4]u8)).init(allocator),
             .v6 = std.StringHashMap(IpList([16]u8)).init(allocator),
             .ptr4 = std.AutoHashMap([4]u8, []const u8).init(allocator),
             .ptr6 = std.AutoHashMap([16]u8, []const u8).init(allocator),
         };
+    }
+
+    pub fn freeze(self: *Hosts) void {
+        self.frozen.store(true, .release);
     }
 
     pub fn deinit(self: *Hosts) void {
@@ -106,29 +113,19 @@ pub const Hosts = struct {
 
         var it4 = self.v4.iterator();
         while (it4.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.deinit(self.allocator);
         }
         self.v4.deinit();
 
         var it6 = self.v6.iterator();
         while (it6.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.deinit(self.allocator);
         }
         self.v6.deinit();
 
-        var it_ptr4 = self.ptr4.iterator();
-        while (it_ptr4.next()) |entry| {
-            self.allocator.free(entry.value_ptr.*);
-        }
         self.ptr4.deinit();
-
-        var it_ptr6 = self.ptr6.iterator();
-        while (it_ptr6.next()) |entry| {
-            self.allocator.free(entry.value_ptr.*);
-        }
         self.ptr6.deinit();
+        self.string_arena.deinit();
     }
 
     pub fn normalizeDomain(domain: []const u8, out_buf: []u8) ?[]const u8 {
@@ -159,12 +156,13 @@ pub const Hosts = struct {
         var buf: [256]u8 = undefined;
         const norm = normalizeDomain(domain_raw, &buf) orelse return;
 
+        const arena_alloc = self.string_arena.allocator();
         switch (ip) {
             .v4 => |ipv4| {
                 const gop = try self.v4.getOrPut(norm);
                 if (!gop.found_existing) {
                     errdefer _ = self.v4.remove(norm);
-                    const owned_key = try self.allocator.dupe(u8, norm);
+                    const owned_key = self.v6.getKey(norm) orelse try arena_alloc.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = IpList([4]u8).initSingle(ipv4);
                 } else {
@@ -176,9 +174,8 @@ pub const Hosts = struct {
                 if (!self.ptr4.contains(ipv4)) {
                     var wire_chk: [255]u8 = undefined;
                     if (encodeWireName(norm, &wire_chk) != null) {
-                        const owned_domain = try self.allocator.dupe(u8, norm);
-                        errdefer self.allocator.free(owned_domain);
-                        try self.ptr4.put(ipv4, owned_domain);
+                        const shared_domain = self.v4.getKey(norm) orelse try arena_alloc.dupe(u8, norm);
+                        try self.ptr4.put(ipv4, shared_domain);
                     }
                 }
             },
@@ -186,7 +183,7 @@ pub const Hosts = struct {
                 const gop = try self.v6.getOrPut(norm);
                 if (!gop.found_existing) {
                     errdefer _ = self.v6.remove(norm);
-                    const owned_key = try self.allocator.dupe(u8, norm);
+                    const owned_key = self.v4.getKey(norm) orelse try arena_alloc.dupe(u8, norm);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = IpList([16]u8).initSingle(ipv6);
                 } else if (!self.no_ipv6) {
@@ -200,18 +197,57 @@ pub const Hosts = struct {
                 if (!self.ptr6.contains(ipv6)) {
                     var wire_chk: [255]u8 = undefined;
                     if (encodeWireName(norm, &wire_chk) != null) {
-                        const owned_domain = try self.allocator.dupe(u8, norm);
-                        errdefer self.allocator.free(owned_domain);
-                        try self.ptr6.put(ipv6, owned_domain);
+                        const shared_domain = self.v6.getKey(norm) orelse try arena_alloc.dupe(u8, norm);
+                        try self.ptr6.put(ipv6, shared_domain);
                     }
                 }
             },
         }
     }
 
+    const ParsedHostRecord = struct {
+        domain: []const u8,
+        ip: IpAddr,
+    };
+
+    fn parseLineToBatch(
+        batch_arena: std.mem.Allocator,
+        batch: *std.ArrayListUnmanaged(ParsedHostRecord),
+        raw_line: []const u8,
+    ) !void {
+        var line = raw_line;
+        if (std.mem.startsWith(u8, line, "\xEF\xBB\xBF")) {
+            line = line[3..];
+        }
+        if (std.mem.indexOfScalar(u8, line, '#')) |idx| {
+            line = line[0..idx];
+        }
+        line = std.mem.trim(u8, line, " \t\r\n");
+        if (line.len == 0) return;
+
+        var tok_it = std.mem.tokenizeAny(u8, line, " \t");
+        const ip_str = tok_it.next() orelse return;
+        const ip = parseIp(ip_str) orelse return;
+
+        while (tok_it.next()) |domain| {
+            const duped = try batch_arena.dupe(u8, domain);
+            try batch.append(batch_arena, .{ .domain = duped, .ip = ip });
+        }
+    }
+
+    fn flushBatchLocked(self: *Hosts, batch: []const ParsedHostRecord) !void {
+        if (batch.len == 0) return;
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (batch) |rec| {
+            try self.addRecordLocked(rec.domain, rec.ip);
+        }
+    }
+
     pub fn loadFromFile(self: *Hosts, path: []const u8) !void {
         const max_file_bytes: usize = 64 * 1024 * 1024; // 64 MiB max file size
         const max_line_bytes: usize = 64 * 1024; // 64 KiB max line length
+        const BATCH_FLUSH_THRESHOLD: usize = 4096;
 
         var path_z: [STACK_PATH_CAP:0]u8 = undefined;
         if (path.len >= path_z.len) return error.NameTooLong;
@@ -227,8 +263,9 @@ pub const Hosts = struct {
         var line_buf = std.ArrayListUnmanaged(u8).empty;
         defer line_buf.deinit(self.allocator);
 
-        self.lock.lock();
-        defer self.lock.unlock();
+        var batch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer batch_arena.deinit();
+        var batch = std.ArrayListUnmanaged(ParsedHostRecord).empty;
 
         var chunk: [4096]u8 = undefined;
         var total_read: usize = 0;
@@ -258,15 +295,20 @@ pub const Hosts = struct {
                     const seg = data[start..nl];
                     if (!line_overflow) {
                         if (line_buf.items.len == 0) {
-                            try self.parseLineLocked(seg);
+                            try parseLineToBatch(batch_arena.allocator(), &batch, seg);
                         } else if (line_buf.items.len + seg.len <= max_line_bytes) {
                             try line_buf.appendSlice(self.allocator, seg);
-                            try self.parseLineLocked(line_buf.items);
+                            try parseLineToBatch(batch_arena.allocator(), &batch, line_buf.items);
                         }
                     }
                     line_buf.clearRetainingCapacity();
                     line_overflow = false;
                     start = nl + 1;
+                    if (batch.items.len >= BATCH_FLUSH_THRESHOLD) {
+                        try self.flushBatchLocked(batch.items);
+                        batch = .empty;
+                        _ = batch_arena.reset(.retain_capacity);
+                    }
                 } else {
                     const rem = data[start..];
                     if (!line_overflow) {
@@ -284,8 +326,9 @@ pub const Hosts = struct {
 
         // Only parse an unterminated trailing line if EOF was actually reached (not truncated at max_file_bytes).
         if (line_buf.items.len > 0 and !line_overflow and saw_eof) {
-            try self.parseLineLocked(line_buf.items);
+            try parseLineToBatch(batch_arena.allocator(), &batch, line_buf.items);
         }
+        try self.flushBatchLocked(batch.items);
     }
 
     pub fn parseContent(self: *Hosts, content: []const u8) !void {
@@ -367,8 +410,9 @@ pub const Hosts = struct {
         if (qtype != 1 and qtype != 28 and qtype != 12) return null;
         if (query.len < 12 or norm.len == 0 or norm.len > DNS_NAME_MAXLEN) return null;
 
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        const is_frozen = self.frozen.load(.acquire);
+        if (!is_frozen) self.lock.lockShared();
+        defer if (!is_frozen) self.lock.unlockShared();
 
         if (qtype == 1) { // A
             if (self.v4.getPtr(norm)) |ips| {
@@ -438,8 +482,9 @@ pub const Hosts = struct {
         var buf: [256]u8 = undefined;
         const norm = normalizeDomain(domain_raw, &buf) orelse return 0;
 
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        const is_frozen = self.frozen.load(.acquire);
+        if (!is_frozen) self.lock.lockShared();
+        defer if (!is_frozen) self.lock.unlockShared();
 
         var count: usize = 0;
         if (qtype == 1) {
@@ -574,15 +619,20 @@ pub fn parseReverseIpv6(domain: []const u8) ?[16]u8 {
 
 fn skipDnsName(packet: []const u8, start: usize) ?usize {
     var idx: usize = start;
+    var wire_len: usize = 0;
     var hops: usize = 0;
     const MAX_DNS_COMPRESSION_HOPS: usize = 128;
     while (idx < packet.len and hops < MAX_DNS_COMPRESSION_HOPS) : (hops += 1) {
         const b = packet[idx];
         if (b == 0) {
+            wire_len += 1;
+            if (wire_len > 255) return null;
             return idx + 1;
         }
         // Reject compression pointers (0xC0) and reserved label bits (0x40/0x80)
         if ((b & 0xC0) != 0) return null;
+        wire_len += 1 + @as(usize, b);
+        if (wire_len > 254) return null;
         if (idx + 1 + b > packet.len) return null;
         idx += 1 + b;
     }

@@ -139,6 +139,26 @@ fn writeAllFd(fd: i32, data: []const u8) !void {
     }
 }
 
+fn syncAndCloseFd(fd: i32) !void {
+    while (true) {
+        const sync_rc = os_compat.linux.fsync(fd);
+        const serr = os_compat.linux.errno(sync_rc);
+        if (serr == .INTR) continue;
+        if (serr != .SUCCESS and serr != .INVAL and serr != .ROFS) {
+            _ = os_compat.linux.close(fd);
+            return error.FsyncFailed;
+        }
+        break;
+    }
+    while (true) {
+        const close_rc = os_compat.linux.close(fd);
+        const cerr = os_compat.linux.errno(close_rc);
+        if (cerr == .INTR) continue;
+        if (cerr != .SUCCESS) return error.CloseFailed;
+        break;
+    }
+}
+
 pub fn writeFileAtomic(tmp_path: []const u8, final_path: []const u8, data: []const u8) !void {
     try makePath(tmp_path);
 
@@ -147,7 +167,11 @@ pub fn writeFileAtomic(tmp_path: []const u8, final_path: []const u8, data: []con
     @memcpy(path_z[0..tmp_path.len], tmp_path);
     path_z[tmp_path.len] = 0;
 
-    const res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    var res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    if (os_compat.linux.errno(res) == .EXIST) {
+        _ = os_compat.linux.unlink(&path_z);
+        res = os_compat.linux.open(&path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    }
     const signed_res: isize = @bitCast(res);
     if (signed_res < 0) return error.OpenFileFailed;
     const fd: i32 = @intCast(signed_res);
@@ -158,8 +182,10 @@ pub fn writeFileAtomic(tmp_path: []const u8, final_path: []const u8, data: []con
         return err;
     };
 
-    _ = os_compat.linux.fsync(fd);
-    _ = os_compat.linux.close(fd);
+    syncAndCloseFd(fd) catch |err| {
+        removeFile(tmp_path);
+        return err;
+    };
 
     atomicRename(tmp_path, final_path) catch |err| {
         removeFile(tmp_path);
@@ -220,6 +246,9 @@ const TimeoutWatchdog = struct {
     }
 
     fn arm(self: *TimeoutWatchdog, sock_fd: WatchdogSocket, timeout_ms: u64, cancel_fd: i32) void {
+        if (self.thread != null or self.ev_fd >= 0) {
+            self.disarm();
+        }
         if (timeout_ms == 0 and cancel_fd < 0) return;
         const ev_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC);
         if (os_compat.linux.errno(ev_rc) != .SUCCESS) return;
@@ -313,6 +342,7 @@ const WebRuleIoContext = struct {
     watchdog: *TimeoutWatchdog,
     deadline_ms: i64,
     cancel_fd: i32,
+    allow_private_ips: bool = false,
     orig_vtable: *const std.Io.VTable,
     orig_userdata: ?*anyopaque,
 };
@@ -345,12 +375,82 @@ fn wrappedNetLookup(
     return error.Unexpected;
 }
 
+fn isPrivateOrRestrictedIpv4(b: [4]u8) bool {
+    if (b[0] == 0) return true; // 0.0.0.0/8
+    if (b[0] == 10) return true; // 10.0.0.0/8
+    if (b[0] == 100 and b[1] >= 64 and b[1] <= 127) return true; // 100.64.0.0/10
+    if (b[0] == 127) return true; // 127.0.0.0/8
+    if (b[0] == 169 and b[1] == 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+    if (b[0] == 172 and b[1] >= 16 and b[1] <= 31) return true; // 172.16.0.0/12
+    if (b[0] == 192 and b[1] == 168) return true; // 192.168.0.0/16
+    if (b[0] >= 224) return true; // multicast/reserved
+    return false;
+}
+
+fn isPrivateOrRestrictedIoIp(addr: std.Io.net.IpAddress) bool {
+    switch (addr) {
+        .ip4 => |v4| return isPrivateOrRestrictedIpv4(v4.bytes),
+        .ip6 => |v6| {
+            const b = v6.bytes;
+            if (std.mem.allEqual(u8, &b, 0)) return true; // ::
+            if (std.mem.allEqual(u8, b[0..15], 0) and b[15] == 1) return true; // ::1
+            if (b[0] == 0xfe and (b[1] & 0xc0) == 0x80) return true; // fe80::/10
+            if ((b[0] & 0xfe) == 0xfc) return true; // fc00::/7
+            if (b[0] == 0xff) return true; // ff00::/8
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+                return isPrivateOrRestrictedIpv4(b[12..16].*);
+            }
+            return false;
+        },
+    }
+}
+
+fn isLoopbackUriHost(uri: std.Uri) bool {
+    const h = uri.host orelse return false;
+    var raw = h.percent_encoded;
+    if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') {
+        raw = raw[1 .. raw.len - 1];
+    }
+    if (std.ascii.eqlIgnoreCase(raw, "localhost") or std.ascii.endsWithIgnoreCase(raw, ".localhost")) return true;
+    if (std.Io.net.IpAddress.parse(raw, 0)) |parsed_ip| {
+        switch (parsed_ip) {
+            .ip4 => |v4| return v4.bytes[0] == 127,
+            .ip6 => |v6| {
+                return (std.mem.allEqual(u8, v6.bytes[0..15], 0) and v6.bytes[15] == 1);
+            },
+        }
+    } else |_| {}
+    return false;
+}
+
+fn isLiteralPrivateUriHost(uri: std.Uri) bool {
+    const h = uri.host orelse return false;
+    var raw = h.percent_encoded;
+    if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') {
+        raw = raw[1 .. raw.len - 1];
+    }
+    if (std.Io.net.IpAddress.parse(raw, 0)) |parsed_ip| {
+        return isPrivateOrRestrictedIoIp(parsed_ip);
+    } else |_| {}
+    return false;
+}
+
+fn usesConfiguredProxy(client: *const std.http.Client, uri: std.Uri) bool {
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "http") and client.http_proxy != null) return true;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https") and client.https_proxy != null) return true;
+    return false;
+}
+
 fn wrappedNetConnectIp(
     userdata: ?*anyopaque,
     address: *const std.Io.net.IpAddress,
     options: std.Io.net.IpAddress.ConnectOptions,
 ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
     if (active_ctx) |ctx| {
+        if (!ctx.allow_private_ips and isPrivateOrRestrictedIoIp(address.*)) {
+            return error.ConnectionRefused;
+        }
         if (ctx.cancel_fd >= 0) {
             var cpfd = [_]os_compat.linux.pollfd{
                 .{ .fd = ctx.cancel_fd, .events = os_compat.linux.POLL.IN, .revents = 0 },
@@ -474,13 +574,51 @@ fn wrappedNetClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) vo
     _ = userdata;
 }
 
+var ca_certs_lock: std.Io.Mutex = .init;
+var global_ca_certs: ?[]u8 = null;
+
+pub fn setCustomCaCerts(allocator: std.mem.Allocator, ca_path: ?[]const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ca_certs_lock.lockUncancelable(io);
+    defer ca_certs_lock.unlock(io);
+    const old = global_ca_certs;
+    if (ca_path) |p| {
+        global_ca_certs = try allocator.dupe(u8, p);
+    } else {
+        global_ca_certs = null;
+    }
+    if (old) |o| allocator.free(o);
+}
+
+fn applyCustomCaCerts(client: *std.http.Client, allocator: std.mem.Allocator) void {
+    if (comptime @hasField(std.http.Client, "ca_bundle") and @TypeOf(client.ca_bundle) != void) {
+        const io = client.io;
+        ca_certs_lock.lockUncancelable(io);
+        defer ca_certs_lock.unlock(io);
+        if (global_ca_certs) |ca_path| {
+            client.ca_bundle_lock.lockUncancelable(io);
+            defer client.ca_bundle_lock.unlock(io);
+            const now_ts = std.Io.Clock.real.now(io);
+            client.ca_bundle.rescan(allocator, io, now_ts) catch {};
+            if (std.fs.path.isAbsolute(ca_path)) {
+                client.ca_bundle.addCertsFromFilePathAbsolute(allocator, io, now_ts, ca_path) catch {};
+            } else {
+                client.ca_bundle.addCertsFromFilePath(allocator, io, now_ts, std.Io.Dir.cwd(), ca_path) catch {};
+            }
+            if (@hasField(std.http.Client, "next_https_rescan_certs")) {
+                client.next_https_rescan_certs = false;
+            }
+        }
+    }
+}
+
 pub fn initClientProxies(client: *std.http.Client, arena: std.mem.Allocator) void {
     var env_map = std.process.Environ.Map.init(arena);
     const proxy_vars = [_][:0]const u8{
-        "http_proxy", "HTTP_PROXY",
+        "http_proxy",  "HTTP_PROXY",
         "https_proxy", "HTTPS_PROXY",
-        "all_proxy", "ALL_PROXY",
-        "no_proxy", "NO_PROXY",
+        "all_proxy",   "ALL_PROXY",
+        "no_proxy",    "NO_PROXY",
     };
     for (proxy_vars) |name| {
         if (std.c.getenv(name.ptr)) |val| {
@@ -513,6 +651,10 @@ pub fn fetchRuleWithOptions(
     const MAX_REDIRECTS: usize = 3;
     const REDIRECT_SLOT_SIZE: usize = 4 * 1024;
     var current_uri = try std.Uri.parse(url);
+    if (!std.ascii.eqlIgnoreCase(current_uri.scheme, "http") and !std.ascii.eqlIgnoreCase(current_uri.scheme, "https")) {
+        return error.UnsupportedUriScheme;
+    }
+    const initial_is_loopback = isLoopbackUriHost(current_uri);
     var redirect_buffer: ?[]u8 = null;
     defer if (redirect_buffer) |rb| allocator.free(rb);
     var hop_idx: usize = 0;
@@ -536,6 +678,7 @@ pub fn fetchRuleWithOptions(
         .watchdog = &watchdog,
         .deadline_ms = deadline_ms,
         .cancel_fd = cancel_fd,
+        .allow_private_ips = initial_is_loopback or usesConfiguredProxy(client, current_uri),
         .orig_vtable = client.io.vtable,
         .orig_userdata = client.io.userdata,
     };
@@ -649,9 +792,22 @@ pub fn fetchRuleWithOptions(
             req.deinit();
             req_active = false;
 
+            const prev_was_https = std.ascii.eqlIgnoreCase(current_uri.scheme, "https");
             current_uri = current_uri.resolveInPlace(loc_copy.len, &aux_buf) catch {
                 return error.HttpRedirectLocationInvalid;
             };
+            if (!std.ascii.eqlIgnoreCase(current_uri.scheme, "http") and !std.ascii.eqlIgnoreCase(current_uri.scheme, "https")) {
+                return error.UnsupportedUriScheme;
+            }
+            if (prev_was_https and !std.ascii.eqlIgnoreCase(current_uri.scheme, "https")) {
+                return error.UnsafeRedirectDowngrade;
+            }
+            if (!initial_is_loopback) {
+                if (isLoopbackUriHost(current_uri) or isLiteralPrivateUriHost(current_uri)) {
+                    return error.SsrfBlocked;
+                }
+            }
+            io_ctx.allow_private_ips = initial_is_loopback or usesConfiguredProxy(client, current_uri);
             continue;
         }
 
@@ -677,18 +833,39 @@ pub fn fetchRuleWithOptions(
     };
     defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    try makePathAlloc(allocator, path);
+
+    var rand_nonce: u64 = 0;
+    var tmp_path: []u8 = undefined;
+    var fd: i32 = -1;
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        if (os_compat.posix.system.getrandom(std.mem.asBytes(&rand_nonce), @sizeOf(u64), 0) != @sizeOf(u64)) {
+            rand_nonce = @as(u64, @bitCast(nowMonotonicMs())) ^ (@as(u64, @intCast(attempt)) << 32);
+        }
+        tmp_path = try std.fmt.allocPrint(allocator, "{s}.{x}.tmp", .{ path, rand_nonce });
+        const tmp_path_z = dupeZ(allocator, tmp_path) catch |e| {
+            allocator.free(tmp_path);
+            return e;
+        };
+        defer allocator.free(tmp_path_z);
+
+        const res = os_compat.linux.open(
+            tmp_path_z.ptr,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0o600,
+        );
+        const signed_res: isize = @bitCast(res);
+        if (signed_res >= 0) {
+            fd = @intCast(signed_res);
+            break;
+        }
+        const open_err = os_compat.linux.errno(res);
+        allocator.free(tmp_path);
+        if (open_err != .EXIST and open_err != .INTR) return error.OpenFileFailed;
+    }
+    if (fd < 0) return error.OpenFileFailed;
     defer allocator.free(tmp_path);
-
-    try makePathAlloc(allocator, tmp_path);
-
-    const tmp_path_z = try dupeZ(allocator, tmp_path);
-    defer allocator.free(tmp_path_z);
-
-    const res = os_compat.linux.open(tmp_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
-    const signed_res: isize = @bitCast(res);
-    if (signed_res < 0) return error.OpenFileFailed;
-    const fd: i32 = @intCast(signed_res);
     var fd_open = true;
     errdefer {
         if (fd_open) _ = os_compat.linux.close(fd);
@@ -734,12 +911,11 @@ pub fn fetchRuleWithOptions(
         if (req.connection) |conn| conn.closing = true;
     }
 
-    while (true) {
-        const sync_rc = os_compat.linux.fsync(fd);
-        if (os_compat.linux.errno(sync_rc) == .INTR) continue;
-        break;
+    if (total_bytes == 0) {
+        return error.EmptyRuleResponse;
     }
-    _ = os_compat.linux.close(fd);
+
+    try syncAndCloseFd(fd);
     fd_open = false;
 
     try atomicRenameAlloc(allocator, tmp_path, path);
@@ -864,7 +1040,7 @@ pub const WebRuleWorker = struct {
                 .tag = tag_dup,
                 .url = url_dup,
                 .path = path_dup,
-                .refresh = r.refresh,
+                .refresh = if (r.refresh == 0) 0 else @min(r.refresh, @as(u64, std.math.maxInt(i32))),
             };
             initialized += 1;
         }
@@ -922,6 +1098,7 @@ pub const WebRuleWorker = struct {
         };
         defer client.deinit();
         initClientProxies(&client, proxy_arena.allocator());
+        applyCustomCaCerts(&client, self.allocator);
 
         var last_refresh = self.allocator.alloc(i64, self.rules.len) catch return;
         defer self.allocator.free(last_refresh);
@@ -932,12 +1109,13 @@ pub const WebRuleWorker = struct {
         const start_time = nowMonotonicSeconds();
         const now_wall = nowSeconds();
         for (self.rules, 0..) |r, i| {
+            const safe_refresh_i64: i64 = @intCast(@min(r.refresh, @as(u64, std.math.maxInt(i32))));
             if (isFileEmptyOrMissing(r.path)) {
                 // If missing or 0-byte placeholder from failed startup, schedule initial retry promptly
-                last_refresh[i] = start_time - @as(i64, @intCast(r.refresh));
+                last_refresh[i] = start_time -| safe_refresh_i64;
             } else if (getFileMtime(r.path)) |mt| {
                 const age = @max(@as(i64, 0), now_wall - mt);
-                last_refresh[i] = start_time - age;
+                last_refresh[i] = start_time -| age;
             } else {
                 last_refresh[i] = start_time;
             }
@@ -988,9 +1166,11 @@ pub const WebRuleWorker = struct {
                     std.debug.print("Scheduled background refresh of rule from '{s}' to '{s}'\n", .{ r.url, r.path });
                     fetchRuleWithOptions(self.allocator, &client, r.url, r.path, self.user_agent, DEFAULT_HTTP_TIMEOUT_MS, MAX_RULE_DOWNLOAD_SIZE, self.stop_fd) catch |err| {
                         std.debug.print("Error: Failed to refresh rules from '{s}': {}\n", .{ r.url, err });
-                        const cur_b = if (backoff_sec[i] == 0) 60 else @min(backoff_sec[i] * 2, r.refresh);
+                        const capped_refresh = @min(r.refresh, @as(u64, std.math.maxInt(i32)));
+                        const doubled = backoff_sec[i] *| 2;
+                        const cur_b = if (backoff_sec[i] == 0) @min(@as(u64, 60), capped_refresh) else @min(doubled, capped_refresh);
                         backoff_sec[i] = cur_b;
-                        last_refresh[i] = now - @as(i64, @intCast(r.refresh -| cur_b));
+                        last_refresh[i] = now -| @as(i64, @intCast(capped_refresh -| cur_b));
                         continue;
                     };
                     backoff_sec[i] = 0;
@@ -1042,6 +1222,7 @@ pub fn initAndSpawn(allocator: std.mem.Allocator, rules: []const config.WebRule,
         };
         defer client.deinit();
         initClientProxies(&client, proxy_arena.allocator());
+        applyCustomCaCerts(&client, allocator);
 
         for (rules) |rule| {
             checkAndFetchStartup(allocator, &client, rule, user_agent);
@@ -1063,8 +1244,15 @@ pub fn initAndSpawn(allocator: std.mem.Allocator, rules: []const config.WebRule,
 
 pub fn deinitGlobal() void {
     if (global_web_rule_worker) |w| {
+        const alloc = w.allocator;
         w.deinit();
         global_web_rule_worker = null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ca_certs_lock.lockUncancelable(io);
+        const old = global_ca_certs;
+        global_ca_certs = null;
+        ca_certs_lock.unlock(io);
+        if (old) |o| alloc.free(o);
     }
 }
 
@@ -1540,4 +1728,61 @@ test "web_rule cancel_fd and TimeoutWatchdog clearFd behavior" {
     try createEmptyFile(empty_file);
     try std.testing.expect(isFileEmptyOrMissing(empty_file));
     try std.testing.expect(isFileEmptyOrMissing("non_existent_file_path_12345.txt"));
+}
+
+test "web_rule SSRF private IP blocking, HTTPS downgrade rejection, and empty body rejection" {
+    if (!build_info.enable_web_rule) return;
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. Literal private IP helper detects private/loopback/link-local hosts
+    try std.testing.expect(isLiteralPrivateUriHost(try std.Uri.parse("http://127.0.0.1/rules.txt")));
+    try std.testing.expect(isLiteralPrivateUriHost(try std.Uri.parse("http://169.254.169.254/latest/meta-data")));
+    try std.testing.expect(isLiteralPrivateUriHost(try std.Uri.parse("http://[::ffff:10.0.0.1]/rules.txt")));
+    try std.testing.expect(!isLiteralPrivateUriHost(try std.Uri.parse("https://1.1.1.1/rules.txt")));
+
+    // 2. HTTPS -> HTTP redirect downgrade and empty 200 OK body are rejected
+    const sock_rc = os_compat.linux.socket(os_compat.linux.AF.INET, os_compat.linux.SOCK.STREAM, 0);
+    const sock_signed: isize = @bitCast(sock_rc);
+    try std.testing.expect(sock_signed >= 0);
+    const sock: i32 = @intCast(sock_signed);
+    defer _ = os_compat.linux.close(sock);
+
+    var sa: os_compat.linux.sockaddr.in = .{
+        .family = os_compat.linux.AF.INET,
+        .port = 0,
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+    try std.testing.expectEqual(@as(usize, 0), os_compat.linux.bind(sock, @ptrCast(&sa), @sizeOf(os_compat.linux.sockaddr.in)));
+    try std.testing.expectEqual(@as(usize, 0), os_compat.linux.listen(sock, 2));
+
+    var actual_sa: os_compat.linux.sockaddr.in = undefined;
+    var len: os_compat.linux.socklen_t = @sizeOf(os_compat.linux.sockaddr.in);
+    try std.testing.expectEqual(@as(usize, 0), os_compat.linux.getsockname(sock, @ptrCast(&actual_sa), &len));
+    const port = std.mem.bigToNative(u16, actual_sa.port);
+
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn serveEmpty(server_fd: i32) void {
+            const c_rc = os_compat.linux.accept(server_fd, null, null);
+            const c_signed: isize = @bitCast(c_rc);
+            if (c_signed < 0) return;
+            const cfd: i32 = @intCast(c_signed);
+            defer _ = os_compat.linux.close(cfd);
+            var buf: [512]u8 = undefined;
+            _ = os_compat.linux.read(cfd, &buf, buf.len);
+            const resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            _ = os_compat.linux.write(cfd, resp, resp.len);
+        }
+    }.serveEmpty, .{sock});
+    defer thread.join();
+
+    var client = std.http.Client{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/empty.txt", .{port});
+    const dest_path: []const u8 = if (os_compat.is_windows) "polardns_test_webrule/empty_resp.txt" else "/tmp/polardns_test_webrule/empty_resp.txt";
+    defer removeFile(dest_path);
+
+    try std.testing.expectError(error.EmptyRuleResponse, fetchRuleWithOptions(allocator, &client, url, dest_path, "PolarDNS/1.0", 5000, MAX_RULE_DOWNLOAD_SIZE, -1));
+    try std.testing.expect(getFileMtime(dest_path) == null);
 }

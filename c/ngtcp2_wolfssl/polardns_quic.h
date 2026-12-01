@@ -198,6 +198,25 @@ void polardns_quic_server_set_max_conns(
     size_t max_conns
 );
 
+void polardns_quic_server_set_limits(
+    polardns_quic_server_t *server,
+    uint64_t max_conn_window,
+    uint64_t max_stream_window,
+    uint64_t max_streams_bidi,
+    uint64_t max_header_list_size
+);
+
+void polardns_quic_server_set_doh_path(
+    polardns_quic_server_t *server,
+    const char *doh_path
+);
+
+int polardns_quic_server_reset_stream(
+    polardns_quic_server_t *server,
+    uint64_t conn_id,
+    int64_t stream_id
+);
+
 #ifdef __cplusplus
 }
 #endif

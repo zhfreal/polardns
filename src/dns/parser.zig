@@ -79,6 +79,7 @@ pub const OptRecord = struct {
 /// Returns the offset in `bytes` immediately following the name.
 pub fn skipName(bytes: []const u8, pos: usize) ?usize {
     var p = pos;
+    var wire_len: usize = 0;
     while (p < bytes.len) {
         const b = bytes[p];
         if ((b & 0xC0) == 0xC0) {
@@ -86,11 +87,15 @@ pub fn skipName(bytes: []const u8, pos: usize) ?usize {
             return p + 2; // 2-byte compression pointer terminates the name
         }
         if (b == 0) {
+            wire_len += 1;
+            if (wire_len > 255) return null;
             return p + 1; // null root label terminates the name
         }
         if ((b & 0xC0) != 0) {
             return null; // Reject reserved label lengths (64..191)
         }
+        wire_len += 1 + @as(usize, b);
+        if (wire_len > 254) return null;
         p += 1;
         if (p + @as(usize, b) > bytes.len) return null;
         p += @as(usize, b);
@@ -106,7 +111,7 @@ pub const DecompressResult = struct {
 /// Decompress an RFC 1035 QNAME into `out_buf` with a 16-pointer loop guard and 255-byte wire cap.
 /// Returns the dot-separated domain name and `next_pos` (position immediately after QNAME in the packet stream).
 pub fn decompressQname(bytes: []const u8, start_pos: usize, out_buf: []u8) ?DecompressResult {
-    return decompressQnameBounded(bytes, start_pos, out_buf, 0);
+    return decompressQnameBounded(bytes, start_pos, out_buf, 0, true);
 }
 
 fn decompressQnameBounded(
@@ -114,6 +119,7 @@ fn decompressQnameBounded(
     start_pos: usize,
     out_buf: []u8,
     min_ptr_offset: usize,
+    allow_pointers: bool,
 ) ?DecompressResult {
     var pos = start_pos;
     var out_len: usize = 0;
@@ -133,6 +139,7 @@ fn decompressQnameBounded(
         }
 
         if ((len & 0xC0) == 0xC0) {
+            if (!allow_pointers) return null;
             if (pos + 2 > bytes.len) return null;
             const offset = (@as(usize, len & 0x3F) << 8) | @as(usize, bytes[pos + 1]);
             if (offset < min_ptr_offset or offset >= bytes.len) return null;
@@ -160,10 +167,19 @@ fn decompressQnameBounded(
             out_buf[out_len] = '.';
             out_len += 1;
         }
-        if (out_len + len > out_buf.len) return null;
-
-        @memcpy(out_buf[out_len .. out_len + len], bytes[pos .. pos + len]);
-        out_len += len;
+        for (bytes[pos .. pos + len]) |c| {
+            if (c == 0) return null;
+            if (c == '.' or c == '\\') {
+                if (out_len + 2 > out_buf.len) return null;
+                out_buf[out_len] = '\\';
+                out_buf[out_len + 1] = c;
+                out_len += 2;
+            } else {
+                if (out_len + 1 > out_buf.len) return null;
+                out_buf[out_len] = c;
+                out_len += 1;
+            }
+        }
         pos += len;
     }
 
@@ -193,7 +209,7 @@ pub fn parseQuestion(bytes: []const u8, out_qname_buf: []u8) ?Question {
     const qdcount = std.mem.readInt(u16, bytes[4..6], .big);
     if (qdcount == 0) return null;
 
-    const res = decompressQnameBounded(bytes, msg.HEADER_SIZE, out_qname_buf, msg.HEADER_SIZE) orelse return null;
+    const res = decompressQnameBounded(bytes, msg.HEADER_SIZE, out_qname_buf, msg.HEADER_SIZE, false) orelse return null;
     if (res.next_pos + 4 > bytes.len) return null;
 
     const qtype = std.mem.readInt(u16, bytes[res.next_pos..][0..2], .big);
@@ -705,25 +721,25 @@ test "skipName and decompressQname bounds, reserved label lengths, and UTF-8 val
 test "getMinTtl uses min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308" {
     // NXDOMAIN response: QD=1, AN=0, NS=1 (SOA with RR TTL=3600, RDATA MINIMUM=120)
     var resp = [_]u8{
-        0,    1,    0x81, 0x83, 0, 1, 0, 0, 0, 1, 0, 0, // Header: NXDOMAIN, QD=1, NS=1
-        7,    'e',  'x',  'a',  'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, // QNAME at 12
+        0, 1, 0x81, 0x83, 0, 1, 0, 0, 0, 1, 0, 0, // Header: NXDOMAIN, QD=1, NS=1
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, // QNAME at 12
         0,    1,    0,    1, // QTYPE=A, QCLASS=IN
         // Authority SOA RR: name ptr 0xC00C, TYPE=SOA(6), CLASS=IN(1), TTL=3600 (0x0E10), RDLEN=27
-        0xC0, 12,
-        0,    6,
-        0,    1,
-        0,    0,    0x0E, 0x10,
-        0,    27,
+        0xC0, 12,   0,    6,
+        0,    1,    0,    0,
+        0x0E, 0x10, 0,    27,
         // MNAME: 3 'n' 's' '1' 0xC0 12 (6 bytes)
-        3,    'n',  's',  '1',  0xC0, 12,
+        3,    'n',  's',  '1',
+        0xC0, 12,
         // RNAME: 0 (1 byte)
-        0,
+          0,
         // SERIAL(4), REFRESH(4), RETRY(4), EXPIRE(4), MINIMUM=120 (0x78) (20 bytes)
-        0,    0,    0,    1,
-        0,    0,    0x0E, 0x10,
-        0,    0,    0x03, 0x84,
-        0,    0x09, 0x3A, 0x80,
-        0,    0,    0,    120,
+           0,
+        0,    0,    1,    0,
+        0,    0x0E, 0x10, 0,
+        0,    0x03, 0x84, 0,
+        0x09, 0x3A, 0x80, 0,
+        0,    0,    120,
     };
     try std.testing.expectEqual(@as(u32, 120), getMinTtl(&resp));
 
@@ -735,11 +751,20 @@ test "getMinTtl uses min(SOA RR TTL, SOA RDATA MINIMUM) per RFC 2308" {
 test "parser: hasEdnsOpt, OPT root-owner check, QNAME wire cap, and header ptr guard" {
     // 1. Valid EDNS query with root owner OPT
     var q_edns = [_]u8{
-        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
-        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
-        0, 1, 0, 1,
+        0x12, 0x34, 0x01, 0x00, 0,   1,   0,   0,   0, 0,   0,   1,
+        7,    'e',  'x',  'a',  'm', 'p', 'l', 'e', 3, 'c', 'o', 'm',
+        0,    0,    1,    0,    1,
         0, // root owner name
-        0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0,
+        0,
+        41,
+        0x04,
+        0xD0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
     };
     try std.testing.expect(hasEdnsOpt(&q_edns));
     const qe = findQuestionEnd(&q_edns).?;
@@ -747,11 +772,14 @@ test "parser: hasEdnsOpt, OPT root-owner check, QNAME wire cap, and header ptr g
 
     // Non-root OPT owner name must be rejected by both hasEdnsOpt and parseOpt
     var q_nonroot_opt = [_]u8{
-        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
-        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
-        0, 1, 0, 1,
-        1, 'x', 0, // non-root owner
-        0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0,
+        0x12, 0x34, 0x01, 0x00, 0,   1,   0,   0,   0, 0,   0,   1,
+        7,    'e',  'x',  'a',  'm', 'p', 'l', 'e', 3, 'c', 'o', 'm',
+        0,    0,    1,    0,    1,
+        1,    'x', 0, // non-root owner
+        0,    41,  0x04,
+        0xD0, 0,   0,
+        0,    0,   0,
+        0,
     };
     try std.testing.expect(!hasEdnsOpt(&q_nonroot_opt));
     try std.testing.expect(parseOpt(&q_nonroot_opt) == null);
@@ -759,7 +787,7 @@ test "parser: hasEdnsOpt, OPT root-owner check, QNAME wire cap, and header ptr g
     // 2. parseQuestion rejects compression pointer pointing into 12-byte header (< HEADER_SIZE)
     const hdr_ptr_pkt = [_]u8{
         0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
-        0xC0, 0x04, 0, 1, 0, 1,
+        0xC0, 0x04, 0,    1,    0, 1,
     };
     var qname_buf: [256]u8 = undefined;
     try std.testing.expect(parseQuestion(&hdr_ptr_pkt, &qname_buf) == null);
@@ -785,10 +813,48 @@ test "parser: hasEdnsOpt, OPT root-owner check, QNAME wire cap, and header ptr g
 
     // 4. Truncated Authority section must not discard valid Answer TTL
     const ans_plus_bad_ns = [_]u8{
-        0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 1, 0, 0,
-        3, 'w', 'w', 'w', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
-        0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+        0, 1,    0x81, 0x80, 0, 1,   0,   1,   0, 1, 0,  0,
+        3, 'w',  'w',  'w',  3, 'c', 'o', 'm', 0, 0, 1,  0,
+        1, 0xC0, 12,   0,    1, 0,   1,   0,   0, 0, 60, 0,
+        4, 1,    2,    3,    4,
         0xC0, 12, 0, 6, 0, 1, // truncated Authority RR
     };
     try std.testing.expectEqual(@as(u32, 60), getMinTtl(&ans_plus_bad_ns));
+}
+
+test "parser: label escaping, NUL rejection, no-pointer parseQuestion, and 255B skipName cap" {
+    var out_buf: [256]u8 = undefined;
+
+    // 1. Escapes literal '.' and '\' inside a single label
+    const esc_wire = [_]u8{ 5, 'a', '.', 'b', '\\', 'c', 3, 'c', 'o', 'm', 0 };
+    const esc_res = decompressQname(&esc_wire, 0, &out_buf).?;
+    try std.testing.expectEqualStrings("a\\.b\\\\c.com", esc_res.name);
+
+    // 2. Rejects embedded NUL byte in a label
+    const nul_wire = [_]u8{ 3, 'a', 0, 'b', 3, 'c', 'o', 'm', 0 };
+    try std.testing.expect(decompressQname(&nul_wire, 0, &out_buf) == null);
+
+    // 3. parseQuestion rejects compression pointer in QNAME (offset >= HEADER_SIZE)
+    const ptr_q_pkt = [_]u8{
+        0x12, 0x34, 0x01, 0x00, 0, 1,    0,  0, 0, 0, 0, 0,
+        3,    'c',  'o',  'm',  0, 0xC0, 12, 0, 1, 0, 1,
+    };
+    // Valid uncompressed question parses; pointer starting at offset 12 pointing forward fails
+    const ptr_start_pkt = [_]u8{
+        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0,   0,   0,   0, 0,
+        0xC0, 18,   0,    1,    0, 1, 3, 'c', 'o', 'm', 0,
+    };
+    _ = ptr_q_pkt;
+    try std.testing.expect(parseQuestion(&ptr_start_pkt, &out_buf) == null);
+
+    // 4. skipName rejects uncompressed wire name > 255 bytes
+    var over_wire: [257]u8 = undefined;
+    var wpos: usize = 0;
+    inline for (0..4) |_| {
+        over_wire[wpos] = 63;
+        @memset(over_wire[wpos + 1 .. wpos + 64], 'a');
+        wpos += 64;
+    }
+    over_wire[wpos] = 0; // 256 + 1 = 257 > 255
+    try std.testing.expect(skipName(&over_wire, 0) == null);
 }

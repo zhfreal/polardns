@@ -19,14 +19,16 @@ const SPIN_LIMIT: usize = 64;
 const MAX_RTT_ENTRIES: usize = 4096;
 
 const RttEntry = struct {
-    state: std.atomic.Value(u64), // bits 0..31: rtt_ms (u32), bit 32: penalized
+    state: std.atomic.Value(u64), // bits 0..31: rtt_ms (u32), bit 32: penalized, bits 33..63: update seq (u31)
 
-    inline fn init(rtt_ms: u32, penalized: bool) RttEntry {
-        return .{ .state = .init(pack(rtt_ms, penalized)) };
+    inline fn init(rtt_ms: u32, penalized: bool, seq: u31) RttEntry {
+        return .{ .state = .init(pack(rtt_ms, penalized, seq)) };
     }
 
-    inline fn pack(rtt_ms: u32, penalized: bool) u64 {
-        return @as(u64, rtt_ms) | (if (penalized) (@as(u64, 1) << 32) else 0);
+    inline fn pack(rtt_ms: u32, penalized: bool, seq: u31) u64 {
+        return @as(u64, rtt_ms) |
+            (if (penalized) (@as(u64, 1) << 32) else 0) |
+            (@as(u64, seq) << 33);
     }
 
     inline fn unpackRtt(val: u64) u32 {
@@ -34,7 +36,11 @@ const RttEntry = struct {
     }
 
     inline fn unpackPenalized(val: u64) bool {
-        return (val >> 32) != 0;
+        return ((val >> 32) & 1) != 0;
+    }
+
+    inline fn unpackSeq(val: u64) u31 {
+        return @truncate(val >> 33);
     }
 
     inline fn getRtt(self: *const RttEntry) u32 {
@@ -55,6 +61,7 @@ pub const RttTracker = struct {
     allocator: std.mem.Allocator,
     rtts: std.StringHashMapUnmanaged(RttEntry),
     rwlock: std.atomic.Value(u32), // bit 31: write locked, bit 30: writer pending, bits 0..29: reader count
+    seq: std.atomic.Value(u32) = .init(1),
     alpha: f64 = DEFAULT_ALPHA,
     failure_penalty_ms: u32 = FAILURE_PENALTY_MS,
 
@@ -151,7 +158,11 @@ pub const RttTracker = struct {
         }
     }
 
-    fn updateSuccessEntry(entry_ptr: *RttEntry, alpha: f64, failure_penalty_ms: u32, measured_rtt_ms: u32) void {
+    inline fn nextSeq(self: *RttTracker) u31 {
+        return @truncate(self.seq.fetchAdd(1, .monotonic));
+    }
+
+    fn updateSuccessEntry(entry_ptr: *RttEntry, alpha: f64, failure_penalty_ms: u32, measured_rtt_ms: u32, seq: u31) void {
         var curr_state = entry_ptr.state.load(.acquire);
         while (true) {
             var base_rtt = RttEntry.unpackRtt(curr_state);
@@ -166,7 +177,7 @@ pub const RttTracker = struct {
             const new_rtt = clampRoundToU32(old * (1.0 - alpha) + curr * alpha);
             const clear_thresh = @max(measured_rtt_ms +| (measured_rtt_ms / 2), DEFAULT_UNMEASURED_RTT_MS *| 2);
             const new_penalized = if (was_penalized and new_rtt <= clear_thresh) false else was_penalized;
-            const next_state = RttEntry.pack(new_rtt, new_penalized);
+            const next_state = RttEntry.pack(new_rtt, new_penalized, seq);
             if (entry_ptr.state.cmpxchgWeak(curr_state, next_state, .acq_rel, .acquire)) |actual| {
                 curr_state = actual;
                 continue;
@@ -175,12 +186,12 @@ pub const RttTracker = struct {
         }
     }
 
-    fn updateFailureEntry(entry_ptr: *RttEntry, failure_penalty_ms: u32) void {
+    fn updateFailureEntry(entry_ptr: *RttEntry, failure_penalty_ms: u32, seq: u31) void {
         var curr_state = entry_ptr.state.load(.acquire);
         while (true) {
             const base_rtt = RttEntry.unpackRtt(curr_state);
             const sum = base_rtt +| failure_penalty_ms;
-            const next_state = RttEntry.pack(@min(sum, MAX_RTT_PENALTY_MS), true);
+            const next_state = RttEntry.pack(@min(sum, MAX_RTT_PENALTY_MS), true, seq);
             if (entry_ptr.state.cmpxchgWeak(curr_state, next_state, .acq_rel, .acquire)) |actual| {
                 curr_state = actual;
                 continue;
@@ -190,10 +201,20 @@ pub const RttTracker = struct {
     }
 
     fn evictOneLocked(self: *RttTracker) void {
+        const now_seq: u31 = @truncate(self.seq.load(.monotonic));
+        var best_key_ptr: ?*[]const u8 = null;
+        var max_age: u31 = 0;
         var it = self.rtts.iterator();
-        if (it.next()) |victim| {
-            const key = victim.key_ptr.*;
-            self.rtts.removeByPtr(victim.key_ptr);
+        while (it.next()) |entry| {
+            const age = now_seq -% RttEntry.unpackSeq(entry.value_ptr.state.load(.monotonic));
+            if (best_key_ptr == null or age >= max_age) {
+                max_age = age;
+                best_key_ptr = entry.key_ptr;
+            }
+        }
+        if (best_key_ptr) |kp| {
+            const key = kp.*;
+            self.rtts.removeByPtr(kp);
             self.allocator.free(key);
         }
     }
@@ -201,11 +222,12 @@ pub const RttTracker = struct {
     /// Record a successful resolution with measured latency in milliseconds.
     /// Updates RTT via Exponentially Weighted Moving Average using self.alpha.
     pub fn recordSuccess(self: *RttTracker, upstream: []const u8, measured_rtt_ms: u32) !void {
+        const s = self.nextSeq();
         {
             self.lockRead();
             defer self.unlockRead();
             if (self.rtts.getPtr(upstream)) |entry_ptr| {
-                updateSuccessEntry(entry_ptr, self.alpha, self.failure_penalty_ms, measured_rtt_ms);
+                updateSuccessEntry(entry_ptr, self.alpha, self.failure_penalty_ms, measured_rtt_ms, s);
                 return;
             }
         }
@@ -214,7 +236,7 @@ pub const RttTracker = struct {
         defer self.unlockWrite();
 
         if (self.rtts.getPtr(upstream)) |entry_ptr| {
-            updateSuccessEntry(entry_ptr, self.alpha, self.failure_penalty_ms, measured_rtt_ms);
+            updateSuccessEntry(entry_ptr, self.alpha, self.failure_penalty_ms, measured_rtt_ms, s);
             return;
         }
 
@@ -229,16 +251,17 @@ pub const RttTracker = struct {
             @as(f64, @floatFromInt(DEFAULT_UNMEASURED_RTT_MS)) * (1.0 - self.alpha) +
                 @as(f64, @floatFromInt(measured_rtt_ms)) * self.alpha,
         );
-        try self.rtts.put(self.allocator, key_copy, RttEntry.init(initial, false));
+        try self.rtts.put(self.allocator, key_copy, RttEntry.init(initial, false, s));
     }
 
     /// Record a resolution failure. Adds failure penalty (+self.failure_penalty_ms up to 5000ms max).
     pub fn recordFailure(self: *RttTracker, upstream: []const u8) !void {
+        const s = self.nextSeq();
         {
             self.lockRead();
             defer self.unlockRead();
             if (self.rtts.getPtr(upstream)) |entry_ptr| {
-                updateFailureEntry(entry_ptr, self.failure_penalty_ms);
+                updateFailureEntry(entry_ptr, self.failure_penalty_ms, s);
                 return;
             }
         }
@@ -247,7 +270,7 @@ pub const RttTracker = struct {
         defer self.unlockWrite();
 
         if (self.rtts.getPtr(upstream)) |entry_ptr| {
-            updateFailureEntry(entry_ptr, self.failure_penalty_ms);
+            updateFailureEntry(entry_ptr, self.failure_penalty_ms, s);
             return;
         }
 
@@ -259,7 +282,7 @@ pub const RttTracker = struct {
         errdefer self.allocator.free(key_copy);
 
         const initial = DEFAULT_UNMEASURED_RTT_MS +| self.failure_penalty_ms;
-        try self.rtts.put(self.allocator, key_copy, RttEntry.init(@min(initial, MAX_RTT_PENALTY_MS), true));
+        try self.rtts.put(self.allocator, key_copy, RttEntry.init(@min(initial, MAX_RTT_PENALTY_MS), true, s));
     }
 
     fn sortByRttImpl(

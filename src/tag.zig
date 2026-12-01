@@ -207,6 +207,9 @@ pub const Tag = union(enum) {
     /// If already registered or matches a static alias, the same Tag is returned.
     /// Returns error.OutOfTags if tag space (2..251) is full, or error.NameTooLong if > 64 chars.
     pub fn register(s: []const u8) !Tag {
+        if (s.len == 0) {
+            return error.InvalidTagName;
+        }
         if (fromName(s)) |t| {
             return t;
         }
@@ -351,4 +354,8 @@ test "tag case-insensitive helpers" {
     try std.testing.expect(netflix.eqlNameIgnoreCase("NETFLIX"));
     try std.testing.expect(Tag.Direct.eqlNameIgnoreCase("CHN"));
     try std.testing.expect(!Tag.Direct.eqlNameIgnoreCase("netflix"));
+}
+
+test "tag rejects empty tag registration" {
+    try std.testing.expectError(error.InvalidTagName, Tag.register(""));
 }

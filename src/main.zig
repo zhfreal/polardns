@@ -51,7 +51,23 @@ const SocketKey = listener_manager.SocketKey;
 // Atomic signals state
 var global_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true);
 var global_hup_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-var global_app_ptr: ?*PolarApp = null;
+var global_wake_fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
+
+fn wakeFromSignal() void {
+    const fd = global_wake_fd.load(.acquire);
+    if (fd >= 0) {
+        const one: u64 = 1;
+        _ = os_compat.posix.system.write(fd, std.mem.asBytes(&one).ptr, 8);
+    }
+}
+
+fn sanitizeLogName(raw: []const u8, out: *[256]u8) []const u8 {
+    const n = @min(raw.len, out.len);
+    for (raw[0..n], 0..) |c, i| {
+        out[i] = if (c < 0x20 or c == 0x7F) '?' else c;
+    }
+    return out[0..n];
+}
 
 const ShutdownState = enum(u8) { running, stopping, stopped };
 
@@ -209,9 +225,7 @@ fn posixSignalHandler(sig: std.posix.SIG) callconv(.c) void {
     } else if (sig == .HUP) {
         global_hup_received.store(true, .release);
     }
-    if (global_app_ptr) |app| {
-        app.wakeMainLoop();
-    }
+    wakeFromSignal();
 }
 
 const WinCtrl = struct {
@@ -221,18 +235,14 @@ const WinCtrl = struct {
 fn winConsoleCtrlHandler(ctrl_type: u32) callconv(.winapi) c_int {
     _ = ctrl_type;
     global_running.store(false, .release);
-    if (global_app_ptr) |app| {
-        app.wakeMainLoop();
-    }
+    wakeFromSignal();
     return 1;
 }
 
 fn winSignalHandler(sig: c_int) callconv(.c) void {
     if (sig == 2 or sig == 15) {
         global_running.store(false, .release);
-        if (global_app_ptr) |app| {
-            app.wakeMainLoop();
-        }
+        wakeFromSignal();
     }
 }
 
@@ -446,6 +456,8 @@ pub const PolarApp = struct {
     probe_running: std.atomic.Value(bool) = .init(false),
     prune_running: std.atomic.Value(bool) = .init(false),
     log_rotate_running: std.atomic.Value(bool) = .init(false),
+    last_drop_warn_ms: std.atomic.Value(i64) = .init(-5000),
+    last_backoff_sweep_ms: i64 = 0,
     wake_event_fd: i32 = -1,
 
     pub fn wakeMainLoop(self: *PolarApp) void {
@@ -624,11 +636,22 @@ pub const PolarApp = struct {
                             defer if (fd != os_compat.posix.STDERR_FILENO) {
                                 _ = os_compat.posix.system.close(fd);
                             };
-                            const orig_stderr = os_compat.posix.system.dup(os_compat.posix.STDERR_FILENO);
+                            const F_DUPFD_CLOEXEC: i32 = if (@hasDecl(os_compat.posix.F, "DUPFD_CLOEXEC")) @intCast(os_compat.posix.F.DUPFD_CLOEXEC) else 1030;
+                            const orig_stderr = if (comptime !os_compat.is_windows)
+                                os_compat.posix.system.fcntl(os_compat.posix.STDERR_FILENO, F_DUPFD_CLOEXEC, @as(usize, 0))
+                            else
+                                os_compat.posix.system.dup(os_compat.posix.STDERR_FILENO);
                             const saved_orig: ?os_compat.posix.system.fd_t = if (os_compat.posix.errno(orig_stderr) == .SUCCESS)
                                 @intCast(orig_stderr)
-                            else
-                                null;
+                            else if (comptime !os_compat.is_windows) blk_dup: {
+                                const fb = os_compat.posix.system.dup(os_compat.posix.STDERR_FILENO);
+                                if (os_compat.posix.errno(fb) == .SUCCESS) {
+                                    const s: os_compat.posix.system.fd_t = @intCast(fb);
+                                    _ = os_compat.posix.system.fcntl(s, os_compat.posix.F.SETFD, @as(usize, 1));
+                                    break :blk_dup s;
+                                }
+                                break :blk_dup null;
+                            } else null;
                             const rc = os_compat.dup2(fd, os_compat.posix.STDERR_FILENO);
                             if (os_compat.posix.errno(rc) == .SUCCESS) {
                                 self.saved_stderr_fd = saved_orig;
@@ -727,6 +750,7 @@ pub const PolarApp = struct {
                 }
             };
         }
+        h.freeze();
         self.hosts_inst = h;
 
         // 3. Match logger & RuleEngine initialization
@@ -1229,16 +1253,6 @@ pub const PolarApp = struct {
 
         // 5. IPSet / NFTables initialization
         if (build_info.enable_ipset) {
-            if (@hasDecl(ipset, "initWorker")) {
-                ipset.initWorker() catch |err| {
-                    if (self.shouldLog(.warn)) {
-                        std.debug.print("Warning: Failed to init ipset worker: {}\n", .{err});
-                    }
-                };
-            } else if (@hasDecl(ipset, "ensureWorkerStarted")) {
-                ipset.ensureWorkerStarted();
-            }
-
             if (options.no_ipset_blacklist) {
                 ipset.disableBlacklist();
             }
@@ -1512,6 +1526,74 @@ pub const PolarApp = struct {
                 }
             }
             self.has_ipset_targets = any_sets;
+            if (any_sets) {
+                if (@hasDecl(ipset, "initWorker")) {
+                    ipset.initWorker() catch |err| {
+                        if (self.shouldLog(.warn)) {
+                            std.debug.print("Warning: Failed to init ipset worker: {}\n", .{err});
+                        }
+                    };
+                } else if (@hasDecl(ipset, "ensureWorkerStarted")) {
+                    ipset.ensureWorkerStarted();
+                }
+            }
+        }
+
+        if (comptime !@import("builtin").is_test) {
+            if (self.shouldLog(.warn)) {
+                const checker = struct {
+                    fn isUnverified(up: upstream.UpstreamProtocol, global_verify: bool) bool {
+                        const is_enc = switch (up) {
+                            .dot, .doq, .doh_h3 => true,
+                            .doh => |doh_ep| std.ascii.startsWithIgnoreCase(doh_ep.url, "https://"),
+                            else => false,
+                        };
+                        if (!is_enc) return false;
+                        const o = up.options();
+                        return if (o.cert_verify_set) !o.cert_verify else !global_verify;
+                    }
+                };
+                var any_unverified = false;
+                up_mgr.lock.lock();
+                defer up_mgr.lock.unlock();
+                for (up_mgr.direct_group.upstreams.items) |u| {
+                    if (checker.isUnverified(u, options.cert_verify)) {
+                        any_unverified = true;
+                        break;
+                    }
+                }
+                if (!any_unverified) {
+                    for (up_mgr.proxy_group.upstreams.items) |u| {
+                        if (checker.isUnverified(u, options.cert_verify)) {
+                            any_unverified = true;
+                            break;
+                        }
+                    }
+                }
+                if (!any_unverified) {
+                    for (up_mgr.fallback_upstreams.items) |u| {
+                        if (checker.isUnverified(u, options.cert_verify)) {
+                            any_unverified = true;
+                            break;
+                        }
+                    }
+                }
+                if (!any_unverified) {
+                    var git = up_mgr.custom_groups.valueIterator();
+                    while (git.next()) |cg| {
+                        for (cg.upstreams.items) |u| {
+                            if (checker.isUnverified(u, options.cert_verify)) {
+                                any_unverified = true;
+                                break;
+                            }
+                        }
+                        if (any_unverified) break;
+                    }
+                }
+                if (any_unverified) {
+                    std.debug.print("Warning: Encrypted upstreams configured without TLS certificate verification (cert_verify = false); set #ca= or cert_verify = true to prevent MITM attacks.\n", .{});
+                }
+            }
         }
 
         // Precompute tag-ID-indexed filter tables (O(1) hot-path lookup without Tag.name())
@@ -2160,6 +2242,9 @@ pub const PolarApp = struct {
                 const old_fd = self.result_log_fd.load(.acquire);
                 if (old_fd >= 0) {
                     _ = os_compat.dup2(new_fd, old_fd);
+                    if (!os_compat.is_windows) {
+                        _ = os_compat.posix.system.fcntl(old_fd, os_compat.posix.F.SETFD, @as(usize, 1));
+                    }
                     if (new_fd != old_fd) _ = os_compat.posix.system.close(new_fd);
                 } else {
                     self.result_log_fd.store(new_fd, .release);
@@ -2243,9 +2328,11 @@ pub const PolarApp = struct {
             if (isFalseLiteral(val)) {
                 return;
             }
+            var san_buf: [256]u8 = undefined;
+            const san_domain = sanitizeLogName(domain, &san_buf);
             var buf: [384]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, "[DNS_RESULT] domain={s} qtype={d} size={d} latency={d}ms\n", .{
-                domain, qtype, size, latency_ms,
+                san_domain, qtype, size, latency_ms,
             }) catch return;
 
             if (isBoolLiteral(val)) {
@@ -2315,10 +2402,13 @@ pub const PolarApp = struct {
         }
     }
 
-    fn onWebRuleRefresh(ctx: ?*anyopaque, tag_name: []const u8, _: []const u8) void {
+    fn onWebRuleRefresh(ctx: ?*anyopaque, tag_name: []const u8, file_path: []const u8) void {
         const self: *PolarApp = @ptrCast(@alignCast(ctx orelse return));
         if (self.shutdown_state.load(.acquire) != .running) return;
         if (self.hot_reload_watcher) |hr| {
+            if (hr.isActivelyWatching(file_path)) {
+                return;
+            }
             const is_adblock = if (tag.Tag.fromName(tag_name)) |t| t.eql(Tag.Adblock) else false;
             if (is_adblock) {
                 hr.reloadAdblock() catch {};
@@ -2346,6 +2436,14 @@ pub const PolarApp = struct {
     }
 
     fn formatCacheKeyLowered(query_bytes: []const u8, lower_qname: []const u8, qtype: u16, target_tag: Tag, out_buf: []u8) ?[]const u8 {
+        const opt_rec_opt = if (query_bytes.len >= 12 and std.mem.readInt(u16, query_bytes[10..12], .big) > 0)
+            dns.parser.parseOpt(query_bytes)
+        else
+            null;
+        return formatCacheKeyWithOptLowered(query_bytes, lower_qname, qtype, target_tag, opt_rec_opt, out_buf);
+    }
+
+    fn formatCacheKeyWithOptLowered(query_bytes: []const u8, lower_qname: []const u8, qtype: u16, target_tag: Tag, opt_rec_opt: ?dns.parser.OptRecord, out_buf: []u8) ?[]const u8 {
         const cd_bit = query_bytes.len >= 4 and (query_bytes[3] & 0x10) != 0;
         const ad_bit = query_bytes.len >= 4 and (query_bytes[3] & 0x20) != 0;
         const qclass: u16 = blk: {
@@ -2380,7 +2478,7 @@ pub const PolarApp = struct {
             pos += tag_part.len;
         }
 
-        if (dns.parser.parseOpt(query_bytes)) |opt_rec| {
+        if (opt_rec_opt) |opt_rec| {
             if (opt_rec.ecs) |ecs| {
                 var masked_addr: [16]u8 = @splat(0);
                 const max_bytes: usize = @min(
@@ -2554,7 +2652,10 @@ pub const PolarApp = struct {
                     self.allocator.free(kv.key);
                 }
             }
-            self.sweepExpiredBackoffKeysLocked(now_ms);
+            if (now_ms - self.last_backoff_sweep_ms >= 5000) {
+                self.last_backoff_sweep_ms = now_ms;
+                self.sweepExpiredBackoffKeysLocked(now_ms);
+            }
             if (self.refresh_inflight.count() >= 4096) return;
             inflight_key = self.allocator.dupe(u8, key_slice) catch return;
             self.refresh_inflight.put(self.allocator, inflight_key, 0) catch {
@@ -2685,6 +2786,23 @@ pub const PolarApp = struct {
         reply_buf: ?[]u8,
         precomputed_key: ?[]const u8,
     ) ?usize {
+        return self.resolveQueryUpstreamWithOptKey(query_bytes, qname, qtype, qid, target_tag, is_udp, skip_cache, req_id, reply_buf, precomputed_key, null);
+    }
+
+    fn resolveQueryUpstreamWithOptKey(
+        self: *PolarApp,
+        query_bytes: []const u8,
+        qname: []const u8,
+        qtype: u16,
+        qid: u16,
+        target_tag: Tag,
+        is_udp: bool,
+        skip_cache: bool,
+        req_id: RequestId,
+        reply_buf: ?[]u8,
+        precomputed_key: ?[]const u8,
+        precomputed_opt: ??dns.parser.OptRecord,
+    ) ?usize {
         if (target_tag.eql(Tag.Adblock)) {
             const rbuf = reply_buf orelse return 0;
             if (dns.builder.buildNxdomain(query_bytes, rbuf)) |nx| {
@@ -2704,7 +2822,11 @@ pub const PolarApp = struct {
 
                 const client_ad = query_bytes.len >= 4 and (query_bytes[3] & 0x20) != 0;
                 const client_do = blk: {
-                    if (dns.parser.parseOpt(query_bytes)) |opt_rec| {
+                    const opt_rec_opt = precomputed_opt orelse if (query_bytes.len >= 12 and std.mem.readInt(u16, query_bytes[10..12], .big) > 0)
+                        dns.parser.parseOpt(query_bytes)
+                    else
+                        null;
+                    if (opt_rec_opt) |opt_rec| {
                         break :blk opt_rec.do_bit;
                     }
                     break :blk false;
@@ -2714,12 +2836,17 @@ pub const PolarApp = struct {
                 }
 
                 const resp_view = dns.DnsView.parse(upstream_resp) orelse return null;
-                const is_cacheable = resp_view.isCacheable();
+                const query_is_cacheable_req = query_bytes.len >= 12 and
+                    (((query_bytes[2] >> 3) & 0x0F) == dns.msg.OPCODE_QUERY) and
+                    ((query_bytes[2] & 0x01) != 0) and
+                    (std.mem.readInt(u16, query_bytes[4..6], .big) == 1);
+                const is_cacheable = query_is_cacheable_req and resp_view.isCacheable();
 
                 if (self.shouldLog(.debug)) {
+                    var q_san: [256]u8 = undefined;
                     std.debug.print("[REQ #{s}] Resolved {s} (ID: {d}, RCODE: {d}, cacheable: {})\n", .{
                         req_id.asSlice(),
-                        qname,
+                        sanitizeLogName(qname, &q_san),
                         qid,
                         resp_view.getRcode(),
                         is_cacheable,
@@ -2806,7 +2933,11 @@ pub const PolarApp = struct {
                 const cur = self.active_queries.load(.monotonic);
                 if (cur >= self.options.max_concurrent_queries) {
                     if (self.shouldLog(.warn)) {
-                        std.debug.print("Warning: max_concurrent_queries ({d}) exceeded, dropping query\n", .{self.options.max_concurrent_queries});
+                        const now_w = timer.nowMs();
+                        const prev_w = self.last_drop_warn_ms.load(.monotonic);
+                        if (now_w - prev_w >= 5000 and self.last_drop_warn_ms.cmpxchgStrong(prev_w, now_w, .acq_rel, .monotonic) == null) {
+                            std.debug.print("Warning: max_concurrent_queries ({d}) exceeded, dropping query\n", .{self.options.max_concurrent_queries});
+                        }
                     }
                     return null;
                 }
@@ -2826,7 +2957,7 @@ pub const PolarApp = struct {
 
         if (self.shutdown_state.load(.acquire) != .running) return null;
 
-        const view = dns.DnsView.parse(query_bytes) orelse return null;
+        const view = dns.DnsView.parseHeaderOnly(query_bytes) orelse return null;
         if (view.isQr()) return null; // Drop incoming responses on listening port
 
         var name_buf: [256]u8 = undefined;
@@ -2840,9 +2971,10 @@ pub const PolarApp = struct {
         const norm_opt = dnl.matcher.normalizeDomain(qname, &lower_buf);
 
         if (self.shouldLog(.debug)) {
+            var q_san: [256]u8 = undefined;
             std.debug.print("[REQ #{s}] Query {s} (type {d}, ID {d}, udp={})\n", .{
                 req_id.asSlice(),
-                qname,
+                sanitizeLogName(qname, &q_san),
                 qtype,
                 qid,
                 is_udp,
@@ -2853,7 +2985,8 @@ pub const PolarApp = struct {
         for (self.options.filter_qtype) |qt| {
             if (qt == qtype) {
                 if (self.shouldLog(.debug)) {
-                    std.debug.print("[REQ #{s}] Filtered global qtype {d} for {s}\n", .{ req_id.asSlice(), qtype, qname });
+                    var q_san: [256]u8 = undefined;
+                    std.debug.print("[REQ #{s}] Filtered global qtype {d} for {s}\n", .{ req_id.asSlice(), qtype, sanitizeLogName(qname, &q_san) });
                 }
                 if (dns.builder.buildEmptyReply(query_bytes, reply_buf)) |empty| {
                     const out_len = truncateIfNeeded(query_bytes, reply_buf, empty.len, is_udp);
@@ -2906,13 +3039,15 @@ pub const PolarApp = struct {
             }
         }
 
-        // 3. Adblock & DNL routing tag evaluation BEFORE cache lookup (using single domain normalization)
+        // 3. Adblock & DNL routing tag evaluation BEFORE cache lookup (using single domain normalization + single shared lock)
         var target_tag = self.default_tag;
         if (norm_opt) |norm_qname| {
             if (self.rule_engine) |*re| {
-                if (re.checkAdblockNormalized(norm_qname)) |_| {
+                const resolved = re.resolveNormalized(norm_qname, self.default_tag);
+                if (resolved.is_adblock) {
                     if (self.shouldLog(.debug)) {
-                        std.debug.print("[REQ #{s}] Tag for {s}: adblock\n", .{ req_id.asSlice(), qname });
+                        var q_san: [256]u8 = undefined;
+                        std.debug.print("[REQ #{s}] Tag for {s}: adblock\n", .{ req_id.asSlice(), sanitizeLogName(qname, &q_san) });
                     }
                     if (dns.builder.buildNxdomain(query_bytes, reply_buf)) |nx| {
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, nx.len, is_udp);
@@ -2921,12 +3056,13 @@ pub const PolarApp = struct {
                     }
                     return null;
                 }
-                target_tag = re.getTagNormalized(norm_qname, self.default_tag);
+                target_tag = resolved.tag;
             }
         }
 
         if (self.shouldLog(.debug)) {
-            std.debug.print("[REQ #{s}] Tag for {s}: {s}\n", .{ req_id.asSlice(), qname, target_tag.name() });
+            var q_san: [256]u8 = undefined;
+            std.debug.print("[REQ #{s}] Tag for {s}: {s}\n", .{ req_id.asSlice(), sanitizeLogName(qname, &q_san), target_tag.name() });
         }
 
         // 4. Tag.Adblock from [[rules]] or --default-tag short-circuits to NXDOMAIN
@@ -2963,9 +3099,13 @@ pub const PolarApp = struct {
             break :blk lower_buf[0..n];
         };
         const skip_cache = isCacheIgnored(norm_qname, self.cache_ignore);
+        const query_opt = if (std.mem.readInt(u16, query_bytes[10..12], .big) > 0)
+            dns.parser.parseOpt(query_bytes)
+        else
+            null;
         var key_buf: [512]u8 = undefined;
         const cache_key_opt: ?[]const u8 = if (!skip_cache and self.dns_cache != null)
-            formatCacheKeyLowered(query_bytes, norm_qname, qtype, target_tag, &key_buf)
+            formatCacheKeyWithOptLowered(query_bytes, norm_qname, qtype, target_tag, query_opt, &key_buf)
         else
             null;
 
@@ -2979,15 +3119,18 @@ pub const PolarApp = struct {
                         if (hit.elapsed > 0) {
                             dns.builder.decrementTtlInPlace(reply_buf[0..hit.len], hit.elapsed);
                         }
-                        if (dns.DnsView.parse(reply_buf[0..hit.len])) |rv| {
-                            if (rv.isGood()) {
-                                self.populateIpsetForReply(reply_buf[0..hit.len], target_tag, req_id);
+                        if (self.has_ipset_targets) {
+                            if (dns.DnsView.parseHeaderOnly(reply_buf[0..hit.len])) |rv| {
+                                if (rv.isGood()) {
+                                    self.populateIpsetForReply(reply_buf[0..hit.len], target_tag, req_id);
+                                }
                             }
                         }
                         if (self.shouldLog(.debug)) {
+                            var q_san: [256]u8 = undefined;
                             std.debug.print("[REQ #{s}] Cache hit: {s} (age={d}s)\n", .{
                                 req_id.asSlice(),
-                                qname,
+                                sanitizeLogName(qname, &q_san),
                                 hit.elapsed,
                             });
                         }
@@ -3001,13 +3144,16 @@ pub const PolarApp = struct {
                         if (ref.elapsed > 0) {
                             dns.builder.decrementTtlInPlace(reply_buf[0..ref.len], ref.elapsed);
                         }
-                        if (dns.DnsView.parse(reply_buf[0..ref.len])) |rv| {
-                            if (rv.isGood()) {
-                                self.populateIpsetForReply(reply_buf[0..ref.len], target_tag, req_id);
+                        if (self.has_ipset_targets) {
+                            if (dns.DnsView.parseHeaderOnly(reply_buf[0..ref.len])) |rv| {
+                                if (rv.isGood()) {
+                                    self.populateIpsetForReply(reply_buf[0..ref.len], target_tag, req_id);
+                                }
                             }
                         }
                         if (self.shouldLog(.debug)) {
-                            std.debug.print("[REQ #{s}] Cache hit (refreshing): {s}\n", .{ req_id.asSlice(), qname });
+                            var q_san: [256]u8 = undefined;
+                            std.debug.print("[REQ #{s}] Cache hit (refreshing): {s}\n", .{ req_id.asSlice(), sanitizeLogName(qname, &q_san) });
                         }
                         self.triggerBackgroundPrefetchWithKey(query_bytes, norm_qname, qtype, target_tag, req_id, key);
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, ref.len, is_udp);
@@ -3018,13 +3164,16 @@ pub const PolarApp = struct {
                         dns.builder.setIdInPlace(reply_buf[0..stale.len], qid);
                         dns.builder.restoreQuestionCaseInPlace(reply_buf[0..stale.len], query_bytes);
                         dns.builder.setTtlToOne(reply_buf[0..stale.len]);
-                        if (dns.DnsView.parse(reply_buf[0..stale.len])) |rv| {
-                            if (rv.isGood()) {
-                                self.populateIpsetForReply(reply_buf[0..stale.len], target_tag, req_id);
+                        if (self.has_ipset_targets) {
+                            if (dns.DnsView.parseHeaderOnly(reply_buf[0..stale.len])) |rv| {
+                                if (rv.isGood()) {
+                                    self.populateIpsetForReply(reply_buf[0..stale.len], target_tag, req_id);
+                                }
                             }
                         }
                         if (self.shouldLog(.debug)) {
-                            std.debug.print("[REQ #{s}] Cache hit (stale): {s}\n", .{ req_id.asSlice(), qname });
+                            var q_san: [256]u8 = undefined;
+                            std.debug.print("[REQ #{s}] Cache hit (stale): {s}\n", .{ req_id.asSlice(), sanitizeLogName(qname, &q_san) });
                         }
                         self.triggerBackgroundPrefetchWithKey(query_bytes, norm_qname, qtype, target_tag, req_id, key);
                         const out_len = truncateIfNeeded(query_bytes, reply_buf, stale.len, is_udp);
@@ -3047,14 +3196,15 @@ pub const PolarApp = struct {
             }
         }
 
-        // 7. Upstream Resolution (reuse precomputed cache key when available)
-        if (self.resolveQueryUpstreamWithKey(query_bytes, norm_qname, qtype, qid, target_tag, is_udp, skip_cache or cache_key_opt == null, req_id, reply_buf, cache_key_opt)) |n| {
+        // 7. Upstream Resolution (reuse precomputed cache key and OPT record when available)
+        if (self.resolveQueryUpstreamWithOptKey(query_bytes, norm_qname, qtype, qid, target_tag, is_udp, skip_cache or cache_key_opt == null, req_id, reply_buf, cache_key_opt, query_opt)) |n| {
             if (log_dns_result) self.logDnsResult(qname, qtype, n, timer.nowMs() - start_time);
             return n;
         }
 
         if (self.shouldLog(.debug)) {
-            std.debug.print("[REQ #{s}] Resolution failed for {s}. Returning SERVFAIL.\n", .{ req_id.asSlice(), qname });
+            var q_san: [256]u8 = undefined;
+            std.debug.print("[REQ #{s}] Resolution failed for {s}. Returning SERVFAIL.\n", .{ req_id.asSlice(), sanitizeLogName(qname, &q_san) });
         }
 
         // Fallback: build SERVFAIL on resolution failure
@@ -3150,14 +3300,25 @@ pub const PolarApp = struct {
                     unique_count += 1;
                 } else {
                     if (heap_keys.items.len == 0 and unique_count > 0) {
+                        var copy_ok = true;
                         for (0..unique_count) |i| {
-                            const k = self.allocator.dupe(u8, stack_keys[i][0..stack_key_lens[i]]) catch break;
-                            heap_keys.append(self.allocator, k) catch {
-                                self.allocator.free(k);
+                            const k = self.allocator.dupe(u8, stack_keys[i][0..stack_key_lens[i]]) catch {
+                                copy_ok = false;
                                 break;
                             };
-                            heap_unique.append(self.allocator, stack_unique[i]) catch break;
+                            heap_keys.append(self.allocator, k) catch {
+                                self.allocator.free(k);
+                                copy_ok = false;
+                                break;
+                            };
+                            heap_unique.append(self.allocator, stack_unique[i]) catch {
+                                _ = heap_keys.pop();
+                                self.allocator.free(k);
+                                copy_ok = false;
+                                break;
+                            };
                         }
+                        if (!copy_ok) continue;
                     }
                     const duped = self.allocator.dupe(u8, formatted) catch continue;
                     heap_keys.append(self.allocator, duped) catch {
@@ -3200,58 +3361,48 @@ pub const PolarApp = struct {
             }
         };
 
-        var stack_slots: [MAX_STACK_TARGETS]ProbeSlot = undefined;
-        var stack_threads: [MAX_STACK_TARGETS]?std.Thread = undefined;
-        var heap_slots: ?[]ProbeSlot = null;
-        defer if (heap_slots) |hs| self.allocator.free(hs);
-        var heap_threads: ?[]?std.Thread = null;
-        defer if (heap_threads) |ht| self.allocator.free(ht);
-
-        const slots = if (total_unique <= MAX_STACK_TARGETS)
-            stack_slots[0..total_unique]
-        else blk: {
-            heap_slots = self.allocator.alloc(ProbeSlot, total_unique) catch return;
-            break :blk heap_slots.?;
-        };
-
-        const threads = if (total_unique <= MAX_STACK_TARGETS)
-            stack_threads[0..total_unique]
-        else blk: {
-            heap_threads = self.allocator.alloc(?std.Thread, total_unique) catch return;
-            break :blk heap_threads.?;
-        };
-
+        const MAX_PROBE_BATCH: usize = 16;
+        var batch_slots: [MAX_PROBE_BATCH]ProbeSlot = undefined;
+        var batch_threads: [MAX_PROBE_BATCH]?std.Thread = undefined;
         const stack_sz = self.effectiveThreadStackSize();
         const probe_ts: u64 = @bitCast(timer.nowMs());
-        var spawned_count: usize = 0;
-        for (0..total_unique) |idx| {
-            if (self.shutdown_state.load(.acquire) != .running) break;
-            const up = if (heap_unique.items.len > 0) heap_unique.items[idx] else stack_unique[idx];
-            const key_slice = if (heap_keys.items.len > 0) heap_keys.items[idx] else stack_keys[idx][0..stack_key_lens[idx]];
-            slots[idx] = .{
-                .pool = pool,
-                .up = up,
-                .key = key_slice,
-                .timeout_ms = self.options.rtt_probe_timeout_ms,
-            };
-            const txid: u16 = @truncate(@as(u64, 0x5432) +% idx +% probe_ts);
-            if (dns.builder.buildProbeQuery(txid, &slots[idx].query_buf)) |q_slice| {
-                slots[idx].query_len = q_slice.len;
-            }
-            threads[idx] = std.Thread.spawn(.{ .stack_size = stack_sz }, ProbeSlot.run, .{&slots[idx]}) catch null;
-            if (threads[idx] == null) {
-                ProbeSlot.run(&slots[idx]);
-            }
-            spawned_count = idx + 1;
-        }
 
-        for (threads[0..spawned_count], 0..) |t_opt, idx| {
-            if (t_opt) |t| t.join();
-            if (slots[idx].latency_ms) |lat| {
-                pool.rtt_tracker.recordSuccess(slots[idx].key, lat) catch {};
-            } else {
-                pool.rtt_tracker.recordFailure(slots[idx].key) catch {};
+        var batch_start: usize = 0;
+        while (batch_start < total_unique) {
+            if (self.shutdown_state.load(.acquire) != .running) break;
+            const batch_len = @min(MAX_PROBE_BATCH, total_unique - batch_start);
+            var spawned_count: usize = 0;
+            for (0..batch_len) |b_idx| {
+                if (self.shutdown_state.load(.acquire) != .running) break;
+                const idx = batch_start + b_idx;
+                const up = if (heap_unique.items.len > 0) heap_unique.items[idx] else stack_unique[idx];
+                const key_slice = if (heap_keys.items.len > 0) heap_keys.items[idx] else stack_keys[idx][0..stack_key_lens[idx]];
+                batch_slots[b_idx] = .{
+                    .pool = pool,
+                    .up = up,
+                    .key = key_slice,
+                    .timeout_ms = self.options.rtt_probe_timeout_ms,
+                };
+                const txid: u16 = @truncate(@as(u64, 0x5432) +% idx +% probe_ts);
+                if (dns.builder.buildProbeQuery(txid, &batch_slots[b_idx].query_buf)) |q_slice| {
+                    batch_slots[b_idx].query_len = q_slice.len;
+                }
+                batch_threads[b_idx] = std.Thread.spawn(.{ .stack_size = stack_sz }, ProbeSlot.run, .{&batch_slots[b_idx]}) catch null;
+                if (batch_threads[b_idx] == null) {
+                    ProbeSlot.run(&batch_slots[b_idx]);
+                }
+                spawned_count = b_idx + 1;
             }
+
+            for (batch_threads[0..spawned_count], 0..) |t_opt, b_idx| {
+                if (t_opt) |t| t.join();
+                if (batch_slots[b_idx].latency_ms) |lat| {
+                    pool.rtt_tracker.recordSuccess(batch_slots[b_idx].key, lat) catch {};
+                } else {
+                    pool.rtt_tracker.recordFailure(batch_slots[b_idx].key) catch {};
+                }
+            }
+            batch_start += batch_len;
         }
     }
 
@@ -3496,7 +3647,7 @@ pub const PolarApp = struct {
 
                 // Periodic log file size rotation
                 const LOG_ROTATE_CHECK_INTERVAL_MS: i64 = 1000;
-            if ((self.active_log_file_path != null or self.has_result_log_file or self.match_logger != null) and now_ms - last_log_check_ms >= LOG_ROTATE_CHECK_INTERVAL_MS) {
+                if ((self.active_log_file_path != null or self.has_result_log_file or self.match_logger != null) and now_ms - last_log_check_ms >= LOG_ROTATE_CHECK_INTERVAL_MS) {
                     last_log_check_ms = now_ms;
                     self.checkLogRotation();
                 }
@@ -3531,8 +3682,28 @@ pub const PolarApp = struct {
                 lm.tick();
             }
 
-            // Sleep up to 20ms or wake immediately on signal/shutdown
-            self.waitWithWakeTimeout(20);
+            // Compute next due timer wakeup (avoids 50Hz idle wakeup polling)
+            var sleep_ms: u32 = if (self.watcher != null) 200 else 1000;
+            if (!worker_timers_active) {
+                const now_after = timer.nowMs();
+                if (self.active_log_file_path != null or self.has_result_log_file or self.match_logger != null) {
+                    const rem = 1000 -| @max(0, now_after - last_log_check_ms);
+                    sleep_ms = @min(sleep_ms, @as(u32, @intCast(@max(1, rem))));
+                }
+                if (cleanup_interval_ms > 0 and self.dns_cache != null) {
+                    const rem = cleanup_interval_ms -| @max(0, now_after - last_cleanup_ms);
+                    sleep_ms = @min(sleep_ms, @as(u32, @intCast(@min(rem, @as(i64, sleep_ms)))));
+                }
+                if (self.upstream_pool != null) {
+                    const rem = tcp_prune_interval_ms -| @max(0, now_after - last_tcp_prune_ms);
+                    sleep_ms = @min(sleep_ms, @as(u32, @intCast(@min(rem, @as(i64, sleep_ms)))));
+                }
+                if (probe_interval_ms > 0 and has_multi_upstreams) {
+                    const rem = probe_interval_ms -| @max(0, now_after - last_probe_ms);
+                    sleep_ms = @min(sleep_ms, @as(u32, @intCast(@min(rem, @as(i64, sleep_ms)))));
+                }
+            }
+            self.waitWithWakeTimeout(@max(sleep_ms, 1));
         }
     }
 };
@@ -3626,9 +3797,9 @@ pub fn main(init: std.process.Init) !void {
         }
         return err;
     };
-    global_app_ptr = app;
+    global_wake_fd.store(app.wake_event_fd, .release);
     defer {
-        global_app_ptr = null;
+        global_wake_fd.store(-1, .release);
         app.deinit();
     }
 
@@ -5143,4 +5314,3 @@ test "PolarApp: explicit interface expands listeners to matching interface IPs" 
     try std.testing.expect(app.listener_mgr != null);
     try std.testing.expect(app.listener_mgr.?.targets.items.len > 0);
 }
-

@@ -11,6 +11,8 @@ const linux = os_compat.linux;
 pub const MUX_SHARD_COUNT: usize = 64;
 pub const MUX_SHARD_MASK: u16 = 63;
 pub const MAX_UDP_PAYLOAD_SIZE: usize = 4096;
+pub const MAX_IN_FLIGHT: usize = 8192;
+const SOCKET_POOL_SIZE: usize = 16;
 
 pub const CancelSignal = struct {
     cancelled: *const std.atomic.Value(bool),
@@ -89,9 +91,11 @@ pub const MuxKey = struct {
 };
 
 pub const Shard = struct {
-    lock: timer.SpinLock = .{},
+    lock: timer.SpinLock align(64) = .{},
     map: std.AutoHashMapUnmanaged(MuxKey, *PendingQuery) = .empty,
 };
+
+const builtin = @import("builtin");
 
 /// Compare two IP addresses for equality (matching family, IP bytes, scope ID, and port).
 pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
@@ -109,11 +113,22 @@ pub fn ipAddressEql(a: net.IpAddress, b: net.IpAddress) bool {
 
 threadlocal var tl_txid_rng: ?std.Random.ChaCha = null;
 
-fn nextRandomTxid() u16 {
+pub fn nextRandomTxid() u16 {
     if (tl_txid_rng == null) {
         var seed: [32]u8 = undefined;
-        const got = os_compat.posix.system.getrandom(&seed, seed.len, 0);
-        if (os_compat.posix.errno(got) != .SUCCESS or got != seed.len) {
+        var filled: usize = 0;
+        var failed = false;
+        while (filled < seed.len) {
+            const got = os_compat.posix.system.getrandom(@ptrCast(seed[filled..].ptr), seed.len - filled, 0);
+            const err = os_compat.posix.errno(got);
+            if (err == .INTR) continue;
+            if (err != .SUCCESS or got == 0) {
+                failed = true;
+                break;
+            }
+            filled += @intCast(got);
+        }
+        if (failed) {
             const t: u64 = @bitCast(timer.nowMs());
             const p: u64 = @intFromPtr(&tl_txid_rng);
             var fallback = std.Random.DefaultPrng.init(t ^ p);
@@ -127,12 +142,15 @@ fn nextRandomTxid() u16 {
 const EV_POOL_CAP: usize = if (os_compat.is_linux) 256 else 64;
 
 /// Outbound UDP Multiplexer for PolarDNS.
-/// Reuses a single non-blocking socket to transmit thousands of concurrent
-/// DNS queries to upstreams, demultiplexing incoming replies by 16-bit transaction ID.
+/// Reuses non-blocking ephemeral UDP sockets to transmit concurrent DNS queries
+/// to upstreams, demultiplexing incoming replies by 16-bit transaction ID.
 pub const UdpMultiplexer = struct {
     fd: os_compat.posix.system.fd_t,
+    extra_fds: [SOCKET_POOL_SIZE - 1]os_compat.posix.system.fd_t = @splat(-1),
+    extra_fd_count: usize = 0,
     is_ipv6: bool,
     shards: [MUX_SHARD_COUNT]Shard,
+    in_flight: std.atomic.Value(usize) = .init(0),
     last_assigned_id: std.atomic.Value(u16),
     running: std.atomic.Value(bool),
     receiver_thread: ?std.Thread,
@@ -145,12 +163,7 @@ pub const UdpMultiplexer = struct {
     pq_pool_len: usize = 0,
     allocator: std.mem.Allocator,
 
-    pub fn init(
-        allocator: std.mem.Allocator,
-        is_ipv6: bool,
-        buffer_size: usize,
-        mark: ?u32,
-    ) !*UdpMultiplexer {
+    fn createBoundUdpSocket(is_ipv6: bool, buffer_size: usize, mark: ?u32) !os_compat.posix.system.fd_t {
         const family: u32 = if (is_ipv6) os_compat.posix.AF.INET6 else os_compat.posix.AF.INET;
         const sock_rc = os_compat.posix.system.socket(family, os_compat.posix.SOCK.DGRAM | os_compat.posix.SOCK.CLOEXEC, 0);
         const sock_err = os_compat.posix.errno(sock_rc);
@@ -164,7 +177,6 @@ pub const UdpMultiplexer = struct {
         try utils.configureOutboundSocket(fd, is_ipv6, mark, null);
         utils.setBufferSize(fd, buffer_size, buffer_size) catch {};
 
-        // Bind to wildcard address with port 0 (ephemeral port)
         if (!is_ipv6) {
             var sa_in = os_compat.posix.sockaddr.in{
                 .family = os_compat.posix.AF.INET,
@@ -184,6 +196,29 @@ pub const UdpMultiplexer = struct {
             const bind_rc = os_compat.posix.system.bind(fd, @as(*os_compat.posix.sockaddr, @ptrCast(&sa_in6)), @sizeOf(os_compat.posix.sockaddr.in6));
             if (os_compat.posix.errno(bind_rc) != .SUCCESS) return error.SocketBindFailed;
         }
+        return fd;
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        is_ipv6: bool,
+        buffer_size: usize,
+        mark: ?u32,
+    ) !*UdpMultiplexer {
+        const fd = try createBoundUdpSocket(is_ipv6, buffer_size, mark);
+        errdefer _ = os_compat.posix.system.close(fd);
+
+        var extra_fds: [SOCKET_POOL_SIZE - 1]os_compat.posix.system.fd_t = @splat(-1);
+        var extra_fd_count: usize = 0;
+        errdefer for (extra_fds[0..extra_fd_count]) |efd| {
+            _ = os_compat.posix.system.close(efd);
+        };
+        while (extra_fd_count < extra_fds.len) {
+            if (createBoundUdpSocket(is_ipv6, buffer_size, mark)) |efd| {
+                extra_fds[extra_fd_count] = efd;
+                extra_fd_count += 1;
+            } else |_| break;
+        }
 
         const cancel_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (os_compat.posix.errno(cancel_rc) != .SUCCESS) return error.EventFdCreateFailed;
@@ -195,8 +230,10 @@ pub const UdpMultiplexer = struct {
 
         self.* = .{
             .fd = fd,
+            .extra_fds = extra_fds,
+            .extra_fd_count = extra_fd_count,
             .is_ipv6 = is_ipv6,
-            .shards = std.mem.zeroes([MUX_SHARD_COUNT]Shard),
+            .shards = @splat(.{}),
             .last_assigned_id = .init(0),
             .running = .init(true),
             .receiver_thread = null,
@@ -311,6 +348,9 @@ pub const UdpMultiplexer = struct {
 
         _ = os_compat.posix.system.close(self.cancel_fd);
         _ = os_compat.posix.system.close(self.fd);
+        for (self.extra_fds[0..self.extra_fd_count]) |efd| {
+            _ = os_compat.posix.system.close(efd);
+        }
 
         // Cleanup any pending queries left in shards
         for (&self.shards) |*shard| {
@@ -344,113 +384,141 @@ pub const UdpMultiplexer = struct {
 
     /// Background receiver worker loop.
     fn receiverLoop(self: *UdpMultiplexer) void {
-        var pfds = [_]os_compat.posix.pollfd{
-            .{ .fd = self.fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
-            .{ .fd = self.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 },
-        };
+        const sock_count: usize = 1 + self.extra_fd_count;
+        var pfds: [SOCKET_POOL_SIZE + 1]os_compat.posix.pollfd = undefined;
+        const recv_flags: u32 = if (os_compat.is_linux) os_compat.posix.MSG.TRUNC else 0;
 
         var buf: [MAX_UDP_PAYLOAD_SIZE]u8 = undefined;
 
         while (self.running.load(.acquire)) {
-            pfds[0].revents = 0;
-            pfds[1].revents = 0;
-            const poll_res = os_compat.posix.poll(&pfds, -1) catch continue;
+            pfds[0] = .{ .fd = self.fd, .events = os_compat.posix.POLL.IN, .revents = 0 };
+            for (0..self.extra_fd_count) |i| {
+                pfds[1 + i] = .{ .fd = self.extra_fds[i], .events = os_compat.posix.POLL.IN, .revents = 0 };
+            }
+            pfds[sock_count] = .{ .fd = self.cancel_fd, .events = os_compat.posix.POLL.IN, .revents = 0 };
+
+            const poll_res = os_compat.posix.poll(pfds[0 .. sock_count + 1], -1) catch continue;
             if (poll_res == 0) continue;
 
-            if (pfds[1].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
+            if (pfds[sock_count].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR | os_compat.posix.POLL.HUP | os_compat.posix.POLL.NVAL) != 0) {
                 // Cancel signaled or cancel_fd closed
                 break;
             }
 
-            if (pfds[0].revents & os_compat.posix.POLL.NVAL != 0) {
-                break;
-            }
+            var fatal_nval = false;
+            for (0..sock_count) |si| {
+                const sock_fd = pfds[si].fd;
+                const revents = pfds[si].revents;
+                if (revents == 0) continue;
 
-            if (pfds[0].revents & os_compat.posix.POLL.ERR != 0) {
-                var sock_err: c_int = 0;
-                var opt_len: os_compat.posix.socklen_t = @sizeOf(c_int);
-                _ = os_compat.posix.system.getsockopt(self.fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.ERROR, &sock_err, &opt_len);
-            }
+                if (revents & os_compat.posix.POLL.NVAL != 0) {
+                    fatal_nval = true;
+                    break;
+                }
 
-            if ((pfds[0].revents & os_compat.posix.POLL.HUP != 0) and (pfds[0].revents & os_compat.posix.POLL.IN == 0)) {
-                break;
-            }
+                if (revents & os_compat.posix.POLL.ERR != 0) {
+                    var sock_err: c_int = 0;
+                    var opt_len: os_compat.posix.socklen_t = @sizeOf(c_int);
+                    _ = os_compat.posix.system.getsockopt(sock_fd, os_compat.posix.SOL.SOCKET, os_compat.posix.SO.ERROR, &sock_err, &opt_len);
+                }
 
-            if (pfds[0].revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR) != 0) {
-                var batch: usize = 0;
-                while (batch < 256 and self.running.load(.acquire)) : (batch += 1) {
-                    var src_sa: utils.SockAddr = std.mem.zeroes(utils.SockAddr);
-                    var sa_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+                if ((revents & os_compat.posix.POLL.HUP != 0) and (revents & os_compat.posix.POLL.IN == 0)) {
+                    fatal_nval = true;
+                    break;
+                }
 
-                    const rc = os_compat.posix.system.recvfrom(
-                        self.fd,
-                        &buf,
-                        buf.len,
-                        0,
-                        &src_sa.any,
-                        &sa_len,
-                    );
+                if (revents & (os_compat.posix.POLL.IN | os_compat.posix.POLL.ERR) != 0) {
+                    var batch: usize = 0;
+                    while (batch < 256 and self.running.load(.acquire)) : (batch += 1) {
+                        var src_sa: utils.SockAddr = std.mem.zeroes(utils.SockAddr);
+                        var sa_len: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
 
-                    const err = os_compat.posix.errno(rc);
-                    if (err == .INTR) continue;
-                    if (err != .SUCCESS) {
-                        break; // WouldBlock or error
-                    }
+                        const rc = os_compat.posix.system.recvfrom(
+                            sock_fd,
+                            &buf,
+                            buf.len,
+                            recv_flags,
+                            &src_sa.any,
+                            &sa_len,
+                        );
 
-                    const len: usize = @intCast(rc);
-                    if (len < 12) continue;
-
-                    // Extract 16-bit transaction ID and parse question outside shard.lock
-                    const id = (@as(u16, buf[0]) << 8) | @as(u16, buf[1]);
-                    const shard_idx = id & MUX_SHARD_MASK;
-
-                    const src_addr = utils.fromSockaddr(&src_sa.any) orelse continue;
-                    const key = MuxKey.init(src_addr, id);
-
-                    var resp_qname_buf: [256]u8 = undefined;
-                    const resp_q = dns.parser.parseQuestion(buf[0..len], &resp_qname_buf);
-
-                    const shard = &self.shards[shard_idx];
-                    shard.lock.lock();
-                    if (shard.map.get(key)) |q| {
-                        // Validate QR=1 and Question (QNAME, QTYPE, QCLASS) when query had a question
-                        if (q.has_question) {
-                            if ((buf[2] & 0x80) == 0) {
-                                shard.lock.unlock();
-                                continue;
-                            }
-                            if (resp_q == null) {
-                                // Invalid packet without question when question expected: drop packet
-                                shard.lock.unlock();
-                                continue;
-                            }
-                            if (resp_q.?.qtype != q.qtype or resp_q.?.qclass != q.qclass) {
-                                shard.lock.unlock();
-                                continue;
-                            }
-                            const expected_qname = q.qname_buf[0..q.qname_len];
-                            if (!std.ascii.eqlIgnoreCase(resp_q.?.qname, expected_qname)) {
-                                shard.lock.unlock();
-                                continue;
-                            }
+                        const err = os_compat.posix.errno(rc);
+                        if (err == .INTR) continue;
+                        if (err != .SUCCESS) {
+                            break; // WouldBlock or error
                         }
 
-                        _ = shard.map.remove(key);
+                        const len: usize = @intCast(rc);
+                        if (len > buf.len or len < 12) continue;
+
+                        const id = (@as(u16, buf[0]) << 8) | @as(u16, buf[1]);
+                        const shard_idx = id & MUX_SHARD_MASK;
+
+                        const src_addr = utils.fromSockaddr(&src_sa.any) orelse continue;
+                        const key = MuxKey.init(src_addr, id);
+
+                        const shard = &self.shards[shard_idx];
+                        shard.lock.lock();
+                        const q = shard.map.get(key) orelse {
+                            shard.lock.unlock();
+                            continue;
+                        };
+
+                        if (!q.has_question) {
+                            _ = shard.map.remove(key);
+                            shard.lock.unlock();
+
+                            q.resp = q.allocator.dupe(u8, buf[0..len]) catch null;
+                            q.done.store(true, .release);
+
+                            const wake: u64 = 1;
+                            _ = os_compat.posix.system.write(q.eventfd, std.mem.asBytes(&wake).ptr, 8);
+                            q.release();
+                            continue;
+                        }
+
+                        if ((buf[2] & 0x80) == 0) {
+                            shard.lock.unlock();
+                            continue;
+                        }
+
+                        const exp_qtype = q.qtype;
+                        const exp_qclass = q.qclass;
+                        const exp_len: usize = q.qname_len;
+                        var exp_qname_buf: [256]u8 = undefined;
+                        @memcpy(exp_qname_buf[0..exp_len], q.qname_buf[0..exp_len]);
                         shard.lock.unlock();
 
-                        q.resp = q.allocator.dupe(u8, buf[0..len]) catch null;
-                        q.done.store(true, .release);
+                        var resp_qname_buf: [256]u8 = undefined;
+                        const resp_q = dns.parser.parseQuestion(buf[0..len], &resp_qname_buf) orelse continue;
+                        if (resp_q.qtype != exp_qtype or resp_q.qclass != exp_qclass) continue;
+                        if (!std.ascii.eqlIgnoreCase(resp_q.qname, exp_qname_buf[0..exp_len])) continue;
 
-                        const wake: u64 = 1;
-                        _ = os_compat.posix.system.write(q.eventfd, std.mem.asBytes(&wake).ptr, 8);
+                        shard.lock.lock();
+                        if (shard.map.get(key)) |q2| {
+                            if (q2.has_question and q2.qtype == exp_qtype and q2.qclass == exp_qclass and
+                                q2.qname_len == exp_len and
+                                std.mem.eql(u8, q2.qname_buf[0..q2.qname_len], exp_qname_buf[0..exp_len]))
+                            {
+                                _ = shard.map.remove(key);
+                                shard.lock.unlock();
 
-                        // receiverLoop is done with its reference
-                        q.release();
-                    } else {
-                        shard.lock.unlock();
+                                q2.resp = q2.allocator.dupe(u8, buf[0..len]) catch null;
+                                q2.done.store(true, .release);
+
+                                const wake: u64 = 1;
+                                _ = os_compat.posix.system.write(q2.eventfd, std.mem.asBytes(&wake).ptr, 8);
+                                q2.release();
+                            } else {
+                                shard.lock.unlock();
+                            }
+                        } else {
+                            shard.lock.unlock();
+                        }
                     }
                 }
             }
+            if (fatal_nval) break;
         }
     }
 
@@ -520,6 +588,11 @@ pub const UdpMultiplexer = struct {
         if (cancel) |c| {
             if (c.isCancelled()) return null;
         }
+        if (self.in_flight.fetchAdd(1, .acq_rel) >= MAX_IN_FLIGHT) {
+            _ = self.in_flight.fetchSub(1, .release);
+            return error.TooManyInFlightQueries;
+        }
+        defer _ = self.in_flight.fetchSub(1, .release);
 
         const eventfd = try self.acquireEventFd();
         var eventfd_owned = false;
@@ -556,7 +629,7 @@ pub const UdpMultiplexer = struct {
         var selected_key: MuxKey = undefined;
         var attempts: usize = 0;
 
-        while (attempts < 65536) : ({
+        while (attempts < 128) : ({
             attempts += 1;
             candidate +%= step;
         }) {
@@ -571,7 +644,9 @@ pub const UdpMultiplexer = struct {
             };
             if (!gop.found_existing) {
                 gop.value_ptr.* = pending;
-                self.last_assigned_id.store(candidate, .release);
+                if (comptime builtin.is_test) {
+                    self.last_assigned_id.store(candidate, .release);
+                }
                 shard.lock.unlock();
                 eventfd_owned = true;
                 selected_id = candidate;
@@ -624,12 +699,17 @@ pub const UdpMultiplexer = struct {
             break :q h;
         };
 
-        // Send datagram to destination address
+        // Send datagram via pooled multiplexer socket to destination address
         const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
         const sa_res = utils.toSockaddr(dest_addr);
+        const total_socks: usize = 1 + self.extra_fd_count;
+        const send_fd = if (total_socks > 1) blk: {
+            const idx = nextRandomTxid() % total_socks;
+            break :blk if (idx == 0) self.fd else self.extra_fds[idx - 1];
+        } else self.fd;
         while (true) {
             const send_rc = os_compat.posix.system.sendto(
-                self.fd,
+                send_fd,
                 wire_query.ptr,
                 wire_query.len,
                 0,
@@ -644,7 +724,7 @@ pub const UdpMultiplexer = struct {
                 const rem = eff_dl - timer.nowMs();
                 if (rem <= 0) return null;
                 const slice_ms: i32 = if (cancel != null) @intCast(@min(rem, 150)) else @intCast(@min(rem, std.math.maxInt(i32)));
-                switch (pollWaitWithCancel(self.fd, os_compat.posix.POLL.OUT, slice_ms, cancel)) {
+                switch (pollWaitWithCancel(send_fd, os_compat.posix.POLL.OUT, slice_ms, cancel)) {
                     .ready, .timeout => continue,
                     .cancelled, .err => return null,
                 }

@@ -207,7 +207,6 @@ jobs:
         id: gpg
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           if [ -z "${GPG_PRIVATE_KEY}" ]; then
@@ -230,19 +229,12 @@ jobs:
             --out-dir dist-pkg/deb
 
       - name: Build universal .rpm packages (RHEL 8+, CentOS Stream 9+, Fedora 43+)
-        env:
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           sign_args=()
           if [ "${{ steps.gpg.outputs.has_gpg }}" = "true" ]; then
-            if [ -n "${GPG_PASSPHRASE}" ]; then
-              printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase "%s" -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
-                "${{ steps.gpg.outputs.gpg_fpr }}" "${GPG_PASSPHRASE}" > ~/.rpmmacros
-            else
-              printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
-                "${{ steps.gpg.outputs.gpg_fpr }}" > ~/.rpmmacros
-            fi
+            printf '%%_gpg_name %s\n%%_gpg_digest_algo sha256\n%%__gpg_sign_cmd %%{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback -u "%%{_gpg_name}" -sbo %%{__signature_filename} --digest-algo sha256 %%{__plaintext_filename}\n' \
+              "${{ steps.gpg.outputs.gpg_fpr }}" > ~/.rpmmacros
             sign_args+=(--sign-gpg "${{ steps.gpg.outputs.gpg_fpr }}")
           fi
 
@@ -363,7 +355,6 @@ jobs:
       - name: Flatten assets and generate SHA256SUMS.txt
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -375,11 +366,7 @@ jobs:
           if [ -n "${GPG_PRIVATE_KEY}" ]; then
             printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
             fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
-            if [ -n "${GPG_PASSPHRASE}" ]; then
-              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --local-user "${fpr}" --armor --detach-sign -o release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
-            else
-              gpg --batch --yes --pinentry-mode loopback --local-user "${fpr}" --armor --detach-sign -o release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
-            fi
+            gpg --batch --yes --pinentry-mode loopback --local-user "${fpr}" --armor --detach-sign -o release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
           fi
           ls -lh release-assets/
 
@@ -428,7 +415,6 @@ jobs:
       - name: Update signed APT & RPM metadata
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import

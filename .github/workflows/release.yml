@@ -383,7 +383,7 @@ jobs:
           ls -lh release-assets/
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: PolarDNS ${{ needs.prepare.outputs.tag }}

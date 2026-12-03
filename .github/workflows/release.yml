@@ -223,6 +223,7 @@ jobs:
         run: |
           ./scripts/build-deb.sh \
             --version "${{ needs.prepare.outputs.version }}" \
+            --channel "${{ needs.prepare.outputs.repo_channel }}" \
             --variant all \
             --arch all \
             --bin-dir dist-bin \
@@ -240,6 +241,7 @@ jobs:
 
           ./scripts/build-rpm.sh \
             --version "${{ needs.prepare.outputs.version }}" \
+            --channel "${{ needs.prepare.outputs.repo_channel }}" \
             --arch all \
             --bin-dir dist-bin \
             --out-dir dist-pkg/rpm \
@@ -296,11 +298,19 @@ jobs:
       - name: Test package install, user, config, systemd unit & capabilities in ${{ matrix.image }}
         run: |
           set -euo pipefail
+          FULL_PKG="polardns"
+          LEAN_PKG="polardns-lean"
+          if [ "${{ needs.prepare.outputs.repo_channel }}" = "testing" ]; then
+            FULL_PKG="polardns-test"
+            LEAN_PKG="polardns-lean-test"
+          fi
           if [ "${{ matrix.kind }}" = "deb" ]; then
-            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
+            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW \
+              -e FULL_PKG="${FULL_PKG}" -e LEAN_PKG="${LEAN_PKG}" \
+              -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install -y --no-install-recommends /pkg/polardns_*_amd64.deb
+              apt-get install -y --no-install-recommends /pkg/"${FULL_PKG}"_*_amd64.deb
               id polardns
               getent passwd polardns | grep -E "/usr/sbin/nologin|/bin/false"
               test -f /usr/lib/systemd/system/polardns.service
@@ -315,18 +325,20 @@ jobs:
 
               # Verify upgrade/switch to lean preserves /etc/polardns/config.toml
               echo "# keep-user-config" >> /etc/polardns/config.toml
-              apt-get install -y --no-install-recommends /pkg/polardns-lean_*_amd64.deb
+              apt-get install -y --no-install-recommends /pkg/"${LEAN_PKG}"_*_amd64.deb
               grep -q "# keep-user-config" /etc/polardns/config.toml
               /usr/bin/polardns --version | grep -q "features: tls,toml,wolfssl"
-              apt-get purge -y polardns-lean
+              apt-get purge -y "${LEAN_PKG}"
             '
           else
-            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
+            docker run --rm --cap-add=SETFCAP --cap-add=NET_ADMIN --cap-add=NET_RAW \
+              -e FULL_PKG="${FULL_PKG}" \
+              -v "${PWD}/pkg:/pkg:ro" "${{ matrix.image }}" bash -exc '
               pkg_mgr="dnf"
               command -v dnf >/dev/null 2>&1 || pkg_mgr="yum"
-              rpm -qp --requires /pkg/polardns-*.x86_64.rpm | (! grep -E "libc\.so|libdl\.so")
-              rpm -qp --qf "[%{FILENAMES} %{FILECAPS}\n]" /pkg/polardns-*.x86_64.rpm | grep "/usr/bin/polardns" | grep -q "cap_net_bind_service"
-              "${pkg_mgr}" install -y /pkg/polardns-*.x86_64.rpm
+              rpm -qp --requires /pkg/"${FULL_PKG}"-*.x86_64.rpm | (! grep -E "libc\.so|libdl\.so")
+              rpm -qp --qf "[%{FILENAMES} %{FILECAPS}\n]" /pkg/"${FULL_PKG}"-*.x86_64.rpm | grep "/usr/bin/polardns" | grep -q "cap_net_bind_service"
+              "${pkg_mgr}" install -y /pkg/"${FULL_PKG}"-*.x86_64.rpm
               id polardns
               getent passwd polardns | grep -q "/usr/sbin/nologin"
               test -f /usr/lib/systemd/system/polardns.service
@@ -338,7 +350,7 @@ jobs:
               getcap /usr/bin/polardns | grep -q "cap_net_raw"
               /usr/bin/polardns --version
               timeout 2 /usr/bin/polardns --config /etc/polardns/config.toml || [ $? -eq 124 ]
-              "${pkg_mgr}" remove -y polardns
+              "${pkg_mgr}" remove -y "${FULL_PKG}"
             '
           fi
 

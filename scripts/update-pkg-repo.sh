@@ -272,6 +272,10 @@ update_apt_channel() {
         fi
     fi
 
+    if [ "${ch}" = "testing" ]; then
+        rm -f "${pool_dir}/"polardns_*.deb "${pool_dir}/"polardns-lean_*.deb
+    fi
+
     prune_old_debs "${pool_dir}" "${KEEP_VERSIONS}"
 
     if ! command -v dpkg-scanpackages >/dev/null 2>&1 || ! command -v apt-ftparchive >/dev/null 2>&1; then
@@ -335,6 +339,10 @@ update_rpm_channel() {
             if [ ${#rpms[@]} -gt 0 ]; then
                 cp -f "${rpms[@]}" "${pkg_dir}/"
             fi
+        fi
+
+        if [ "${ch}" = "testing" ]; then
+            rm -f "${pkg_dir}/"polardns-[0-9]*.rpm
         fi
 
         prune_old_rpms "${pkg_dir}" "${KEEP_VERSIONS}"

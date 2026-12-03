@@ -3,8 +3,9 @@
 # PolarDNS Universal Debian / Ubuntu (.deb) Package Builder
 #
 # Builds XZ-compressed universal .deb packages (Debian 12+, Ubuntu 20.04+) for:
-#   - full (polardns)       : amd64, arm64
-#   - lean (polardns-lean)  : amd64, arm64 (tls,toml,wolfssl)
+#   - stable: polardns (full), polardns-lean (tls,toml,wolfssl)
+#   - testing: polardns-test (full), polardns-lean-test (tls,toml,wolfssl)
+#   - architectures: amd64, arm64
 # ==============================================================================
 set -euo pipefail
 
@@ -14,6 +15,7 @@ POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 REVISION="1"
+CHANNEL="stable"    # stable | testing
 VARIANT="all"       # full | lean | all
 ARCH="all"          # amd64 | arm64 | all
 BIN_DIR="${POLAR_ROOT}/release"
@@ -29,6 +31,7 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
   --version <ver>       Package upstream version (default: ${DEFAULT_VERSION})
   --revision <rev>      Debian package revision (default: ${REVISION})
+  --channel <ch>        Release channel: stable or testing (default: ${CHANNEL})
   --variant <mode>      Variant: full, lean, or all (default: ${VARIANT})
   --arch <arch>         Architecture: amd64, arm64, or all (default: ${ARCH})
   --bin-dir <dir>       Directory containing built binaries (default: ${BIN_DIR})
@@ -38,7 +41,7 @@ Options:
 
 Examples:
   $(basename "$0") --variant all --arch all
-  $(basename "$0") --version 1.23.2-rc.1 --variant full --arch amd64
+  $(basename "$0") --channel testing --version 1.23.2-rc.1 --variant all --arch all
 EOF
     exit 0
 }
@@ -62,6 +65,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --revision=*)
             REVISION="${1#*=}"
+            shift
+            ;;
+        --channel)
+            CHANNEL="$2"
+            shift 2
+            ;;
+        --channel=*)
+            CHANNEL="${1#*=}"
             shift
             ;;
         --variant)
@@ -124,6 +135,14 @@ to_deb_version() {
 
 DEB_VERSION="$(to_deb_version "${VERSION}")"
 FULL_DEB_VERSION="${DEB_VERSION}-${REVISION}"
+
+case "${CHANNEL}" in
+    stable|testing) ;;
+    *)
+        echo "Error: Invalid --channel '${CHANNEL}' (expected: stable, testing)" >&2
+        exit 1
+        ;;
+esac
 
 VARIANTS=()
 case "${VARIANT}" in
@@ -229,22 +248,44 @@ build_one_deb() {
 
     verify_static_binary "${bin_path}" "${arch}"
 
-    local pkg_name="polardns"
-    local conflict_pkg="polardns-lean"
-    local summary="High-performance rule-based DNS proxy and router (full static build)"
+    local suffix=""
+    local channel_note=""
+    if [ "${CHANNEL}" = "testing" ]; then
+        suffix="-test"
+        channel_note=" (testing channel)"
+    fi
+
+    local pkg_name="polardns${suffix}"
+    local summary="High-performance rule-based DNS proxy and router (full static build${channel_note})"
     local extra_desc=" This package provides the full-featured static musl build including DoT, DoH,
  DoQ, DoH3 (QUIC), TOML/YAML configuration, web-rules, ipset/nftables, and
  regex/keyword rule matching."
-    local provides_line=""
 
     if [ "${var}" = "lean" ]; then
-        pkg_name="polardns-lean"
-        conflict_pkg="polardns"
-        summary="High-performance rule-based DNS proxy and router (lean tls,toml,wolfssl)"
+        pkg_name="polardns-lean${suffix}"
+        summary="High-performance rule-based DNS proxy and router (lean tls,toml,wolfssl${channel_note})"
         extra_desc=" This package provides the ultra-lean static musl build (features:
  tls,toml,wolfssl) optimized for minimal disk and memory footprint."
+    fi
+
+    if [ "${CHANNEL}" = "testing" ]; then
+        extra_desc="${extra_desc}
+ .
+ Packaged from the PolarDNS testing/prerelease channel."
+    fi
+
+    local provides_line=""
+    if [ "${pkg_name}" != "polardns" ]; then
         provides_line="Provides: polardns"$'\n'
     fi
+
+    local conflict_pkg=""
+    local p
+    for p in "polardns" "polardns-lean" "polardns-test" "polardns-lean-test"; do
+        if [ "${p}" != "${pkg_name}" ]; then
+            conflict_pkg="${conflict_pkg:+${conflict_pkg}, }${p}"
+        fi
+    done
 
     local stage_dir
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/polardns-deb-${var}-${arch}.XXXXXX")"

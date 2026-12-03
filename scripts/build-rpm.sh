@@ -13,6 +13,7 @@ POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 RELEASE="1"
+CHANNEL="stable"    # stable | testing
 ARCH="all"          # x86_64/amd64 | aarch64/arm64 | all
 BIN_DIR="${POLAR_ROOT}/release"
 OUT_DIR="${POLAR_ROOT}/dist-pkg/rpm"
@@ -28,6 +29,7 @@ Usage: $(basename "$0") [OPTIONS]
 Options:
   --version <ver>       Package upstream version (default: ${DEFAULT_VERSION})
   --release <rel>       RPM release number (default: ${RELEASE})
+  --channel <ch>        Release channel: stable or testing (default: ${CHANNEL})
   --arch <arch>         Architecture: x86_64 (amd64), aarch64 (arm64), or all (default: ${ARCH})
   --bin-dir <dir>       Directory containing built binaries (default: ${BIN_DIR})
   --out-dir <dir>       Output directory for .rpm files (default: ${OUT_DIR})
@@ -37,7 +39,7 @@ Options:
 
 Examples:
   $(basename "$0") --arch all
-  $(basename "$0") --version 1.24.0-rc.1 --arch x86_64 --sign-gpg KEYID
+  $(basename "$0") --channel testing --version 1.24.0-rc.1 --arch x86_64 --sign-gpg KEYID
 EOF
     exit 0
 }
@@ -61,6 +63,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --release=*)
             RELEASE="${1#*=}"
+            shift
+            ;;
+        --channel)
+            CHANNEL="$2"
+            shift 2
+            ;;
+        --channel=*)
+            CHANNEL="${1#*=}"
             shift
             ;;
         --arch)
@@ -120,6 +130,19 @@ to_rpm_version() {
         echo "${raw}"
     fi
 }
+
+case "${CHANNEL}" in
+    stable)
+        PKG_NAME="polardns"
+        ;;
+    testing)
+        PKG_NAME="polardns-test"
+        ;;
+    *)
+        echo "Error: Invalid --channel '${CHANNEL}' (expected: stable, testing)" >&2
+        exit 1
+        ;;
+esac
 
 RPM_VERSION="$(to_rpm_version "${VERSION}")"
 
@@ -210,7 +233,7 @@ build_one_rpm() {
     rpmbuild -bb \
         --target "${rpm_arch}-linux" \
         --define "_topdir ${topdir}" \
-        --define "pkg_name polardns" \
+        --define "pkg_name ${PKG_NAME}" \
         --define "pkg_version ${RPM_VERSION}" \
         --define "pkg_release ${RELEASE}" \
         --define "binary_path ${bin_path}" \
@@ -224,7 +247,7 @@ build_one_rpm() {
         return 1
     fi
 
-    local out_rpm="${OUT_DIR}/polardns-${RPM_VERSION}-${RELEASE}.${rpm_arch}.rpm"
+    local out_rpm="${OUT_DIR}/${PKG_NAME}-${RPM_VERSION}-${RELEASE}.${rpm_arch}.rpm"
     cp -f "${built_rpm}" "${out_rpm}"
 
     if [ -n "${SIGN_GPG}" ]; then

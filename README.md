@@ -325,8 +325,8 @@ Official GPG-signed Linux package repositories are hosted at https://zhfreal.git
 | :--- | :--- |
 | **Repository Portal** | https://zhfreal.github.io/polardns/ |
 | **GPG Signing Key** | https://zhfreal.github.io/polardns/gpg.key (RSA-4096, fingerprint `7413D5883D9779FA632476534F684EF7510D1CC5`) |
-| **APT Repository** (Debian 12+, Ubuntu 20.04+) | `https://zhfreal.github.io/polardns/apt` — suites: `stable`, `testing`; component: `main`; arch: `amd64`, `arm64`; packages: `polardns` (full), `polardns-lean` (`tls,toml,wolfssl`) |
-| **DNF / YUM Repository** (RHEL 8+, CentOS Stream 9+, Fedora 43+) | `https://zhfreal.github.io/polardns/rpm/{stable,testing}/$basearch/` — arch: `x86_64`, `aarch64`; repo files: `polardns.repo`, `polardns-testing.repo` |
+| **APT Repository** (Debian 12+, Ubuntu 20.04+) | `https://zhfreal.github.io/polardns/apt` — suites: `stable`, `testing`; component: `main`; arch: `amd64`, `arm64`; packages: `polardns`, `polardns-lean` (`stable`), `polardns-test`, `polardns-lean-test` (`testing`) |
+| **DNF / YUM Repository** (RHEL 8+, CentOS Stream 9+, Fedora 43+) | `https://zhfreal.github.io/polardns/rpm/{stable,testing}/$basearch/` — arch: `x86_64`, `aarch64`; packages: `polardns` (`stable`), `polardns-test` (`testing`); repo files: `polardns.repo`, `polardns-testing.repo` |
 
 ### Debian 12+ / Ubuntu 20.04+ (APT Repository)
 
@@ -345,7 +345,9 @@ sudo apt-get install -y polardns       # Full-featured (DoT/DoH/DoQ/DoH3, YAML, 
 curl -fsSL https://zhfreal.github.io/polardns/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/polardns-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/polardns-archive-keyring.gpg] https://zhfreal.github.io/polardns/apt testing main" | sudo tee /etc/apt/sources.list.d/polardns-testing.list
 sudo apt-get update
-sudo apt-get install -y polardns
+sudo apt-get install -y polardns-test
+# Or lean testing build:
+# sudo apt-get install -y polardns-lean-test
 ```
 
 ### RHEL 8+ / CentOS Stream 9+ / Fedora 43+ (DNF / YUM Repository)
@@ -359,7 +361,7 @@ sudo dnf install -y polardns
 **Testing channel (prereleases):**
 ```bash
 sudo curl -fsSL https://zhfreal.github.io/polardns/rpm/polardns-testing.repo -o /etc/yum.repos.d/polardns-testing.repo
-sudo dnf install -y polardns
+sudo dnf install -y polardns-test
 ```
 
 ### Standalone `.deb` / `.rpm` Installation

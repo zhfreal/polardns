@@ -22,6 +22,13 @@ Requires(pre):  shadow-utils
 Requires(post): libcap
 Recommends:     systemd
 
+%if "%{pkg_name}" == "polardns-test"
+Provides:       polardns = %{version}-%{release}
+Conflicts:      polardns
+%else
+Conflicts:      polardns-test
+%endif
+
 %description
 PolarDNS is a modern, high-performance rule-based DNS proxy and router
 supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local

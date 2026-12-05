@@ -5,7 +5,7 @@
 %global _build_id_links none
 
 %{!?pkg_name: %define pkg_name polardns}
-%{!?pkg_version: %define pkg_version 1.23.2}
+%{!?pkg_version: %define pkg_version 1.24.0}
 %{!?pkg_release: %define pkg_release 1}
 
 Name:           %{pkg_name}
@@ -167,5 +167,8 @@ fi
 %attr(0644, root, root) /usr/share/doc/%{name}/examples/rules/*
 
 %changelog
+* Sat Dec 05 2026 PolarDNS Maintainers <https://github.com/zhfreal/polardns> - 1.24.0-1
+- Add 32-bit Linux (i686/armv7hl) and Windows (x86) compatibility and packaging
+
 * Tue Dec 01 2026 PolarDNS Maintainers <https://github.com/zhfreal/polardns> - 1.23.2-1
 - Universal static musl RPM packaging for RHEL 8+, CentOS Stream 9+, and Fedora 43+

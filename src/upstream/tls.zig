@@ -1810,7 +1810,7 @@ test "tls: DotConnectionPool resolveMeasuredCancel aborts mid-handshake on Cance
     defer _ = os_compat.posix.system.close(cancel_fd);
 
     var cancelled: std.atomic.Value(bool) = .init(false);
-    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    var dl: os_compat.Atomic64(i64) = .init(std.math.maxInt(i64));
     var stop_srv: std.atomic.Value(bool) = .init(false);
 
     const Canceller = struct {

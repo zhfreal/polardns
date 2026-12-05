@@ -78,7 +78,7 @@
 
     <div class="card">
       <h2>Debian 12+ / Ubuntu 20.04+ (APT)</h2>
-      <p>Supported architectures: <code>amd64</code>, <code>arm64</code>. Stable packages: <code>polardns</code> (full), <code>polardns-lean</code> (<code>tls,toml,wolfssl</code>). Testing packages: <code>polardns-test</code>, <code>polardns-lean-test</code>.</p>
+      <p>Supported architectures: <code>amd64</code>, <code>arm64</code>, <code>i386</code>, <code>armhf</code>. Stable packages: <code>polardns</code> (full), <code>polardns-lean</code> (<code>tls,toml,wolfssl</code>). Testing packages: <code>polardns-test</code>, <code>polardns-lean-test</code>.</p>
       <h3>Stable Channel</h3>
       <pre><code>curl -fsSL https://zhfreal.github.io/polardns/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/polardns-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/polardns-archive-keyring.gpg] https://zhfreal.github.io/polardns/apt stable main" | sudo tee /etc/apt/sources.list.d/polardns.list
@@ -93,7 +93,7 @@ sudo apt-get install -y polardns-test   # or: polardns-lean-test</code></pre>
 
     <div class="card">
       <h2>RHEL 8+ / CentOS Stream 9+ / Fedora 43+ (DNF / YUM)</h2>
-      <p>Supported architectures: <code>x86_64</code>, <code>aarch64</code>. Packages: <code>polardns</code> (stable), <code>polardns-test</code> (testing).</p>
+      <p>Supported architectures: <code>x86_64</code>, <code>aarch64</code>, <code>i686</code>, <code>armv7hl</code>. Packages: <code>polardns</code> (stable), <code>polardns-test</code> (testing).</p>
       <h3>Stable Channel</h3>
       <pre><code>sudo curl -fsSL https://zhfreal.github.io/polardns/rpm/polardns.repo -o /etc/yum.repos.d/polardns.repo
 sudo dnf install -y polardns</code></pre>

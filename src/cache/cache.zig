@@ -255,8 +255,8 @@ pub const DnsCache = struct {
     stale_sec: i32,
     refresh_pct: ?u8,
     nodata_ttl: u32,
-    min_ttl: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
-    max_ttl: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
+    min_ttl: os_compat.Atomic64(i64) = os_compat.Atomic64(i64).init(-1),
+    max_ttl: os_compat.Atomic64(i64) = os_compat.Atomic64(i64).init(-1),
     evict_cursor: std.atomic.Value(usize) align(std.atomic.cache_line) = std.atomic.Value(usize).init(0),
     evicting_global: std.atomic.Value(bool) align(std.atomic.cache_line) = std.atomic.Value(bool).init(false),
     evict_retry: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -345,8 +345,8 @@ pub const DnsCache = struct {
             .stale_sec = stale_sec,
             .refresh_pct = refresh_pct,
             .nodata_ttl = nodata_ttl,
-            .min_ttl = std.atomic.Value(i64).init(if (min_ttl) |v| @as(i64, v) else -1),
-            .max_ttl = std.atomic.Value(i64).init(if (max_ttl) |v| @as(i64, v) else -1),
+            .min_ttl = os_compat.Atomic64(i64).init(if (min_ttl) |v| @as(i64, v) else -1),
+            .max_ttl = os_compat.Atomic64(i64).init(if (max_ttl) |v| @as(i64, v) else -1),
         };
         return self;
     }

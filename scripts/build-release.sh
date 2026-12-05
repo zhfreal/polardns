@@ -42,7 +42,7 @@ if [ ! -x "${ZIG_BIN}" ]; then
 fi
 
 # Detect PolarDNS version and commit
-DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
+DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 COMMIT="$(cd "${POLAR_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 
@@ -51,12 +51,15 @@ MUSL_PRESETS=(
     "linux-amd64v3-musl"
     "linux-amd64-musl"
     "linux-arm64-musl"
+    "linux-x86-musl"
+    "linux-armv7-musl"
 )
 
 WINDOWS_PRESETS=(
     "windows-amd64v3"
     "windows-amd64"
     "windows-arm64"
+    "windows-x86"
 )
 
 DARWIN_PRESETS=(
@@ -111,6 +114,7 @@ build_embedded_wolfssl() {
 
     local work_dir="${POLAR_ROOT}/.zig-cache/wolfssl-src"
     local host_triplet="${target_abi}"
+    local cc_flags=""
     local extra_configure_flags=()
     local env_vars=()
 
@@ -119,6 +123,10 @@ build_embedded_wolfssl() {
             host_triplet="aarch64-w64-mingw32"
             target_abi="aarch64-windows-gnu"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-aarch64"
+        elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-windows-gnu" ]; then
+            host_triplet="i686-w64-mingw32"
+            target_abi="i686-windows-gnu"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86"
         else
             host_triplet="x86_64-w64-mingw32"
             target_abi="x86_64-windows-gnu"
@@ -142,12 +150,24 @@ build_embedded_wolfssl() {
             host_triplet="aarch64-linux-musl"
             target_abi="aarch64-linux-musl"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-aarch64"
+            extra_configure_flags+=("--enable-sp-asm")
+        elif [[ "${target_abi}" == arm* ]]; then
+            host_triplet="arm-linux-musleabihf"
+            target_abi="arm-linux-musleabihf"
+            cc_flags=" -march=armv7-a -mfpu=vfpv3-d16"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-linux-arm"
+            extra_configure_flags+=("--disable-sp-asm")
+        elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-linux-musl" ]; then
+            host_triplet="i686-linux-musl"
+            target_abi="i686-linux-musl"
+            [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-linux-x86"
+            extra_configure_flags+=("--disable-sp-asm")
         else
             host_triplet="x86_64-linux-musl"
             target_abi="x86_64-linux-musl"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded"
+            extra_configure_flags+=("--enable-sp-asm")
         fi
-        extra_configure_flags+=("--enable-sp-asm")
     fi
 
     echo "===> Building embedded wolfSSL (${WOLFSSL_VERSION}) for ${target_abi}..."
@@ -173,10 +193,10 @@ build_embedded_wolfssl() {
     fi
 
     mkdir -p "${target_dir}"
-    make clean 2>/dev/null || true
+    make distclean 2>/dev/null || make clean 2>/dev/null || true
 
     env ${env_vars[@]+"${env_vars[@]}"} \
-        CC="${ZIG_BIN} cc -target ${target_abi}" \
+        CC="${ZIG_BIN} cc -target ${target_abi}${cc_flags}" \
         AR="${ZIG_BIN} ar" \
         RANLIB="${ZIG_BIN} ranlib" \
         CFLAGS="-O2 -DRSA_LOW_MEM -DCURVE25519_SMALL -DED25519_SMALL \
@@ -211,6 +231,7 @@ build_embedded_quic() {
     local quic_src_root="${POLAR_ROOT}/.zig-cache/quic-src"
     local host_triplet=""
     local os_arch_suffix=""
+    local cc_flags=""
     local extra_cflags=""
     local env_vars=(
         "ac_cv_func_malloc_0_nonnull=yes"
@@ -222,6 +243,10 @@ build_embedded_quic() {
             host_triplet="aarch64-w64-mingw32"
             target_abi="aarch64-windows-gnu"
             os_arch_suffix="windows-aarch64"
+        elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-windows-gnu" ]; then
+            host_triplet="i686-w64-mingw32"
+            target_abi="i686-windows-gnu"
+            os_arch_suffix="windows-x86"
         else
             host_triplet="x86_64-w64-mingw32"
             target_abi="x86_64-windows-gnu"
@@ -244,6 +269,15 @@ build_embedded_quic() {
             host_triplet="aarch64-linux-musl"
             target_abi="aarch64-linux-musl"
             os_arch_suffix="linux-aarch64"
+        elif [[ "${target_abi}" == arm* ]]; then
+            host_triplet="arm-linux-musleabihf"
+            target_abi="arm-linux-musleabihf"
+            cc_flags=" -march=armv7-a -mfpu=vfpv3-d16"
+            os_arch_suffix="linux-arm"
+        elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-linux-musl" ]; then
+            host_triplet="i686-linux-musl"
+            target_abi="i686-linux-musl"
+            os_arch_suffix="linux-x86"
         else
             host_triplet="x86_64-linux-musl"
             target_abi="x86_64-linux-musl"
@@ -275,7 +309,7 @@ build_embedded_quic() {
             cd "${build_ngtcp2}"
 
             env ${env_vars[@]+"${env_vars[@]}"} \
-                CC="${ZIG_BIN} cc -target ${target_abi}" \
+                CC="${ZIG_BIN} cc -target ${target_abi}${cc_flags}" \
                 AR="${ZIG_BIN} ar" \
                 RANLIB="${ZIG_BIN} ranlib" \
                 CFLAGS="-O2 -ffunction-sections -fdata-sections${extra_cflags}" \
@@ -310,7 +344,7 @@ build_embedded_quic() {
         cd "${build_nghttp3}"
 
         env ${env_vars[@]+"${env_vars[@]}"} \
-            CC="${ZIG_BIN} cc -target ${target_abi}" \
+            CC="${ZIG_BIN} cc -target ${target_abi}${cc_flags}" \
             AR="${ZIG_BIN} ar" \
             RANLIB="${ZIG_BIN} ranlib" \
             CFLAGS="-O2 -ffunction-sections -fdata-sections${extra_cflags}" \
@@ -359,11 +393,14 @@ Individual Presets:
     linux-amd64v3-musl, v3     Linux x86_64-v3 (AVX2/FMA) static musl
     linux-amd64-musl, amd64    Linux x86_64 baseline static musl
     linux-arm64-musl, arm64    Linux aarch64 static musl
+    linux-x86-musl, x86        Linux i686 (32-bit x86) static musl
+    linux-armv7-musl, armv7    Linux ARMv7 hard-float (armhf/armv7hl) static musl
 
   Windows:
     windows-amd64v3            Windows x86_64-v3 (.exe)
     windows-amd64              Windows x86_64 baseline (.exe)
     windows-arm64              Windows ARM64 (.exe)
+    windows-x86                Windows x86 32-bit (.exe)
 
   macOS / Darwin:
     darwin-arm64               macOS Apple Silicon (M1/M2/M3/M4)
@@ -518,6 +555,14 @@ while [[ $# -gt 0 ]]; do
             SELECTED_TARGETS+=("linux-arm64-musl")
             shift
             ;;
+        x86|i386|i686|linux-x86|linux-i386|linux-i686)
+            SELECTED_TARGETS+=("linux-x86-musl")
+            shift
+            ;;
+        armv7|armv7l|armv7hl|armhf|arm|linux-armv7|linux-armhf)
+            SELECTED_TARGETS+=("linux-armv7-musl")
+            shift
+            ;;
         musl|linux)
             SELECTED_TARGETS+=("${MUSL_PRESETS[@]}")
             shift
@@ -540,6 +585,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         windows-arm64|win-arm64|win-aarch64)
             SELECTED_TARGETS+=("windows-arm64")
+            shift
+            ;;
+        windows-x86|win-x86|windows-i386|windows-i686|win32)
+            SELECTED_TARGETS+=("windows-x86")
             shift
             ;;
         darwin-amd64|mac-amd64|darwin-x86_64|mac-x86_64)
@@ -632,6 +681,18 @@ resolve_target_abi_and_paths() {
             RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-linux-aarch64/lib/libngtcp2.a"
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-linux-aarch64/lib/libnghttp3.a"
             ;;
+        linux-x86*musl)
+            RESOLVED_ABI="i686-linux-musl"
+            RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-linux-x86/lib/libwolfssl.a"
+            RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-linux-x86/lib/libngtcp2.a"
+            RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-linux-x86/lib/libnghttp3.a"
+            ;;
+        linux-armv7*musl)
+            RESOLVED_ABI="arm-linux-musleabihf"
+            RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-linux-arm/lib/libwolfssl.a"
+            RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-linux-arm/lib/libngtcp2.a"
+            RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-linux-arm/lib/libnghttp3.a"
+            ;;
         windows-amd64*)
             RESOLVED_ABI="x86_64-windows-gnu"
             RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86_64/lib/libwolfssl.a"
@@ -643,6 +704,12 @@ resolve_target_abi_and_paths() {
             RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-windows-aarch64/lib/libwolfssl.a"
             RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-windows-aarch64/lib/libngtcp2.a"
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-windows-aarch64/lib/libnghttp3.a"
+            ;;
+        windows-x86*)
+            RESOLVED_ABI="i686-windows-gnu"
+            RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86/lib/libwolfssl.a"
+            RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-windows-x86/lib/libngtcp2.a"
+            RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-windows-x86/lib/libnghttp3.a"
             ;;
         darwin-arm64*)
             RESOLVED_ABI="aarch64-macos"
@@ -826,7 +893,13 @@ build_target_variant() {
             if [[ "${preset}" != *"amd64v3"* ]] || (grep -q "avx2" /proc/cpuinfo && grep -q "fma" /proc/cpuinfo && grep -q "bmi2" /proc/cpuinfo); then
                 can_exec=true
             fi
+        elif [[ "${preset}" == *"x86"* ]] && { [ "${host_arch}" = "i386" ] || [ "${host_arch}" = "i686" ] || [ "${host_arch}" = "x86_64" ]; }; then
+            if "${dest_bin}" --version >/dev/null 2>&1; then
+                can_exec=true
+            fi
         elif [[ "${preset}" == *"arm64"* ]] && [ "${host_arch}" = "aarch64" ]; then
+            can_exec=true
+        elif [[ "${preset}" == *"armv7"* ]] && [[ "${host_arch}" == armv7* ]]; then
             can_exec=true
         fi
         if [ "${can_exec}" = true ]; then

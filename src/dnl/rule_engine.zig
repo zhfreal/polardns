@@ -42,6 +42,14 @@ fn fdFileSizeNonDestructive(fd: i32) u64 {
             return stx.size;
         }
     }
+    if (comptime builtin.os.tag == .linux and @sizeOf(usize) == 4) {
+        var end_off: os_compat.linux.off_t = 0;
+        const rc = os_compat.linux.llseek(fd, 0, &end_off, 2); // SEEK_END
+        var zero_off: os_compat.linux.off_t = 0;
+        _ = os_compat.linux.llseek(fd, 0, &zero_off, 0); // rewind SEEK_SET
+        if (rc == 0 and end_off > 0) return @intCast(end_off);
+        return 0;
+    }
     const end_rc = os_compat.linux.lseek(fd, 0, 2); // SEEK_END
     const end_signed: isize = @bitCast(end_rc);
     _ = os_compat.linux.lseek(fd, 0, 0); // rewind SEEK_SET

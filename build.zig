@@ -9,12 +9,17 @@ pub const TargetPreset = enum {
     @"linux-amd64",
     @"linux-amd64v3",
     @"linux-arm64",
+    @"linux-x86",
+    @"linux-armv7",
     @"linux-amd64-musl",
     @"linux-amd64v3-musl",
     @"linux-arm64-musl",
+    @"linux-x86-musl",
+    @"linux-armv7-musl",
     @"windows-amd64",
     @"windows-amd64v3",
     @"windows-arm64",
+    @"windows-x86",
     @"darwin-amd64",
     @"darwin-amd64v3",
     @"darwin-arm64",
@@ -42,6 +47,19 @@ fn resolvePresetTarget(b: *std.Build, preset: TargetPreset) std.Build.ResolvedTa
             .os_tag = .linux,
             .abi = .musl,
         }),
+        .@"linux-x86", .@"linux-x86-musl" => b.resolveTargetQuery(.{
+            .cpu_arch = .x86,
+            .os_tag = .linux,
+            .abi = .musl,
+        }),
+        .@"linux-armv7", .@"linux-armv7-musl" => b.resolveTargetQuery(.{
+            .cpu_arch = .arm,
+            .os_tag = .linux,
+            .abi = .musleabihf,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.baseline },
+            .cpu_features_add = std.Target.arm.featureSet(&.{.vfp3d16}),
+            .cpu_features_sub = std.Target.arm.featureSet(&.{.neon}),
+        }),
         .@"windows-amd64" => b.resolveTargetQuery(.{
             .cpu_arch = .x86_64,
             .os_tag = .windows,
@@ -55,6 +73,11 @@ fn resolvePresetTarget(b: *std.Build, preset: TargetPreset) std.Build.ResolvedTa
         }),
         .@"windows-arm64" => b.resolveTargetQuery(.{
             .cpu_arch = .aarch64,
+            .os_tag = .windows,
+            .abi = .gnu,
+        }),
+        .@"windows-x86" => b.resolveTargetQuery(.{
+            .cpu_arch = .x86,
             .os_tag = .windows,
             .abi = .gnu,
         }),
@@ -78,7 +101,7 @@ pub fn build(b: *std.Build) void {
     const target_preset = b.option(
         TargetPreset,
         "target-preset",
-        "Cross-compilation target preset (linux-amd64, linux-amd64v3, linux-arm64, linux-amd64-musl, linux-amd64v3-musl, linux-arm64-musl, windows-amd64, windows-amd64v3, windows-arm64, darwin-amd64, darwin-amd64v3, darwin-arm64)",
+        "Cross-compilation target preset (linux-amd64, linux-amd64v3, linux-arm64, linux-x86, linux-armv7, linux-amd64-musl, linux-amd64v3-musl, linux-arm64-musl, linux-x86-musl, linux-armv7-musl, windows-amd64, windows-amd64v3, windows-arm64, windows-x86, darwin-amd64, darwin-amd64v3, darwin-arm64)",
     ) orelse .native;
 
     const target = if (target_preset == .native)
@@ -160,7 +183,7 @@ pub fn build(b: *std.Build) void {
     const has_explicit_opt = b.user_input_options.get("optimize") != null or b.user_input_options.get("release") != null;
     const optimize = if (lean and !has_explicit_opt) .small else std_optimize;
 
-    const pkg_version = "1.23.2";
+    const pkg_version = "1.24.0";
     const effective_version = b.option([]const u8, "version", "Override PolarDNS version string") orelse pkg_version;
 
     // Git commit detection
@@ -607,7 +630,11 @@ pub fn build(b: *std.Build) void {
     });
     build_embedded_wolfssl_step.dependOn(&build_wolfssl_cmd.step);
 
-    const has_embedded_wolfssl = fileExists(b, "c/wolfssl-embedded/lib/libwolfssl.a");
+    const target_os_name = @tagName(target.result.os.tag);
+    const target_arch_name = @tagName(target.result.cpu.arch);
+    const has_embedded_wolfssl = fileExists(b, b.fmt("c/wolfssl-embedded-{s}-{s}/lib/libwolfssl.a", .{ target_os_name, target_arch_name })) or
+        fileExists(b, b.fmt("c/wolfssl-embedded-{s}/lib/libwolfssl.a", .{target_arch_name})) or
+        fileExists(b, "c/wolfssl-embedded/lib/libwolfssl.a");
     if (need_crypto and !has_embedded_wolfssl and crypto_opts.wolfssl_lib_dir == null) {
         exe.step.dependOn(&build_wolfssl_cmd.step);
     }
@@ -620,23 +647,28 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // Cross-compilation verification step: 'zig build cross'
-    // Builds Linux (gnu & musl: amd64, amd64v3, arm64), Windows (amd64, amd64v3, arm64), and Darwin (amd64, amd64v3, arm64)
-    const cross_step = b.step("cross", "Cross-compile PolarDNS for Linux (gnu/musl), Windows, and Darwin (amd64, amd64v3, arm64)");
+    // Builds Linux (gnu & musl: amd64, amd64v3, arm64, x86, armv7), Windows (amd64, amd64v3, arm64, x86), and Darwin (amd64, amd64v3, arm64)
+    const cross_step = b.step("cross", "Cross-compile PolarDNS for Linux (gnu/musl), Windows, and Darwin (amd64, amd64v3, arm64, x86, armv7)");
     const cross_presets = [_]struct { name: []const u8, preset: TargetPreset }{
         .{ .name = "polardns-linux-amd64", .preset = .@"linux-amd64" },
         .{ .name = "polardns-linux-amd64v3", .preset = .@"linux-amd64v3" },
         .{ .name = "polardns-linux-arm64", .preset = .@"linux-arm64" },
+        .{ .name = "polardns-linux-x86", .preset = .@"linux-x86" },
+        .{ .name = "polardns-linux-armv7", .preset = .@"linux-armv7" },
         .{ .name = "polardns-linux-amd64-musl", .preset = .@"linux-amd64-musl" },
         .{ .name = "polardns-linux-amd64v3-musl", .preset = .@"linux-amd64v3-musl" },
         .{ .name = "polardns-linux-arm64-musl", .preset = .@"linux-arm64-musl" },
+        .{ .name = "polardns-linux-x86-musl", .preset = .@"linux-x86-musl" },
+        .{ .name = "polardns-linux-armv7-musl", .preset = .@"linux-armv7-musl" },
         .{ .name = "polardns-windows-amd64", .preset = .@"windows-amd64" },
         .{ .name = "polardns-windows-amd64v3", .preset = .@"windows-amd64v3" },
         .{ .name = "polardns-windows-arm64", .preset = .@"windows-arm64" },
+        .{ .name = "polardns-windows-x86", .preset = .@"windows-x86" },
         .{ .name = "polardns-darwin-amd64", .preset = .@"darwin-amd64" },
         .{ .name = "polardns-darwin-amd64v3", .preset = .@"darwin-amd64v3" },
         .{ .name = "polardns-darwin-arm64", .preset = .@"darwin-arm64" },
     };
-    const check_cross_tls_step = b.step("check-cross-tls", "Object-compile TLS+QUIC across all 12 cross targets without target wolfssl");
+    const check_cross_tls_step = b.step("check-cross-tls", "Object-compile TLS+QUIC across all 17 cross targets without target wolfssl");
     var tls_opts_cfg = opts_cfg;
     tls_opts_cfg.lean = false;
     tls_opts_cfg.any_tls = true;

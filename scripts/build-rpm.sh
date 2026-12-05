@@ -3,18 +3,18 @@
 # PolarDNS Universal RPM Package Builder (RHEL 8+, CentOS Stream 9+, Fedora 43+)
 #
 # Builds XZ-compressed, SHA-256 RPMs containing full-featured static musl
-# binaries for x86_64 (amd64) and aarch64 (arm64).
+# binaries for x86_64 (amd64), aarch64 (arm64), i686 (x86), and armv7hl (armv7).
 # ==============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
+DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 RELEASE="1"
 CHANNEL="stable"    # stable | testing
-ARCH="all"          # x86_64/amd64 | aarch64/arm64 | all
+ARCH="all"          # x86_64 | aarch64 | i686 | armv7hl | all
 BIN_DIR="${POLAR_ROOT}/release"
 OUT_DIR="${POLAR_ROOT}/dist-pkg/rpm"
 SIGN_GPG=""
@@ -30,7 +30,7 @@ Options:
   --version <ver>       Package upstream version (default: ${DEFAULT_VERSION})
   --release <rel>       RPM release number (default: ${RELEASE})
   --channel <ch>        Release channel: stable or testing (default: ${CHANNEL})
-  --arch <arch>         Architecture: x86_64 (amd64), aarch64 (arm64), or all (default: ${ARCH})
+  --arch <arch>         Architecture: x86_64 (amd64), aarch64 (arm64), i686 (x86), armv7hl (armv7), or all (default: ${ARCH})
   --bin-dir <dir>       Directory containing built binaries (default: ${BIN_DIR})
   --out-dir <dir>       Output directory for .rpm files (default: ${OUT_DIR})
   --sign-gpg <key>      Sign built RPMs with GPG key ID/fingerprint via rpmsign
@@ -148,11 +148,13 @@ RPM_VERSION="$(to_rpm_version "${VERSION}")"
 
 ARCHES=()
 case "${ARCH}" in
-    amd64|x86_64)  ARCHES=("x86_64") ;;
-    arm64|aarch64) ARCHES=("aarch64") ;;
-    all)           ARCHES=("x86_64" "aarch64") ;;
+    amd64|x86_64)               ARCHES=("x86_64") ;;
+    arm64|aarch64)              ARCHES=("aarch64") ;;
+    i386|i686|x86)              ARCHES=("i686") ;;
+    armhf|armv7|armv7l|armv7hl) ARCHES=("armv7hl") ;;
+    all)                        ARCHES=("x86_64" "aarch64" "i686" "armv7hl") ;;
     *)
-        echo "Error: Invalid --arch '${ARCH}' (expected x86_64/amd64, aarch64/arm64, or all)" >&2
+        echo "Error: Invalid --arch '${ARCH}' (expected x86_64/amd64, aarch64/arm64, i686/x86, armv7hl/armv7, or all)" >&2
         exit 1
         ;;
 esac
@@ -166,12 +168,25 @@ if [ -d "${BIN_DIR}" ]; then
     BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
 fi
 
-resolve_binary_for_rpm_arch() {
+resolve_target_preset_for_rpm_arch() {
     local rpm_arch="$1"
     case "${rpm_arch}" in
-        x86_64)  echo "${BIN_DIR}/polardns-linux-amd64-musl" ;;
-        aarch64) echo "${BIN_DIR}/polardns-linux-arm64-musl" ;;
+        x86_64)  echo "linux-amd64-musl" ;;
+        aarch64) echo "linux-arm64-musl" ;;
+        i686)    echo "linux-x86-musl" ;;
+        armv7hl) echo "linux-armv7-musl" ;;
+        *)
+            echo "Error: Unsupported rpm architecture '${rpm_arch}'" >&2
+            return 1
+            ;;
     esac
+}
+
+resolve_binary_for_rpm_arch() {
+    local rpm_arch="$1"
+    local preset
+    preset="$(resolve_target_preset_for_rpm_arch "${rpm_arch}")"
+    echo "${BIN_DIR}/polardns-${preset}"
 }
 
 verify_static_binary() {
@@ -201,6 +216,14 @@ verify_static_binary() {
             echo "Error: Expected ARM aarch64 ELF for ${bin_path}, got: ${file_info}" >&2
             return 1
         fi
+        if [ "${rpm_arch}" = "i686" ] && { [[ "${file_info}" != *"32-bit"* ]] || { [[ "${file_info}" != *"80386"* ]] && [[ "${file_info}" != *"i386"* ]]; }; }; then
+            echo "Error: Expected 32-bit x86 ELF for ${bin_path}, got: ${file_info}" >&2
+            return 1
+        fi
+        if [ "${rpm_arch}" = "armv7hl" ] && { [[ "${file_info}" != *"32-bit"* ]] || [[ "${file_info}" != *"ARM"* ]] || [[ "${file_info}" == *"aarch64"* ]]; }; then
+            echo "Error: Expected 32-bit ARM ELF for ${bin_path}, got: ${file_info}" >&2
+            return 1
+        fi
     fi
 }
 
@@ -210,8 +233,8 @@ build_one_rpm() {
     bin_path="$(resolve_binary_for_rpm_arch "${rpm_arch}")"
 
     if [ ! -f "${bin_path}" ] && [ "${BUILD_BINARIES}" = true ]; then
-        local preset="linux-amd64-musl"
-        [ "${rpm_arch}" = "aarch64" ] && preset="linux-arm64-musl"
+        local preset
+        preset="$(resolve_target_preset_for_rpm_arch "${rpm_arch}")"
         echo "===> Missing ${bin_path}; building via build-release.sh..."
         "${POLAR_ROOT}/scripts/build-release.sh" \
             --variant full \

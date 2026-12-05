@@ -1415,7 +1415,7 @@ const RecentAddEntry = struct {
 
 var recent_dedup_lock: timer.SpinLock = .{};
 var recent_dedup_table: [RECENT_DEDUP_SLOTS]RecentAddEntry = @splat(.{});
-var netlink_backoff_until_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0);
+var netlink_backoff_until_ms: os_compat.Atomic64(i64) = os_compat.Atomic64(i64).init(0);
 
 fn recentAddHash(target: *const SetTarget, ip: IpAddr) u64 {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);

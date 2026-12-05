@@ -16,7 +16,7 @@ const SOCKET_POOL_SIZE: usize = 16;
 
 pub const CancelSignal = struct {
     cancelled: *const std.atomic.Value(bool),
-    deadline_ms: *const std.atomic.Value(i64),
+    deadline_ms: *const os_compat.Atomic64(i64),
     cancel_fd: os_compat.posix.system.fd_t = -1,
 
     pub inline fn isCancelled(self: CancelSignal) bool {
@@ -1168,7 +1168,7 @@ test "udp_mux: drops QR=0 and QCLASS mismatch packets and aborts on CancelSignal
 
     // Pre-cancelled signal aborts immediately
     var cancelled: std.atomic.Value(bool) = .init(true);
-    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    var dl: os_compat.Atomic64(i64) = .init(std.math.maxInt(i64));
     const t0 = timer.nowMs();
     const cres = try mux.sendQueryCancel(target_addr, query, 2000, allocator, .{
         .cancelled = &cancelled,

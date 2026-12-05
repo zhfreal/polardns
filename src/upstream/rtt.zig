@@ -1,6 +1,7 @@
 //! EWMA Round-Trip Time (RTT) tracking, failure penalties, and health probing.
 
 const std = @import("std");
+const os_compat = @import("../os_compat.zig");
 
 pub const DEFAULT_UNMEASURED_RTT_MS: u32 = 10;
 pub const RTT_EMA_WEIGHT_PREV: f32 = 0.8;
@@ -19,7 +20,7 @@ const SPIN_LIMIT: usize = 64;
 const MAX_RTT_ENTRIES: usize = 4096;
 
 const RttEntry = struct {
-    state: std.atomic.Value(u64), // bits 0..31: rtt_ms (u32), bit 32: penalized, bits 33..63: update seq (u31)
+    state: os_compat.Atomic64(u64), // bits 0..31: rtt_ms (u32), bit 32: penalized, bits 33..63: update seq (u31)
 
     inline fn init(rtt_ms: u32, penalized: bool, seq: u31) RttEntry {
         return .{ .state = .init(pack(rtt_ms, penalized, seq)) };

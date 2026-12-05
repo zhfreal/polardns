@@ -286,7 +286,7 @@ update_apt_channel() {
     (
         cd "${apt_root}"
         local arch comp_dir
-        for arch in amd64 arm64; do
+        for arch in amd64 arm64 i386 armhf; do
             comp_dir="dists/${ch}/main/binary-${arch}"
             mkdir -p "${comp_dir}"
             dpkg-scanpackages --multiversion --arch "${arch}" "pool/${ch}" > "${comp_dir}/Packages"
@@ -301,7 +301,7 @@ update_apt_channel() {
             -o "APT::FTPArchive::Release::Label=PolarDNS" \
             -o "APT::FTPArchive::Release::Suite=${ch}" \
             -o "APT::FTPArchive::Release::Codename=${ch}" \
-            -o "APT::FTPArchive::Release::Architectures=amd64 arm64" \
+            -o "APT::FTPArchive::Release::Architectures=amd64 arm64 i386 armhf" \
             -o "APT::FTPArchive::Release::Components=main" \
             -o "APT::FTPArchive::Release::Description=PolarDNS APT Repository (${ch})" \
             release "${rel_dir}" > "${rel_dir}/Release.tmp"
@@ -327,7 +327,7 @@ update_rpm_channel() {
     fi
 
     local rpm_arch pkg_dir ch_arch_dir
-    for rpm_arch in x86_64 aarch64; do
+    for rpm_arch in x86_64 aarch64 i686 armv7hl; do
         ch_arch_dir="${rpm_root}/${ch}/${rpm_arch}"
         pkg_dir="${ch_arch_dir}/Packages"
         mkdir -p "${pkg_dir}"

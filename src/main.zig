@@ -456,7 +456,7 @@ pub const PolarApp = struct {
     probe_running: std.atomic.Value(bool) = .init(false),
     prune_running: std.atomic.Value(bool) = .init(false),
     log_rotate_running: std.atomic.Value(bool) = .init(false),
-    last_drop_warn_ms: std.atomic.Value(i64) = .init(-5000),
+    last_drop_warn_ms: os_compat.Atomic64(i64) = .init(-5000),
     last_backoff_sweep_ms: i64 = 0,
     wake_event_fd: i32 = -1,
 

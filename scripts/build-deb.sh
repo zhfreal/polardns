@@ -5,19 +5,19 @@
 # Builds XZ-compressed universal .deb packages (Debian 12+, Ubuntu 20.04+) for:
 #   - stable: polardns (full), polardns-lean (tls,toml,wolfssl)
 #   - testing: polardns-test (full), polardns-lean-test (tls,toml,wolfssl)
-#   - architectures: amd64, arm64
+#   - architectures: amd64, arm64, i386, armhf
 # ==============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.23.2")"
+DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 REVISION="1"
 CHANNEL="stable"    # stable | testing
 VARIANT="all"       # full | lean | all
-ARCH="all"          # amd64 | arm64 | all
+ARCH="all"          # amd64 | arm64 | i386 | armhf | all
 BIN_DIR="${POLAR_ROOT}/release"
 OUT_DIR="${POLAR_ROOT}/dist-pkg/deb"
 BUILD_BINARIES=false
@@ -33,7 +33,7 @@ Options:
   --revision <rev>      Debian package revision (default: ${REVISION})
   --channel <ch>        Release channel: stable or testing (default: ${CHANNEL})
   --variant <mode>      Variant: full, lean, or all (default: ${VARIANT})
-  --arch <arch>         Architecture: amd64, arm64, or all (default: ${ARCH})
+  --arch <arch>         Architecture: amd64, arm64, i386, armhf, or all (default: ${ARCH})
   --bin-dir <dir>       Directory containing built binaries (default: ${BIN_DIR})
   --out-dir <dir>       Output directory for .deb files (default: ${OUT_DIR})
   --build-binaries      Build missing binaries automatically via build-release.sh
@@ -41,7 +41,7 @@ Options:
 
 Examples:
   $(basename "$0") --variant all --arch all
-  $(basename "$0") --channel testing --version 1.23.2-rc.1 --variant all --arch all
+  $(basename "$0") --channel testing --version 1.24.0-rc.1 --variant all --arch all
 EOF
     exit 0
 }
@@ -157,11 +157,13 @@ esac
 
 ARCHES=()
 case "${ARCH}" in
-    amd64|x86_64)  ARCHES=("amd64") ;;
-    arm64|aarch64) ARCHES=("arm64") ;;
-    all)           ARCHES=("amd64" "arm64") ;;
+    amd64|x86_64)               ARCHES=("amd64") ;;
+    arm64|aarch64)              ARCHES=("arm64") ;;
+    i386|i686|x86)              ARCHES=("i386") ;;
+    armhf|armv7|armv7l|armv7hl) ARCHES=("armhf") ;;
+    all)                        ARCHES=("amd64" "arm64" "i386" "armhf") ;;
     *)
-        echo "Error: Invalid --arch '${ARCH}' (expected amd64, arm64, or all)" >&2
+        echo "Error: Invalid --arch '${ARCH}' (expected amd64, arm64, i386, armhf, or all)" >&2
         exit 1
         ;;
 esac
@@ -175,11 +177,27 @@ if [ -d "${BIN_DIR}" ]; then
     BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
 fi
 
+resolve_target_preset() {
+    local arch="$1"
+    case "${arch}" in
+        amd64) echo "linux-amd64-musl" ;;
+        arm64) echo "linux-arm64-musl" ;;
+        i386)  echo "linux-x86-musl" ;;
+        armhf) echo "linux-armv7-musl" ;;
+        *)
+            echo "Error: Unsupported deb architecture '${arch}'" >&2
+            return 1
+            ;;
+    esac
+}
+
 resolve_binary_path() {
     local var="$1"
     local arch="$2"
-    local bin_name="polardns-linux-${arch}-musl"
-    [ "${var}" = "lean" ] && bin_name="polardns-lean-linux-${arch}-musl"
+    local preset
+    preset="$(resolve_target_preset "${arch}")"
+    local bin_name="polardns-${preset}"
+    [ "${var}" = "lean" ] && bin_name="polardns-lean-${preset}"
     echo "${BIN_DIR}/${bin_name}"
 }
 
@@ -210,6 +228,14 @@ verify_static_binary() {
             echo "Error: Expected ARM aarch64 ELF for ${bin_path}, got: ${file_info}" >&2
             return 1
         fi
+        if [ "${arch}" = "i386" ] && { [[ "${file_info}" != *"32-bit"* ]] || { [[ "${file_info}" != *"80386"* ]] && [[ "${file_info}" != *"i386"* ]]; }; }; then
+            echo "Error: Expected 32-bit x86 ELF for ${bin_path}, got: ${file_info}" >&2
+            return 1
+        fi
+        if [ "${arch}" = "armhf" ] && { [[ "${file_info}" != *"32-bit"* ]] || [[ "${file_info}" != *"ARM"* ]] || [[ "${file_info}" == *"aarch64"* ]]; }; then
+            echo "Error: Expected 32-bit ARM ELF for ${bin_path}, got: ${file_info}" >&2
+            return 1
+        fi
     fi
 }
 
@@ -236,6 +262,8 @@ build_one_deb() {
     bin_path="$(resolve_binary_path "${var}" "${arch}")"
 
     if [ ! -f "${bin_path}" ] && [ "${BUILD_BINARIES}" = true ]; then
+        local preset
+        preset="$(resolve_target_preset "${arch}")"
         echo "===> Missing ${bin_path}; building via build-release.sh..."
         "${POLAR_ROOT}/scripts/build-release.sh" \
             --variant "${var}" \
@@ -243,7 +271,7 @@ build_one_deb() {
             --no-archive \
             --no-checksum \
             --dist-dir "${BIN_DIR}" \
-            "linux-${arch}-musl"
+            "${preset}"
     fi
 
     verify_static_binary "${bin_path}" "${arch}"

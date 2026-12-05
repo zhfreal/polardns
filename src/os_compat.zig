@@ -1,8 +1,8 @@
 //! Cross-platform OS and POSIX compatibility layer for PolarDNS (Zig 0.17.1).
 //!
 //! Targets supported:
-//! - Linux: `x86_64-linux` (amd64), `x86_64-linux` with `-Dcpu=x86_64_v3` (amd64v3), `aarch64-linux` (arm64)
-//! - Windows: `x86_64-windows-gnu` (amd64), `x86_64-windows-gnu` with `-Dcpu=x86_64_v3` (amd64v3), `aarch64-windows-gnu` (arm64)
+//! - Linux: `x86_64-linux` (amd64), `x86_64-linux` with `-Dcpu=x86_64_v3` (amd64v3), `aarch64-linux` (arm64), `x86-linux-musl` (i686/x86), `arm-linux-musleabihf` (armv7)
+//! - Windows: `x86_64-windows-gnu` (amd64), `x86_64-windows-gnu` with `-Dcpu=x86_64_v3` (amd64v3), `aarch64-windows-gnu` (arm64), `x86-windows-gnu` (x86)
 //! - Darwin/macOS: `x86_64-macos` (amd64), `aarch64-macos` (arm64)
 
 const std = @import("std");
@@ -14,6 +14,145 @@ pub const is_windows = builtin.os.tag == .windows;
 
 pub const linux = if (is_linux) std.os.linux else PortableLinux;
 pub const posix = if (is_linux) std.posix else PortablePosix;
+
+/// Portable 64-bit atomic integer emulated via a seqlock over 32-bit atomics.
+/// Used on 32-bit targets where Zig's `std.atomic.Value(T)` only supports <=32-bit integers.
+pub fn Atomic64Emulated(comptime T: type) type {
+    comptime {
+        if (@typeInfo(T) != .int or @bitSizeOf(T) != 64) {
+            @compileError("Atomic64 requires a 64-bit integer type");
+        }
+    }
+
+    return struct {
+        seq: std.atomic.Value(u32) = .init(0),
+        lo: std.atomic.Value(u32),
+        hi: std.atomic.Value(u32),
+
+        const Self = @This();
+
+        pub fn init(value: T) Self {
+            const bits: u64 = @bitCast(value);
+            return .{
+                .seq = .init(0),
+                .lo = .init(@truncate(bits)),
+                .hi = .init(@truncate(bits >> 32)),
+            };
+        }
+
+        inline fn readParts(self: *const Self) T {
+            const l = self.lo.load(.seq_cst);
+            const h = self.hi.load(.seq_cst);
+            const bits: u64 = (@as(u64, h) << 32) | @as(u64, l);
+            return @bitCast(bits);
+        }
+
+        inline fn writeParts(self: *Self, value: T) void {
+            const bits: u64 = @bitCast(value);
+            self.lo.store(@truncate(bits), .seq_cst);
+            self.hi.store(@truncate(bits >> 32), .seq_cst);
+        }
+
+        fn lockWrite(self: *Self) u32 {
+            var spins: u32 = 0;
+            while (true) {
+                const s = self.seq.load(.seq_cst);
+                if ((s & 1) == 0) {
+                    if (self.seq.cmpxchgWeak(s, s +% 1, .seq_cst, .seq_cst) == null) {
+                        return s;
+                    }
+                }
+                if (spins < 64) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    std.Thread.yield() catch {};
+                    spins = 0;
+                }
+            }
+        }
+
+        inline fn unlockWrite(self: *Self, old_seq: u32) void {
+            self.seq.store(old_seq +% 2, .seq_cst);
+        }
+
+        pub fn load(self: *const Self, comptime _: std.builtin.AtomicOrder) T {
+            var spins: u32 = 0;
+            while (true) {
+                const s1 = self.seq.load(.seq_cst);
+                if ((s1 & 1) != 0) {
+                    if (spins < 64) {
+                        std.atomic.spinLoopHint();
+                        spins += 1;
+                    } else {
+                        std.Thread.yield() catch {};
+                        spins = 0;
+                    }
+                    continue;
+                }
+                const val = self.readParts();
+                const s2 = self.seq.load(.seq_cst);
+                if (s1 == s2) return val;
+            }
+        }
+
+        pub fn store(self: *Self, value: T, comptime _: std.builtin.AtomicOrder) void {
+            const s = self.lockWrite();
+            self.writeParts(value);
+            self.unlockWrite(s);
+        }
+
+        pub fn swap(self: *Self, operand: T, comptime _: std.builtin.AtomicOrder) T {
+            const s = self.lockWrite();
+            const old = self.readParts();
+            self.writeParts(operand);
+            self.unlockWrite(s);
+            return old;
+        }
+
+        pub fn cmpxchgStrong(
+            self: *Self,
+            expected_value: T,
+            new_value: T,
+            comptime _: std.builtin.AtomicOrder,
+            comptime _: std.builtin.AtomicOrder,
+        ) ?T {
+            const s = self.lockWrite();
+            const curr = self.readParts();
+            if (curr == expected_value) {
+                self.writeParts(new_value);
+                self.unlockWrite(s);
+                return null;
+            }
+            self.unlockWrite(s);
+            return curr;
+        }
+
+        pub fn cmpxchgWeak(
+            self: *Self,
+            expected_value: T,
+            new_value: T,
+            comptime success_order: std.builtin.AtomicOrder,
+            comptime fail_order: std.builtin.AtomicOrder,
+        ) ?T {
+            return self.cmpxchgStrong(expected_value, new_value, success_order, fail_order);
+        }
+    };
+}
+
+/// Portable 64-bit atomic integer: uses native `std.atomic.Value(T)` on 64-bit targets
+/// and `Atomic64Emulated(T)` on 32-bit targets.
+pub fn Atomic64(comptime T: type) type {
+    comptime {
+        if (@typeInfo(T) != .int or @bitSizeOf(T) != 64) {
+            @compileError("Atomic64 requires a 64-bit integer type");
+        }
+    }
+    if (@sizeOf(usize) >= 8) {
+        return std.atomic.Value(T);
+    }
+    return Atomic64Emulated(T);
+}
 
 /// Portable directory removal (`SYS.rmdir` does not exist on `aarch64-linux`; uses `unlinkat` with `AT.REMOVEDIR`).
 pub fn rmdir(path: [*:0]const u8) usize {
@@ -241,7 +380,7 @@ const WinC = struct {
 
 var wsa_initialized: std.atomic.Value(bool) = .init(false);
 var wsa_lock: std.atomic.Value(bool) = .init(false);
-var win_qpc_freq: std.atomic.Value(i64) = .init(0);
+var win_qpc_freq: Atomic64(i64) = .init(0);
 
 fn ensureWsa() void {
     if (!is_windows) return;
@@ -918,7 +1057,7 @@ pub const PortableLinux = struct {
     };
 
     pub const timespec = extern struct {
-        sec: isize,
+        sec: if (is_windows) i64 else isize,
         nsec: isize,
     };
 
@@ -1366,7 +1505,7 @@ pub const PortableLinux = struct {
         } else if (is_windows) {
             if (!isWinCrtFd(fd)) return negErrno(.BADF);
             const pos = WinC._lseeki64(fd, offset, whence);
-            if (pos < 0) return negErrno(.INVAL);
+            if (pos < 0 or pos > std.math.maxInt(isize)) return negErrno(.INVAL);
             return @intCast(pos);
         }
         return 0;
@@ -2793,4 +2932,64 @@ test "os_compat: timeval ABI, Darwin MSG_NOSIGNAL, and epoll ABA/ONESHOT contrac
     try std.testing.expect(linux.errno(linux.epoll_ctl(nat_ep, linux.EPOLL.CTL_MOD, ev_fd, &req_ev)) == .SUCCESS);
     const n3 = linux.epoll_wait(nat_ep, &ready, 4, 0);
     try std.testing.expectEqual(@as(usize, 1), n3);
+}
+
+test "os_compat: Atomic64 and Atomic64Emulated basic and concurrent operations" {
+    inline for (.{ Atomic64(i64), Atomic64Emulated(i64) }) |ImplI64| {
+        var a = ImplI64.init(-5000);
+        try std.testing.expectEqual(@as(i64, -5000), a.load(.acquire));
+
+        a.store(std.math.maxInt(i64), .release);
+        try std.testing.expectEqual(std.math.maxInt(i64), a.load(.monotonic));
+
+        a.store(std.math.minInt(i64), .release);
+        try std.testing.expectEqual(std.math.minInt(i64), a.load(.acquire));
+
+        const prev = a.swap(0x1234_5678_9abc_def0, .acq_rel);
+        try std.testing.expectEqual(std.math.minInt(i64), prev);
+        try std.testing.expectEqual(@as(i64, 0x1234_5678_9abc_def0), a.load(.acquire));
+
+        try std.testing.expectEqual(@as(?i64, 0x1234_5678_9abc_def0), a.cmpxchgStrong(0, 1, .acq_rel, .monotonic));
+        try std.testing.expectEqual(@as(?i64, null), a.cmpxchgStrong(0x1234_5678_9abc_def0, -9876543210123, .acq_rel, .monotonic));
+        try std.testing.expectEqual(@as(i64, -9876543210123), a.load(.acquire));
+        try std.testing.expectEqual(@as(?i64, null), a.cmpxchgWeak(-9876543210123, 42, .acq_rel, .monotonic));
+        try std.testing.expectEqual(@as(i64, 42), a.load(.acquire));
+    }
+
+    inline for (.{ Atomic64(u64), Atomic64Emulated(u64) }) |ImplU64| {
+        var u = ImplU64.init(0xfedc_ba98_7654_3210);
+        try std.testing.expectEqual(@as(u64, 0xfedc_ba98_7654_3210), u.load(.acquire));
+        u.store(1 << 32, .release);
+
+        const Worker = struct {
+            fn writer(val: *ImplU64, tag: u64) void {
+                for (0..500) |i| {
+                    const next: u64 = (tag << 32) | @as(u64, @intCast(i));
+                    _ = val.swap(next, .acq_rel);
+                    var cur = val.load(.acquire);
+                    while (val.cmpxchgWeak(cur, cur ^ 0x0000_0001_0000_0000, .acq_rel, .acquire)) |actual| {
+                        cur = actual;
+                    }
+                }
+            }
+
+            fn reader(val: *const ImplU64, stop: *const std.atomic.Value(bool)) !void {
+                while (!stop.load(.acquire)) {
+                    const v = val.load(.acquire);
+                    const hi: u32 = @truncate(v >> 32);
+                    // Only tags 1..=2 with optional bit 0 flip (so hi in {0,1,2,3}) are ever written
+                    try std.testing.expect(hi <= 3);
+                }
+            }
+        };
+
+        var stop = std.atomic.Value(bool).init(false);
+        const r = try std.Thread.spawn(.{}, Worker.reader, .{ &u, &stop });
+        const w1 = try std.Thread.spawn(.{}, Worker.writer, .{ &u, 1 });
+        const w2 = try std.Thread.spawn(.{}, Worker.writer, .{ &u, 2 });
+        w1.join();
+        w2.join();
+        stop.store(true, .release);
+        r.join();
+    }
 }

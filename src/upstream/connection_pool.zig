@@ -1043,7 +1043,7 @@ test "connection_pool: initWithOptions enable_keepalive and immediate cancel" {
 
     const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 53 } };
     var cancelled: std.atomic.Value(bool) = .init(true);
-    var dl: std.atomic.Value(i64) = .init(std.math.maxInt(i64));
+    var dl: os_compat.Atomic64(i64) = .init(std.math.maxInt(i64));
     try std.testing.expectError(error.Cancelled, connectNonBlockingCancel(addr, null, 1000, false, .{
         .cancelled = &cancelled,
         .deadline_ms = &dl,

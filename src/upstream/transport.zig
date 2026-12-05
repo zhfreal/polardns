@@ -3875,7 +3875,7 @@ test "transport: HpackDynTable insert, lookup, and size eviction" {
 
 test "transport: CancelSignal immediate abort" {
     const cancel_atomic = std.atomic.Value(bool).init(true);
-    const dl_atomic = std.atomic.Value(i64).init(1000);
+    const dl_atomic = os_compat.Atomic64(i64).init(1000);
     const cancel_sig = CancelSignal{
         .cancelled = &cancel_atomic,
         .deadline_ms = &dl_atomic,

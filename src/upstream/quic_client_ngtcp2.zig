@@ -610,7 +610,7 @@ test "quic_client_ngtcp2: pool lifecycle and limits" {
 test "quic_client_ngtcp2: CancelSignal immediate abort" {
     const allocator = std.testing.allocator;
     var cancelled = std.atomic.Value(bool).init(true);
-    var deadline = std.atomic.Value(i64).init(std.math.maxInt(i64));
+    var deadline = os_compat.Atomic64(i64).init(std.math.maxInt(i64));
     const cancel_sig = CancelSignal{
         .cancelled = &cancelled,
         .deadline_ms = &deadline,

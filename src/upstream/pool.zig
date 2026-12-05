@@ -50,7 +50,7 @@ pub const PoolOptions = struct {
     repeat_times: u8 = 1,
     cert_verify: bool = false,
     ca_certs: ?[]const u8 = null,
-    user_agent: []const u8 = "PolarDNS/1.23.2",
+    user_agent: []const u8 = "PolarDNS/1.24.0",
     rtt_samples: u32 = 9,
     rtt_failure_penalty: u32 = 1000,
     h3_profile: ?[]const u8 = null,
@@ -785,7 +785,7 @@ pub const UpstreamPoolManager = struct {
         ref_count: std.atomic.Value(usize),
         main_done: std.atomic.Value(bool),
         cancel_flag: std.atomic.Value(bool) = .init(false),
-        cancel_deadline_ms: std.atomic.Value(i64) = .init(std.math.maxInt(i64)),
+        cancel_deadline_ms: os_compat.Atomic64(i64) = .init(std.math.maxInt(i64)),
         parent_cancel: ?udp_mux.CancelSignal = null,
         wake_fd: os_compat.posix.system.fd_t,
         mutex: timer.SpinLock,
@@ -2502,7 +2502,7 @@ test "pool: CancelSignal cancels resolveCancel and resolveSingleUpstreamMeasured
     defer mgr.deinit();
 
     var cancel_val = std.atomic.Value(bool).init(true);
-    var dl_val = std.atomic.Value(i64).init(std.math.maxInt(i64));
+    var dl_val = os_compat.Atomic64(i64).init(std.math.maxInt(i64));
     const cancel = udp_mux.CancelSignal{
         .cancelled = &cancel_val,
         .deadline_ms = &dl_val,

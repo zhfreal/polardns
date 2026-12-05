@@ -1,0 +1,7 @@
+[polardns-testing]
+name=PolarDNS Repository (testing)
+baseurl=https://zhfreal.github.io/polardns/rpm/testing/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://zhfreal.github.io/polardns/gpg.key

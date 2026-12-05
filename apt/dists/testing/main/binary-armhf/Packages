@@ -1,0 +1,114 @@
+Package: polardns-lean-test
+Version: 1.24.0~rc.2-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 2160
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns, polardns-lean, polardns-test
+Replaces: polardns, polardns-lean, polardns-test
+Provides: polardns
+Filename: pool/testing/p/polardns/polardns-lean-test_1.24.0~rc.2-1_armhf.deb
+Size: 740312
+MD5sum: 945f054553ecf67c09ef38177bc7ae39
+SHA1: 84c90c7de4e780f9709b34ac4421b0e828aecab7
+SHA256: 92a7c9f6f2098f8991baaee71553949844084a7580f7ce2542944cdab5ba3128
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (lean tls,toml,wolfssl (testing channel))
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the ultra-lean static musl build (features:
+ tls,toml,wolfssl) optimized for minimal disk and memory footprint.
+ .
+ Packaged from the PolarDNS testing/prerelease channel.
+
+Package: polardns-lean-test
+Version: 1.24.0~rc.3-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 2160
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns, polardns-lean, polardns-test
+Replaces: polardns, polardns-lean, polardns-test
+Provides: polardns
+Filename: pool/testing/p/polardns/polardns-lean-test_1.24.0~rc.3-1_armhf.deb
+Size: 740320
+MD5sum: 64716842e1ec1bbd20f25364ea217606
+SHA1: b94d9f240290cb3319618ef10dc3a3046f5ad626
+SHA256: 4f394fca46f7f03638e0b174274373f1f93e06375779e1d3e9770b8253245fbe
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (lean tls,toml,wolfssl (testing channel))
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the ultra-lean static musl build (features:
+ tls,toml,wolfssl) optimized for minimal disk and memory footprint.
+ .
+ Packaged from the PolarDNS testing/prerelease channel.
+
+Package: polardns-test
+Version: 1.24.0~rc.2-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 5268
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns, polardns-lean, polardns-lean-test
+Replaces: polardns, polardns-lean, polardns-lean-test
+Provides: polardns
+Filename: pool/testing/p/polardns/polardns-test_1.24.0~rc.2-1_armhf.deb
+Size: 1478208
+MD5sum: 3b3cab09d8f7b6523a4de5238d60f778
+SHA1: 4557a8a1fad8094f7eb1c4c80165ee9112bb3d1e
+SHA256: f643a44cd1f5effdaacdf642aa83b4549df6b0fc92005b1ddb9cd5aebd460d93
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (full static build (testing channel))
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the full-featured static musl build including DoT, DoH,
+ DoQ, DoH3 (QUIC), TOML/YAML configuration, web-rules, ipset/nftables, and
+ regex/keyword rule matching.
+ .
+ Packaged from the PolarDNS testing/prerelease channel.
+
+Package: polardns-test
+Version: 1.24.0~rc.3-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 5268
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns, polardns-lean, polardns-lean-test
+Replaces: polardns, polardns-lean, polardns-lean-test
+Provides: polardns
+Filename: pool/testing/p/polardns/polardns-test_1.24.0~rc.3-1_armhf.deb
+Size: 1478260
+MD5sum: eb5d054f64f965b2c6823eb77c3e12ff
+SHA1: ba0dff7ee3dae307e28e7d01980ba56368b21162
+SHA256: 25926d0f738ceaa694c490bed41e383bf79f03c09c7bd18f5a710d79cfb6b60e
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (full static build (testing channel))
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the full-featured static musl build including DoT, DoH,
+ DoQ, DoH3 (QUIC), TOML/YAML configuration, web-rules, ipset/nftables, and
+ regex/keyword rule matching.
+ .
+ Packaged from the PolarDNS testing/prerelease channel.
+

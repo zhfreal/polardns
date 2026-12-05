@@ -1,0 +1,36 @@
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Thu, 03 Dec 2026 07:17:15 +0000
+Description: PolarDNS APT Repository (stable)
+Label: PolarDNS
+Origin: PolarDNS
+Suite: stable
+MD5Sum:
+ e602bfbebe477e99d31a467242ec8edb             2199 main/binary-amd64/Packages
+ a337a8b80e0ad3ecf8474f5c63ffba81              889 main/binary-amd64/Packages.gz
+ ef96008e38591457d37f27dedcfb1774              956 main/binary-amd64/Packages.xz
+ e2aefe7e26c45ff13b7b66229152cf49             2199 main/binary-arm64/Packages
+ 8194e4178ec0bc6ec297d58e53dcaaf6              885 main/binary-arm64/Packages.gz
+ affe80f68b1ed03f9f059e3a2ab13ce0              960 main/binary-arm64/Packages.xz
+SHA1:
+ 439f8e68344c7671a59e6a3025fa5638ea6e4dff             2199 main/binary-amd64/Packages
+ 0e7286888b3099eee6c751486a991e957cf7ea97              889 main/binary-amd64/Packages.gz
+ 207f16ebe64275bae860250a039081c73c0f1e84              956 main/binary-amd64/Packages.xz
+ 4e78fb122b573c77ad0320cf7f8bd397da4198cc             2199 main/binary-arm64/Packages
+ 33a15a85b6303c53d4ba3530871b0ec4b913f304              885 main/binary-arm64/Packages.gz
+ 41fe4fc6e52012e76a6d5f2bff4f104afa45d7d1              960 main/binary-arm64/Packages.xz
+SHA256:
+ ef2b408c8c0de44e138dfeacf292cdf9bc534a36981f8650cfab5ff19d3b47cc             2199 main/binary-amd64/Packages
+ 0232c495fc6e59c8daf16996552a8192b98cc57be743711312fad89e4751a73f              889 main/binary-amd64/Packages.gz
+ fafb6c885dbc4c5b1039975aacd8833e9fe03a84a51bf4e0267c9852ccd5f6e5              956 main/binary-amd64/Packages.xz
+ c084d623f7cd5931d79a7427f1fc7d4ac60ad569d0010175ca9fd08304af5700             2199 main/binary-arm64/Packages
+ 88238eea113fa8b252ee4109e0b497db56e534823b0a85b5d5192414b01a7266              885 main/binary-arm64/Packages.gz
+ 0bb7a5144ea431ead235259cc2dea2acf53fb021f4309d4f52e353bbe4628fd3              960 main/binary-arm64/Packages.xz
+SHA512:
+ fb39026d318f403dd3ac83ef43724fc9630d0e948e7d2ffd55d61c94116d7b0e2a6a14f3193aaa7aec364f59adf4fe1ab4756b5b65dc6f2ef0f11e0054660fb5             2199 main/binary-amd64/Packages
+ d4edd2a70ba852f8b1831e18956ccb233264f1d7fd38c2caecd5cd47f8e530a80452089881aedd02afaca101e7366a143238fab9a7ed717a3116483a3e3a9693              889 main/binary-amd64/Packages.gz
+ af30753100f9e789c8df54fabc1c504abe03cc34fb63280a9616c83fc348230c192b4e84266c110b4a1c6b1627778433da76e20293545d894895cc282b296051              956 main/binary-amd64/Packages.xz
+ e3e365afe7b1ff40a0e065754416f4e237e5d36bb7afaf6e674aabc6a117127f42423f70bfec03d93d816e48e4df95db7f042da81d8d83c4ad6f114d2f22e8b2             2199 main/binary-arm64/Packages
+ 9fd3cb194da600b33e2668e66d566df94818a5c75bf69691596c0e0d9904641510437047afc41fb272082271a50c211f70ee3830ecd6569df6acafa4ebb069e1              885 main/binary-arm64/Packages.gz
+ c8836040c1d5881533779acfe1648bd332e5151672a85cab74160c805d2dac06cfafffb27c4bfa717fb25e40a75f1848e26ae19fb43ba26232f82d02de25c9e9              960 main/binary-arm64/Packages.xz

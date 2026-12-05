@@ -282,20 +282,41 @@ jobs:
           - name: debian-12
             image: debian:12
             kind: deb
+          - name: debian-13
+            image: debian:13
+            kind: deb
           - name: ubuntu-20.04
             image: ubuntu:20.04
             kind: deb
           - name: ubuntu-24.04
             image: ubuntu:24.04
             kind: deb
+          - name: ubuntu-26.04
+            image: ubuntu:26.04
+            kind: deb
           - name: rockylinux-8
             image: rockylinux:8
+            kind: rpm
+          - name: rockylinux-9
+            image: rockylinux:9
+            kind: rpm
+          - name: rockylinux-10
+            image: rockylinux:10
             kind: rpm
           - name: centos-stream-9
             image: quay.io/centos/centos:stream9
             kind: rpm
+          - name: centos-stream-10
+            image: quay.io/centos/centos:stream10
+            kind: rpm
           - name: fedora-43
             image: fedora:43
+            kind: rpm
+          - name: fedora-44
+            image: fedora:44
+            kind: rpm
+          - name: fedora-45
+            image: fedora:45
             kind: rpm
     steps:
       - name: Download packages

@@ -195,9 +195,30 @@ pub fn unsetEnvVar(name: [*:0]const u8) void {
     }
 }
 
+/// Returns the current OS process ID for per-process temp path isolation in tests.
+pub fn currentPid() u32 {
+    if (is_linux) {
+        return @intCast(@max(0, std.os.linux.getpid()));
+    } else if (is_windows) {
+        return WinC.GetCurrentProcessId();
+    } else {
+        return @intCast(@max(0, PosixEnvC.getpid()));
+    }
+}
+
+/// Formats a process-isolated temporary path (`[:0]const u8`) into `buf`.
+pub fn testTempPath(buf: []u8, rel_name: []const u8) [:0]const u8 {
+    if (is_windows) {
+        return std.mem.printSentinel(buf, "polardns_t{d}_{s}", .{ currentPid(), rel_name }, 0) catch unreachable;
+    } else {
+        return std.mem.printSentinel(buf, "/tmp/polardns_t{d}_{s}", .{ currentPid(), rel_name }, 0) catch unreachable;
+    }
+}
+
 const PosixEnvC = struct {
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn getpid() c_int;
 };
 
 // ============================================================================
@@ -327,6 +348,7 @@ const WinC = struct {
     extern "kernel32" fn GetFileAttributesExA(lpFileName: [*:0]const u8, fInfoLevelId: c_int, lpFileInformation: *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) c_int;
     extern "kernel32" fn MoveFileExA(lpExistingFileName: [*:0]const u8, lpNewFileName: [*:0]const u8, dwFlags: u32) callconv(.winapi) c_int;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+    extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
     extern "advapi32" fn SystemFunction036(RandomBuffer: ?*anyopaque, RandomBufferLength: u32) callconv(.winapi) u8;
 
     pub const SOCKET_ADDRESS = extern struct {

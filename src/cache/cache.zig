@@ -1746,7 +1746,8 @@ test "cache negative caching nodata_ttl and positive ttl=0 handling" {
 
 test "cache persistence save and load" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_cache.db" else "/tmp/test_polardns_cache.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_cache.db");
     defer fileDelete(db_path);
 
     const cache1 = try DnsCache.init(allocator, 100, 60, 50, 60);
@@ -2210,7 +2211,8 @@ test "cache concurrent read and write safety" {
 
 test "cache persistence rem_ttl preservation across save and load" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_rem_ttl.db" else "/tmp/test_polardns_rem_ttl.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_rem_ttl.db");
     defer fileDelete(db_path);
 
     const cache1 = try DnsCache.init(allocator, 100, 60, null, 60);
@@ -2259,26 +2261,20 @@ test "cache persistence rem_ttl preservation across save and load" {
 
 test "cache saveToDb creates missing parent directories with makePath" {
     const allocator = std.testing.allocator;
-    const deep_dir = if (os_compat.is_windows) "polardns_deep_test_dir\\nested\\sub" else "/tmp/polardns_deep_test_dir/nested/sub";
-    const deep_db = if (os_compat.is_windows) "polardns_deep_test_dir\\nested\\sub\\cache.db" else "/tmp/polardns_deep_test_dir/nested/sub/cache.db";
+    const sep = if (os_compat.is_windows) "\\" else "/";
+    var base_buf: [256]u8 = undefined;
+    const p3_str = os_compat.testTempPath(&base_buf, "polardns_deep_test_dir");
+    var p2_buf: [320]u8 = undefined;
+    const p2_str = std.mem.printSentinel(&p2_buf, "{s}{s}nested", .{ p3_str, sep }, 0) catch unreachable;
+    var dir_buf: [384]u8 = undefined;
+    const deep_dir = std.mem.printSentinel(&dir_buf, "{s}{s}sub", .{ p2_str, sep }, 0) catch unreachable;
+    var db_buf: [448]u8 = undefined;
+    const deep_db = std.mem.printSentinel(&db_buf, "{s}{s}cache.db", .{ deep_dir, sep }, 0) catch unreachable;
     defer {
         fileDelete(deep_db);
-        var p1: [512:0]u8 = undefined;
-        @memcpy(p1[0..deep_dir.len], deep_dir);
-        p1[deep_dir.len] = 0;
-        _ = os_compat.rmdir(&p1);
-
-        const p2_str = if (os_compat.is_windows) "polardns_deep_test_dir\\nested" else "/tmp/polardns_deep_test_dir/nested";
-        var p2: [512:0]u8 = undefined;
-        @memcpy(p2[0..p2_str.len], p2_str);
-        p2[p2_str.len] = 0;
-        _ = os_compat.rmdir(&p2);
-
-        const p3_str = if (os_compat.is_windows) "polardns_deep_test_dir" else "/tmp/polardns_deep_test_dir";
-        var p3: [512:0]u8 = undefined;
-        @memcpy(p3[0..p3_str.len], p3_str);
-        p3[p3_str.len] = 0;
-        _ = os_compat.rmdir(&p3);
+        _ = os_compat.rmdir(deep_dir.ptr);
+        _ = os_compat.rmdir(p2_str.ptr);
+        _ = os_compat.rmdir(p3_str.ptr);
     }
 
     const cache = try DnsCache.init(allocator, 10, 60, null, 60);
@@ -2376,7 +2372,8 @@ test "cache evictShard removes >128 expired entries and capacity evicts earliest
 
 test "cache persistence supports entries > 4096 bytes" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_large_entry.db" else "/tmp/test_polardns_large_entry.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_large_entry.db");
     defer fileDelete(db_path);
 
     const cache1 = try DnsCache.init(allocator, 64, 60, null, 60);
@@ -2786,7 +2783,8 @@ test "cache clear and generation invalidation" {
 
 test "cache loadFromDb skips oversized records without aborting rest of DB" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_skip_oversized.db" else "/tmp/test_polardns_skip_oversized.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_skip_oversized.db");
     defer fileDelete(db_path);
 
     // Manually write a DB with 3 records:
@@ -2857,7 +2855,8 @@ test "cache loadFromDb skips oversized records without aborting rest of DB" {
 
 test "cache loadFromDb rejects corrupt header with InvalidDatabase" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_bad_hdr.db" else "/tmp/test_polardns_bad_hdr.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_bad_hdr.db");
     defer fileDelete(db_path);
 
     const cache = try DnsCache.init(allocator, 64, 60, null, 60);
@@ -2949,7 +2948,8 @@ test "cache monotonic clock helpers return non-negative values" {
 
 test "cache loadFromDb skips sub-12-byte payloads and clamps negative original_ttl" {
     const allocator = std.testing.allocator;
-    const db_path = if (os_compat.is_windows) "test_polardns_validate_rec.db" else "/tmp/test_polardns_validate_rec.db";
+    var db_path_buf: [256]u8 = undefined;
+    const db_path = os_compat.testTempPath(&db_path_buf, "test_polardns_validate_rec.db");
     defer fileDelete(db_path);
 
     const fd = try fileCreate(db_path);

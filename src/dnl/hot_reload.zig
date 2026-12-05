@@ -1014,8 +1014,9 @@ test "hot reload watcher detects file modification and updates rule engine" {
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const tmp_path = "/tmp/test_hotreload_rule.txt";
-    const path_z = "/tmp/test_hotreload_rule.txt\x00";
+    var path_buf: [256]u8 = undefined;
+    const path_z = os_compat.testTempPath(&path_buf, "test_hotreload_rule.txt");
+    const tmp_path: []const u8 = path_z;
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     // Write initial rule: "baidu.com @direct\n"
@@ -1066,9 +1067,11 @@ test "hot reload watcher detects atomic file rename" {
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const target_path = "/tmp/test_hotreload_atomic_target.txt";
-    const target_z = "/tmp/test_hotreload_atomic_target.txt\x00";
-    const tmp_z = "/tmp/test_hotreload_atomic_tmp.txt\x00";
+    var target_buf: [256]u8 = undefined;
+    var tmp_buf: [256]u8 = undefined;
+    const target_z = os_compat.testTempPath(&target_buf, "test_hotreload_atomic_target.txt");
+    const target_path: []const u8 = target_z;
+    const tmp_z = os_compat.testTempPath(&tmp_buf, "test_hotreload_atomic_tmp.txt");
     defer {
         _ = os_compat.linux.unlink(target_z.ptr);
         _ = os_compat.linux.unlink(tmp_z.ptr);
@@ -1126,8 +1129,9 @@ test "hot reload watcher retains inline rules across reload" {
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const tmp_path = "/tmp/test_hotreload_inline.txt";
-    const path_z = "/tmp/test_hotreload_inline.txt\x00";
+    var path_buf: [256]u8 = undefined;
+    const path_z = os_compat.testTempPath(&path_buf, "test_hotreload_inline.txt");
+    const tmp_path: []const u8 = path_z;
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     {
@@ -1180,8 +1184,9 @@ test "hot reload retains inline:base64, preserves store_patterns=false, and pres
     engine.routing.setStorePatterns(false);
     engine.adblock.setStorePatterns(false);
 
-    const late_file = "/tmp/test_hotreload_late.txt";
-    const late_z = "/tmp/test_hotreload_late.txt\x00";
+    var late_buf: [256]u8 = undefined;
+    const late_z = os_compat.testTempPath(&late_buf, "test_hotreload_late.txt");
+    const late_file: []const u8 = late_z;
     _ = os_compat.linux.unlink(late_z.ptr);
     defer _ = os_compat.linux.unlink(late_z.ptr);
 
@@ -1235,8 +1240,9 @@ test "hot reload watcher debounces rapid writes, preserves file_wd in refreshWat
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const tmp_path = "/tmp/test_hotreload_debounce.txt";
-    const path_z = "/tmp/test_hotreload_debounce.txt\x00";
+    var path_buf: [256]u8 = undefined;
+    const path_z = os_compat.testTempPath(&path_buf, "test_hotreload_debounce.txt");
+    const tmp_path: []const u8 = path_z;
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     {
@@ -1306,10 +1312,12 @@ test "hot_reload owns WatchedFile.path and hasUnwatched tracks missing vs active
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const active_path = "/tmp/test_hotreload_owned_active.txt";
-    const active_z = "/tmp/test_hotreload_owned_active.txt\x00";
-    const missing_path = "/tmp/test_hotreload_owned_missing.txt";
-    const missing_z = "/tmp/test_hotreload_owned_missing.txt\x00";
+    var active_buf: [256]u8 = undefined;
+    var missing_buf: [256]u8 = undefined;
+    const active_z = os_compat.testTempPath(&active_buf, "test_hotreload_owned_active.txt");
+    const active_path: []const u8 = active_z;
+    const missing_z = os_compat.testTempPath(&missing_buf, "test_hotreload_owned_missing.txt");
+    const missing_path: []const u8 = missing_z;
     defer {
         _ = os_compat.linux.unlink(active_z.ptr);
         _ = os_compat.linux.unlink(missing_z.ptr);

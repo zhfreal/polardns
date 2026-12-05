@@ -1176,8 +1176,9 @@ test "rule_engine match logging and reopen" {
     var engine = try RuleEngine.init(allocator);
     defer engine.deinit();
 
-    const log_path: []const u8 = if (os_compat.is_windows) "test_polardns_match.log" else "/tmp/test_polardns_match.log";
-    const log_path_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_match.log" else "/tmp/test_polardns_match.log";
+    var log_path_buf: [256]u8 = undefined;
+    const log_path_z = os_compat.testTempPath(&log_path_buf, "test_polardns_match.log");
+    const log_path: []const u8 = log_path_z;
     defer _ = os_compat.linux.unlink(log_path_z.ptr);
 
     const logger = try MatchLogger.init(allocator, log_path);
@@ -1243,8 +1244,9 @@ test "rule_engine bare comma classical rules, non-YAML guard, and >512B MatchLog
 
     // 2. MatchLogger >512B entry without truncation or drop
     if (comptime enable_file_log) {
-        const log_path: []const u8 = if (os_compat.is_windows) "test_polardns_long_match.log" else "/tmp/test_polardns_long_match.log";
-        const log_path_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_long_match.log" else "/tmp/test_polardns_long_match.log";
+        var log_path_buf: [256]u8 = undefined;
+        const log_path_z = os_compat.testTempPath(&log_path_buf, "test_polardns_long_match.log");
+        const log_path: []const u8 = log_path_z;
         defer _ = os_compat.linux.unlink(log_path_z.ptr);
 
         const logger = try MatchLogger.init(allocator, log_path);
@@ -1274,10 +1276,12 @@ test "rule_engine setLogger overwrite frees prior logger and streaming loadRouti
     defer engine.deinit();
 
     if (comptime enable_file_log) {
-        const p1: []const u8 = if (os_compat.is_windows) "test_polardns_logger_1.log" else "/tmp/test_polardns_logger_1.log";
-        const p1_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_logger_1.log" else "/tmp/test_polardns_logger_1.log";
-        const p2: []const u8 = if (os_compat.is_windows) "test_polardns_logger_2.log" else "/tmp/test_polardns_logger_2.log";
-        const p2_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_logger_2.log" else "/tmp/test_polardns_logger_2.log";
+        var p1_buf: [256]u8 = undefined;
+        var p2_buf: [256]u8 = undefined;
+        const p1_z = os_compat.testTempPath(&p1_buf, "test_polardns_logger_1.log");
+        const p1: []const u8 = p1_z;
+        const p2_z = os_compat.testTempPath(&p2_buf, "test_polardns_logger_2.log");
+        const p2: []const u8 = p2_z;
         defer {
             _ = os_compat.linux.unlink(p1_z.ptr);
             _ = os_compat.linux.unlink(p2_z.ptr);
@@ -1291,8 +1295,9 @@ test "rule_engine setLogger overwrite frees prior logger and streaming loadRouti
     }
 
     // Streaming file load > 4KB across chunk boundary
-    const rule_path: []const u8 = if (os_compat.is_windows) "test_polardns_stream_rules.txt" else "/tmp/test_polardns_stream_rules.txt";
-    const rule_path_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_stream_rules.txt" else "/tmp/test_polardns_stream_rules.txt";
+    var rule_path_buf: [256]u8 = undefined;
+    const rule_path_z = os_compat.testTempPath(&rule_path_buf, "test_polardns_stream_rules.txt");
+    const rule_path: []const u8 = rule_path_z;
     defer _ = os_compat.linux.unlink(rule_path_z.ptr);
 
     const fd_res = os_compat.linux.open(rule_path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
@@ -1353,10 +1358,13 @@ test "rule_engine MatchLogger.checkAndRotate respects max_files and rotates back
     if (comptime !enable_file_log) return;
     const allocator = std.testing.allocator;
 
-    const base: []const u8 = if (os_compat.is_windows) "test_polardns_rotate.log" else "/tmp/test_polardns_rotate.log";
-    const base_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_rotate.log" else "/tmp/test_polardns_rotate.log";
-    const b1_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_rotate.log.1" else "/tmp/test_polardns_rotate.log.1";
-    const b2_z: [:0]const u8 = if (os_compat.is_windows) "test_polardns_rotate.log.2" else "/tmp/test_polardns_rotate.log.2";
+    var base_buf: [256]u8 = undefined;
+    var b1_buf: [256]u8 = undefined;
+    var b2_buf: [256]u8 = undefined;
+    const base_z = os_compat.testTempPath(&base_buf, "test_polardns_rotate.log");
+    const base: []const u8 = base_z;
+    const b1_z = os_compat.testTempPath(&b1_buf, "test_polardns_rotate.log.1");
+    const b2_z = os_compat.testTempPath(&b2_buf, "test_polardns_rotate.log.2");
     defer {
         _ = os_compat.linux.unlink(base_z.ptr);
         _ = os_compat.linux.unlink(b1_z.ptr);

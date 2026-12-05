@@ -880,8 +880,9 @@ test "hosts file loading and case insensitivity" {
     var hosts = Hosts.init(allocator);
     defer hosts.deinit();
 
-    const tmp_path = if (os_compat.is_windows) "test_polardns_hosts_file.txt" else "/tmp/test_polardns_hosts_file.txt";
-    const path_z = if (os_compat.is_windows) "test_polardns_hosts_file.txt\x00" else "/tmp/test_polardns_hosts_file.txt\x00";
+    var tmp_buf: [256]u8 = undefined;
+    const path_z = os_compat.testTempPath(&tmp_buf, "test_polardns_hosts_file.txt");
+    const tmp_path: []const u8 = path_z;
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
@@ -947,8 +948,9 @@ test "hosts streaming loadFromFile across 4KB chunk boundary" {
     var hosts = Hosts.init(allocator);
     defer hosts.deinit();
 
-    const tmp_path = if (os_compat.is_windows) "test_polardns_hosts_streaming_4k.txt" else "/tmp/test_polardns_hosts_streaming_4k.txt";
-    const path_z = if (os_compat.is_windows) "test_polardns_hosts_streaming_4k.txt\x00" else "/tmp/test_polardns_hosts_streaming_4k.txt\x00";
+    var tmp_buf: [256]u8 = undefined;
+    const path_z = os_compat.testTempPath(&tmp_buf, "test_polardns_hosts_streaming_4k.txt");
+    const tmp_path: []const u8 = path_z;
     defer _ = os_compat.linux.unlink(path_z.ptr);
 
     const fd_res = os_compat.linux.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);

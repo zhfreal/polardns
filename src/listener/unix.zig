@@ -1078,7 +1078,8 @@ fn mockUnixHandler(
 test "UnixStreamServer query and response" {
     if (os_compat.is_windows) return;
     const allocator = std.testing.allocator;
-    const test_sock = "/tmp/test_dns_stream.sock";
+    var sock_buf: [96]u8 = undefined;
+    const test_sock = os_compat.testTempPath(&sock_buf, "test_dns_stream.sock");
 
     var dummy: u8 = 0;
     const server = try UnixStreamServer.init(allocator, test_sock, 10000, 1024, mockUnixHandler, &dummy);
@@ -1115,8 +1116,10 @@ test "UnixStreamServer query and response" {
 test "UnixDatagramServer query and response with multi-worker pool" {
     if (os_compat.is_windows) return;
     const allocator = std.testing.allocator;
-    const srv_sock = "/tmp/test_dns_dgram_srv.sock";
-    const cli_sock = "/tmp/test_dns_dgram_cli.sock";
+    var srv_buf: [96]u8 = undefined;
+    var cli_buf: [96]u8 = undefined;
+    const srv_sock = os_compat.testTempPath(&srv_buf, "test_dns_dgram_srv.sock");
+    const cli_sock = os_compat.testTempPath(&cli_buf, "test_dns_dgram_cli.sock");
 
     var dummy: u8 = 0;
     const server = try UnixDatagramServer.init(allocator, srv_sock, mockUnixHandler, &dummy);
@@ -1163,7 +1166,8 @@ test "UnixDatagramServer query and response with multi-worker pool" {
 test "UnixStreamServer initWithPools shared worker pool and half-close" {
     if (os_compat.is_windows) return;
     const allocator = std.testing.allocator;
-    const test_sock = "/tmp/test_dns_stream_shared.sock";
+    var sock_buf: [96]u8 = undefined;
+    const test_sock = os_compat.testTempPath(&sock_buf, "test_dns_stream_shared.sock");
 
     const shared_wp = try event_loop.TaskWorkerPool.init(allocator, 2);
     defer shared_wp.deinit();

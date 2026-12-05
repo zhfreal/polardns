@@ -125,7 +125,7 @@ build_embedded_wolfssl() {
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-aarch64"
         elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-windows-gnu" ]; then
             host_triplet="i686-w64-mingw32"
-            target_abi="i686-windows-gnu"
+            target_abi="x86-windows-gnu"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86"
         else
             host_triplet="x86_64-w64-mingw32"
@@ -154,12 +154,12 @@ build_embedded_wolfssl() {
         elif [[ "${target_abi}" == arm* ]]; then
             host_triplet="arm-linux-musleabihf"
             target_abi="arm-linux-musleabihf"
-            cc_flags=" -march=armv7-a -mfpu=vfpv3-d16"
+            cc_flags=" -mcpu=baseline+vfp3d16-neon"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-linux-arm"
             extra_configure_flags+=("--disable-sp-asm")
         elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-linux-musl" ]; then
             host_triplet="i686-linux-musl"
-            target_abi="i686-linux-musl"
+            target_abi="x86-linux-musl"
             [ -z "${target_dir}" ] && target_dir="${POLAR_ROOT}/c/wolfssl-embedded-linux-x86"
             extra_configure_flags+=("--disable-sp-asm")
         else
@@ -211,10 +211,11 @@ build_embedded_wolfssl() {
             --enable-sp-math-all \
             --enable-smallstack --enable-smallcache \
             --enable-maxfragment \
-            "${extra_configure_flags[@]}"
+            --disable-examples --disable-crypttests \
+            "${extra_configure_flags[@]}" || { cd "${POLAR_ROOT}"; return 1; }
 
-    make -j"$(nproc)"
-    make install
+    make -j"$(nproc)" || { cd "${POLAR_ROOT}"; return 1; }
+    make install || { cd "${POLAR_ROOT}"; return 1; }
 
     echo "===> Embedded wolfSSL successfully installed to ${target_dir}."
     cd "${POLAR_ROOT}"
@@ -245,7 +246,7 @@ build_embedded_quic() {
             os_arch_suffix="windows-aarch64"
         elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-windows-gnu" ]; then
             host_triplet="i686-w64-mingw32"
-            target_abi="i686-windows-gnu"
+            target_abi="x86-windows-gnu"
             os_arch_suffix="windows-x86"
         else
             host_triplet="x86_64-w64-mingw32"
@@ -272,11 +273,11 @@ build_embedded_quic() {
         elif [[ "${target_abi}" == arm* ]]; then
             host_triplet="arm-linux-musleabihf"
             target_abi="arm-linux-musleabihf"
-            cc_flags=" -march=armv7-a -mfpu=vfpv3-d16"
+            cc_flags=" -mcpu=baseline+vfp3d16-neon"
             os_arch_suffix="linux-arm"
         elif [[ "${target_abi}" =~ ^(i686|i386|x86)- ]] || [ "${target_abi}" = "x86-linux-musl" ]; then
             host_triplet="i686-linux-musl"
-            target_abi="i686-linux-musl"
+            target_abi="x86-linux-musl"
             os_arch_suffix="linux-x86"
         else
             host_triplet="x86_64-linux-musl"
@@ -682,7 +683,7 @@ resolve_target_abi_and_paths() {
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-linux-aarch64/lib/libnghttp3.a"
             ;;
         linux-x86*musl)
-            RESOLVED_ABI="i686-linux-musl"
+            RESOLVED_ABI="x86-linux-musl"
             RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-linux-x86/lib/libwolfssl.a"
             RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-linux-x86/lib/libngtcp2.a"
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-linux-x86/lib/libnghttp3.a"
@@ -706,7 +707,7 @@ resolve_target_abi_and_paths() {
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-windows-aarch64/lib/libnghttp3.a"
             ;;
         windows-x86*)
-            RESOLVED_ABI="i686-windows-gnu"
+            RESOLVED_ABI="x86-windows-gnu"
             RESOLVED_WOLFSSL_LIB="${POLAR_ROOT}/c/wolfssl-embedded-windows-x86/lib/libwolfssl.a"
             RESOLVED_NGTCP2_LIB="${POLAR_ROOT}/c/ngtcp2-embedded-windows-x86/lib/libngtcp2.a"
             RESOLVED_NGHTTP3_LIB="${POLAR_ROOT}/c/nghttp3-embedded-windows-x86/lib/libnghttp3.a"

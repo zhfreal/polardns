@@ -600,12 +600,14 @@ pub const ListenerManager = struct {
     fn spawnServer(self: *ListenerManager, key: *const SocketKey) !ServerHandle {
         switch (key.protocol) {
             .PlainUdp => {
-                const s = try udp.UdpServer.init(
+                const pools = try self.getOrCreateSharedPools();
+                const s = try udp.UdpServer.initWithPools(
                     self.allocator,
                     key.addr,
                     key.getIface(),
                     self.reuse_port,
                     self.buffer_size,
+                    pools,
                     @ptrCast(self.handler),
                     self.handler_ctx,
                 );

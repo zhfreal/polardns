@@ -459,6 +459,9 @@ pub const PolarApp = struct {
     last_drop_warn_ms: os_compat.Atomic64(i64) = .init(-5000),
     last_backoff_sweep_ms: i64 = 0,
     wake_event_fd: i32 = -1,
+    shutdown_cancel_flag: std.atomic.Value(bool) = .init(false),
+    shutdown_cancel_deadline: os_compat.Atomic64(i64) = .init(std.math.maxInt(i64)),
+    shutdown_cancel_fd: i32 = -1,
 
     pub fn wakeMainLoop(self: *PolarApp) void {
         if (self.wake_event_fd >= 0) {
@@ -599,6 +602,11 @@ pub const PolarApp = struct {
         const ev_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
         if (os_compat.linux.errno(ev_rc) == .SUCCESS) {
             self.wake_event_fd = @intCast(ev_rc);
+        }
+
+        const cancel_rc = os_compat.linux.eventfd(0, os_compat.linux.EFD.CLOEXEC | os_compat.linux.EFD.NONBLOCK);
+        if (os_compat.linux.errno(cancel_rc) == .SUCCESS) {
+            self.shutdown_cancel_fd = @intCast(cancel_rc);
         }
 
         // Configure global runtime worker count & thread stack size for listeners and task pools
@@ -1975,6 +1983,14 @@ pub const PolarApp = struct {
             return;
         }
         global_running.store(false, .release);
+        self.shutdown_cancel_flag.store(true, .release);
+        if (self.shutdown_cancel_fd >= 0) {
+            const one: u64 = 1;
+            _ = os_compat.posix.system.write(self.shutdown_cancel_fd, std.mem.asBytes(&one).ptr, 8);
+        }
+        if (self.upstream_pool) |up| {
+            up.shutting_down.store(true, .release);
+        }
         self.wakeMainLoop();
 
         // Stop dynamic interface watcher first
@@ -2111,6 +2127,10 @@ pub const PolarApp = struct {
         if (self.wake_event_fd >= 0) {
             _ = os_compat.linux.close(self.wake_event_fd);
             self.wake_event_fd = -1;
+        }
+        if (self.shutdown_cancel_fd >= 0) {
+            _ = os_compat.linux.close(self.shutdown_cancel_fd);
+            self.shutdown_cancel_fd = -1;
         }
 
         // Drain refresh_inflight map
@@ -2814,7 +2834,12 @@ pub const PolarApp = struct {
         // Upstream Resolution
         if (self.upstream_pool) |ups| {
             const cache_gen: u64 = if (self.dns_cache) |dc| dc.getGeneration() else 0;
-            if (ups.resolve(query_bytes, target_tag, is_udp) catch null) |upstream_resp| {
+            const cancel_sig = upstream.udp_mux.CancelSignal{
+                .cancelled = &self.shutdown_cancel_flag,
+                .deadline_ms = &self.shutdown_cancel_deadline,
+                .cancel_fd = self.shutdown_cancel_fd,
+            };
+            if (ups.resolveCancel(query_bytes, target_tag, is_udp, cancel_sig) catch null) |upstream_resp| {
                 defer self.allocator.free(upstream_resp);
 
                 dns.builder.setIdInPlace(upstream_resp, qid);

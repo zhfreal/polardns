@@ -526,7 +526,7 @@ pub const TaskWorkerPool = struct {
         const cfg = configured_worker_threads.load(.acquire);
         if (cfg > 0) return cfg;
         const cpus = std.Thread.getCpuCount() catch 4;
-        return @min(@max(cpus * 2, 4), 16);
+        return @min(@max(cpus * 2, 8), 16);
     }
 
     pub fn init(allocator: std.mem.Allocator, num_threads: usize) !*TaskWorkerPool {

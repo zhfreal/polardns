@@ -99,14 +99,28 @@ pub const QueryHandlerFn = *const fn (
     resp_buf: []u8,
 ) ?usize;
 
+const UdpQueryJob = struct {
+    server: *UdpServer,
+    query: []u8,
+    peer_sa: linux.sockaddr.storage,
+    peer_len: linux.socklen_t,
+    client_addr: SocketAddr,
+    ctrl_buf: [128]u8 align(@alignOf(usize)) = undefined,
+    ctrl_len: usize = 0,
+};
+
 pub const UdpServer = struct {
     fd: i32,
     stop_fd: i32,
+    drain_fd: i32,
     addr: SocketAddr,
     is_wildcard: bool,
     iface: ?[]const u8,
     running: std.atomic.Value(bool),
     thread: ?std.Thread = null,
+    worker_pool: *event_loop.TaskWorkerPool,
+    owns_worker_pool: bool = true,
+    pending_worker_jobs: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     handler: QueryHandlerFn,
     handler_ctx: *anyopaque,
     allocator: std.mem.Allocator,
@@ -117,6 +131,28 @@ pub const UdpServer = struct {
         iface: ?[]const u8,
         reuse_port: bool,
         buffer_size: usize,
+        handler: QueryHandlerFn,
+        handler_ctx: *anyopaque,
+    ) !*UdpServer {
+        return initWithPools(
+            allocator,
+            addr,
+            iface,
+            reuse_port,
+            buffer_size,
+            null,
+            handler,
+            handler_ctx,
+        );
+    }
+
+    pub fn initWithPools(
+        allocator: std.mem.Allocator,
+        addr: SocketAddr,
+        iface: ?[]const u8,
+        reuse_port: bool,
+        buffer_size: usize,
+        shared_pools: ?SharedPools,
         handler: QueryHandlerFn,
         handler_ctx: *anyopaque,
     ) !*UdpServer {
@@ -137,6 +173,13 @@ pub const UdpServer = struct {
         }
         const stop_fd: i32 = @intCast(stop_raw);
         errdefer _ = linux.close(stop_fd);
+
+        const drain_raw = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(drain_raw) != .SUCCESS) {
+            return error.EventFdCreateFailed;
+        }
+        const drain_fd: i32 = @intCast(drain_raw);
+        errdefer _ = linux.close(drain_fd);
 
         // Configure listener options including IP_PKTINFO / IPV6_RECVPKTINFO for wildcard UDP
         const io_addr = toIoIpAddress(addr);
@@ -167,6 +210,13 @@ pub const UdpServer = struct {
             };
         }
 
+        const owns_worker_pool = (shared_pools == null);
+        const worker_pool = if (shared_pools) |sp|
+            sp.worker_pool
+        else
+            try event_loop.TaskWorkerPool.init(allocator, 0);
+        errdefer if (owns_worker_pool) worker_pool.deinit();
+
         const self = try allocator.create(UdpServer);
         errdefer allocator.destroy(self);
         const iface_copy: ?[]const u8 = if (iface) |i| try allocator.dupe(u8, i) else null;
@@ -175,11 +225,15 @@ pub const UdpServer = struct {
         self.* = .{
             .fd = fd,
             .stop_fd = stop_fd,
+            .drain_fd = drain_fd,
             .addr = addr,
             .is_wildcard = addr.isUnspecified(),
             .iface = iface_copy,
             .running = std.atomic.Value(bool).init(true),
             .thread = null,
+            .worker_pool = worker_pool,
+            .owns_worker_pool = owns_worker_pool,
+            .pending_worker_jobs = std.atomic.Value(usize).init(0),
             .handler = handler,
             .handler_ctx = handler_ctx,
             .allocator = allocator,
@@ -196,12 +250,113 @@ pub const UdpServer = struct {
         if (self.thread) |t| {
             t.join();
         }
+        // Drain or stop workers before closing fd so no concurrent sendReply uses a closed socket.
+        if (self.owns_worker_pool) {
+            self.worker_pool.deinitWithCleanup(cleanupPendingJob);
+        } else {
+            self.drainSharedWorkerJobs();
+        }
         _ = linux.close(self.fd);
         _ = linux.close(self.stop_fd);
+        _ = linux.close(self.drain_fd);
         if (self.iface) |i| {
             self.allocator.free(i);
         }
         self.allocator.destroy(self);
+    }
+
+    fn drainSharedWorkerJobs(self: *UdpServer) void {
+        var pfd = [1]linux.pollfd{.{ .fd = self.drain_fd, .events = linux.POLL.IN, .revents = 0 }};
+        while (self.pending_worker_jobs.load(.acquire) > 0) {
+            _ = linux.poll(&pfd, 1, 5);
+            if ((pfd[0].revents & linux.POLL.IN) != 0) {
+                var drain: u64 = 0;
+                if (comptime os_compat.is_linux) {
+                    _ = posix.system.read(self.drain_fd, std.mem.asBytes(&drain).ptr, 8);
+                } else {
+                    while (true) {
+                        const rc = linux.read(self.drain_fd, std.mem.asBytes(&drain).ptr, 8);
+                        const r_err = linux.errno(rc);
+                        if (r_err == .INTR) continue;
+                        if (r_err == .AGAIN or r_err != .SUCCESS or rc == 0) break;
+                    }
+                }
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn finishWorkerJob(self: *UdpServer, job: *UdpQueryJob) void {
+        self.allocator.free(job.query);
+        self.allocator.destroy(job);
+        const prev = self.pending_worker_jobs.fetchSub(1, .acq_rel);
+        if (prev == 1 and !self.running.load(.acquire)) {
+            const one: u64 = 1;
+            _ = posix.system.write(self.drain_fd, std.mem.asBytes(&one).ptr, 8);
+        }
+    }
+
+    fn cleanupPendingJob(raw_ctx: *anyopaque) void {
+        const job: *UdpQueryJob = @ptrCast(@alignCast(raw_ctx));
+        job.server.finishWorkerJob(job);
+    }
+
+    fn runQueryJob(raw_ctx: *anyopaque) void {
+        const job: *UdpQueryJob = @ptrCast(@alignCast(raw_ctx));
+        const self = job.server;
+        defer self.finishWorkerJob(job);
+
+        if (!self.running.load(.acquire)) return;
+
+        var resp_buf: [DNS_MAX_PACKET_SIZE]u8 = undefined;
+        if (self.handler(self.handler_ctx, job.query, job.client_addr, true, &resp_buf)) |resp_len| {
+            if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE and self.running.load(.acquire)) {
+                self.sendReply(
+                    resp_buf[0..resp_len],
+                    &job.peer_sa,
+                    job.peer_len,
+                    if (job.ctrl_len > 0) @ptrCast(&job.ctrl_buf) else null,
+                    job.ctrl_len,
+                );
+            }
+        }
+    }
+
+    fn submitPacket(
+        self: *UdpServer,
+        query_slice: []const u8,
+        peer_sa: *const linux.sockaddr.storage,
+        peer_len: linux.socklen_t,
+        client_addr: SocketAddr,
+        ctrl_slice: ?[]const u8,
+    ) void {
+        if (!self.running.load(.acquire)) return;
+        const job = self.allocator.create(UdpQueryJob) catch return;
+        const query_copy = self.allocator.dupe(u8, query_slice) catch {
+            self.allocator.destroy(job);
+            return;
+        };
+
+        job.* = .{
+            .server = self,
+            .query = query_copy,
+            .peer_sa = peer_sa.*,
+            .peer_len = peer_len,
+            .client_addr = client_addr,
+            .ctrl_len = 0,
+        };
+        if (ctrl_slice) |cs| {
+            if (cs.len > 0 and cs.len <= job.ctrl_buf.len) {
+                @memcpy(job.ctrl_buf[0..cs.len], cs);
+                job.ctrl_len = cs.len;
+            }
+        }
+
+        _ = self.pending_worker_jobs.fetchAdd(1, .acq_rel);
+        self.worker_pool.submit(runQueryJob, job) catch {
+            self.finishWorkerJob(job);
+        };
     }
 
     fn isValidPktInfoCmsg(is_v4: bool, flags: u32, ctrl: []const u8, ctrl_len: usize) bool {
@@ -304,20 +459,10 @@ pub const UdpServer = struct {
 
         const rx_buffers_opt: ?[][DNS_MAX_PACKET_SIZE]u8 = self.allocator.alloc([DNS_MAX_PACKET_SIZE]u8, BATCH_SIZE) catch null;
         defer if (rx_buffers_opt) |bufs| self.allocator.free(bufs);
-        const has_sendmmsg = comptime os_compat.is_linux and @hasField(linux.SYS, "sendmmsg");
-        const tx_buffers_opt: ?[][DNS_MAX_PACKET_SIZE]u8 = if (has_sendmmsg)
-            self.allocator.alloc([DNS_MAX_PACKET_SIZE]u8, BATCH_SIZE) catch null
-        else
-            null;
-        defer if (tx_buffers_opt) |bufs| self.allocator.free(bufs);
-        var tx_buffer: [DNS_MAX_PACKET_SIZE]u8 = undefined;
         var sockaddrs: [BATCH_SIZE]linux.sockaddr.storage = undefined;
         var ctrl_buffers: [BATCH_SIZE][128]u8 align(@alignOf(usize)) = undefined;
         var iovs: [BATCH_SIZE]posix.iovec = undefined;
         var msgvec: [BATCH_SIZE]linux.mmsghdr = undefined;
-        var tx_iovs: [BATCH_SIZE]posix.iovec = undefined;
-        var tx_msgvec: [BATCH_SIZE]linux.mmsghdr = undefined;
-        var tx_indices: [BATCH_SIZE]usize = undefined;
 
         if (rx_buffers_opt) |rx_buffers| {
             for (0..BATCH_SIZE) |i| {
@@ -339,7 +484,6 @@ pub const UdpServer = struct {
         }
 
         var no_recvmmsg = (rx_buffers_opt == null);
-        var no_sendmmsg = !has_sendmmsg or (tx_buffers_opt == null);
         while (self.running.load(.acquire)) {
             var pfds = [2]linux.pollfd{
                 .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
@@ -389,95 +533,25 @@ pub const UdpServer = struct {
                 if (signed_count <= 0) break;
 
                 const packets_received: usize = @min(@as(usize, @intCast(signed_count)), BATCH_SIZE);
-                var tx_count: usize = 0;
                 for (0..packets_received) |i| {
                     const pkt_len = msgvec[i].len;
                     const recv_ctrl_len = msgvec[i].hdr.controllen;
                     const cmsg_valid = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msgvec[i].hdr.flags, &ctrl_buffers[i], recv_ctrl_len);
-                    const reply_ctrl_len: usize = if (cmsg_valid) recv_ctrl_len else 0;
 
                     if (pkt_len >= 12) {
                         const client_addr = parseSockAddrStorageLen(&sockaddrs[i], msgvec[i].hdr.namelen);
                         const query_slice = rx_buffers[i][0..pkt_len];
-
-                        if (!no_sendmmsg) {
-                            const tx_buffers = tx_buffers_opt.?;
-                            if (self.handler(self.handler_ctx, query_slice, client_addr, true, &tx_buffers[tx_count])) |resp_len| {
-                                if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
-                                    tx_iovs[tx_count] = .{
-                                        .base = &tx_buffers[tx_count],
-                                        .len = resp_len,
-                                    };
-                                    tx_msgvec[tx_count] = .{
-                                        .hdr = .{
-                                            .name = @ptrCast(&sockaddrs[i]),
-                                            .namelen = msgvec[i].hdr.namelen,
-                                            .iov = @ptrCast(&tx_iovs[tx_count]),
-                                            .iovlen = 1,
-                                            .control = if (cmsg_valid) &ctrl_buffers[i] else null,
-                                            .controllen = reply_ctrl_len,
-                                            .flags = 0,
-                                        },
-                                        .len = 0,
-                                    };
-                                    tx_indices[tx_count] = i;
-                                    tx_count += 1;
-                                }
-                            }
-                        } else {
-                            if (self.handler(self.handler_ctx, query_slice, client_addr, true, &tx_buffer)) |resp_len| {
-                                if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
-                                    self.sendReply(
-                                        tx_buffer[0..resp_len],
-                                        &sockaddrs[i],
-                                        msgvec[i].hdr.namelen,
-                                        if (cmsg_valid) &ctrl_buffers[i] else null,
-                                        reply_ctrl_len,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (comptime has_sendmmsg) {
-                    if (tx_count > 0) {
-                        const tx_buffers = tx_buffers_opt.?;
-                        var sent: usize = 0;
-                        while (sent < tx_count) {
-                            const s_rc = linux.sendmmsg(
-                                self.fd,
-                                @ptrCast(&tx_msgvec[sent]),
-                                @intCast(tx_count - sent),
-                                0,
-                            );
-                            const s_err = linux.errno(s_rc);
-                            if (s_err == .INTR) continue;
-                            if (s_err == .NOSYS) {
-                                no_sendmmsg = true;
-                                break;
-                            }
-                            if (s_err == .AGAIN or s_err == .NOBUFS) {
-                                sent = tx_count;
-                                break;
-                            }
-                            if (s_err != .SUCCESS) break;
-                            const s_signed: isize = @bitCast(s_rc);
-                            if (s_signed <= 0) break;
-                            sent += @min(@as(usize, @intCast(s_signed)), tx_count - sent);
-                        }
-                        while (sent < tx_count) : (sent += 1) {
-                            const idx = tx_indices[sent];
-                            const r_ctrl_len = msgvec[idx].hdr.controllen;
-                            const r_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msgvec[idx].hdr.flags, &ctrl_buffers[idx], r_ctrl_len);
-                            self.sendReply(
-                                tx_buffers[sent][0..tx_iovs[sent].len],
-                                &sockaddrs[idx],
-                                msgvec[idx].hdr.namelen,
-                                if (r_cmsg_ok) &ctrl_buffers[idx] else null,
-                                if (r_cmsg_ok) r_ctrl_len else 0,
-                            );
-                        }
+                        const ctrl_slice: ?[]const u8 = if (cmsg_valid and recv_ctrl_len > 0 and recv_ctrl_len <= ctrl_buffers[i].len)
+                            ctrl_buffers[i][0..recv_ctrl_len]
+                        else
+                            null;
+                        self.submitPacket(
+                            query_slice,
+                            &sockaddrs[i],
+                            msgvec[i].hdr.namelen,
+                            client_addr,
+                            ctrl_slice,
+                        );
                     }
                 }
 
@@ -493,7 +567,6 @@ pub const UdpServer = struct {
 
     fn fallbackSingleRecv(self: *UdpServer) bool {
         var buf: [DNS_MAX_PACKET_SIZE]u8 = undefined;
-        var resp_buf: [DNS_MAX_PACKET_SIZE]u8 = undefined;
         var from_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
         var ctrl_buf: [128]u8 align(@alignOf(usize)) = undefined;
 
@@ -524,17 +597,17 @@ pub const UdpServer = struct {
                 const query_slice = buf[0..@intCast(signed_n)];
                 const msg_flags: u32 = if (@TypeOf(msg.flags) == u32) msg.flags else @bitCast(msg.flags);
                 const fb_cmsg_ok = self.is_wildcard and isValidPktInfoCmsg(self.addr.ip.isIpv4(), msg_flags, &ctrl_buf, msg.controllen);
-                if (self.handler(self.handler_ctx, query_slice, client_addr, true, &resp_buf)) |resp_len| {
-                    if (resp_len > 0 and resp_len <= DNS_MAX_PACKET_SIZE) {
-                        self.sendReply(
-                            resp_buf[0..resp_len],
-                            &from_sa,
-                            msg.namelen,
-                            if (fb_cmsg_ok) &ctrl_buf else null,
-                            if (fb_cmsg_ok) msg.controllen else 0,
-                        );
-                    }
-                }
+                const ctrl_slice: ?[]const u8 = if (fb_cmsg_ok and msg.controllen > 0 and msg.controllen <= ctrl_buf.len)
+                    ctrl_buf[0..msg.controllen]
+                else
+                    null;
+                self.submitPacket(
+                    query_slice,
+                    &from_sa,
+                    msg.namelen,
+                    client_addr,
+                    ctrl_slice,
+                );
             }
         }
         return true;
@@ -737,4 +810,93 @@ test "parseSockAddrStorageLen rejects truncated sockaddr lengths" {
     const truncated_v6 = parseSockAddrStorageLen(&storage, @sizeOf(linux.sockaddr.in));
     try std.testing.expect(truncated_v6.ip == .v4);
     try std.testing.expectEqual(@as(u16, 0), truncated_v6.port);
+}
+
+test "UdpServer processes fast queries concurrently behind a slow query" {
+    const allocator = std.testing.allocator;
+    const addr = SocketAddr.parse("127.0.0.1:0", 0).?;
+
+    const SlowFastCtx = struct {
+        fn handle(
+            _: *anyopaque,
+            query_data: []const u8,
+            _: SocketAddr,
+            _: bool,
+            resp_buf: []u8,
+        ) ?usize {
+            if (query_data.len < 12) return null;
+            // Query ID 0xDE01 simulates a slow upstream (250ms); all others reply immediately.
+            if (query_data[0] == 0xDE and query_data[1] == 0x01) {
+                event_loop.sleepMs(250);
+            }
+            @memcpy(resp_buf[0..query_data.len], query_data);
+            resp_buf[2] |= 0x80;
+            return query_data.len;
+        }
+    };
+
+    const shared_wp = try event_loop.TaskWorkerPool.init(allocator, 4);
+    defer shared_wp.deinit();
+    var resp_pool = RespBufPool{};
+    defer resp_pool.deinit(allocator);
+
+    var dummy: u8 = 0;
+    const server = try UdpServer.initWithPools(
+        allocator,
+        addr,
+        null,
+        false,
+        65536,
+        .{ .worker_pool = shared_wp, .resp_pool = &resp_pool },
+        SlowFastCtx.handle,
+        &dummy,
+    );
+    defer server.deinit();
+
+    var bound_sa: linux.sockaddr.storage = undefined;
+    var sa_len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    _ = linux.getsockname(server.fd, @ptrCast(&bound_sa), &sa_len);
+    const server_addr = parseSockAddrStorage(&bound_sa);
+    try std.testing.expect(server_addr.port > 0);
+
+    const client_fd_raw = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    try std.testing.expect(linux.errno(client_fd_raw) == .SUCCESS);
+    const client_fd: i32 = @intCast(client_fd_raw);
+    defer _ = linux.close(client_fd);
+
+    var target_sa: linux.sockaddr.storage = std.mem.zeroes(linux.sockaddr.storage);
+    const target_len = fillSockAddr(server_addr, &target_sa);
+
+    const slow_query = [_]u8{ 0xDE, 0x01, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const fast_query_1 = [_]u8{ 0xFA, 0x01, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const fast_query_2 = [_]u8{ 0xFA, 0x02, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+
+    const t0 = timer.nowMs();
+    _ = linux.sendto(client_fd, &slow_query, slow_query.len, 0, @ptrCast(&target_sa), target_len);
+    _ = linux.sendto(client_fd, &fast_query_1, fast_query_1.len, 0, @ptrCast(&target_sa), target_len);
+    _ = linux.sendto(client_fd, &fast_query_2, fast_query_2.len, 0, @ptrCast(&target_sa), target_len);
+
+    // Both fast queries must arrive well before the 250ms slow query finishes.
+    var fast_seen: usize = 0;
+    while (fast_seen < 2) {
+        var pfd = [1]linux.pollfd{.{ .fd = client_fd, .events = linux.POLL.IN, .revents = 0 }};
+        const pr = linux.poll(&pfd, 1, 150);
+        try std.testing.expect(pr > 0);
+        var resp: [64]u8 = undefined;
+        const n = linux.recvfrom(client_fd, &resp, resp.len, 0, null, null);
+        try std.testing.expect(n >= 12);
+        try std.testing.expectEqual(@as(u8, 0xFA), resp[0]);
+        fast_seen += 1;
+    }
+    const fast_elapsed = timer.nowMs() - t0;
+    try std.testing.expect(fast_elapsed < 180);
+
+    // Slow query still completes cleanly afterwards.
+    var pfd_slow = [1]linux.pollfd{.{ .fd = client_fd, .events = linux.POLL.IN, .revents = 0 }};
+    try std.testing.expect(linux.poll(&pfd_slow, 1, 1000) > 0);
+    var slow_resp: [64]u8 = undefined;
+    const ns = linux.recvfrom(client_fd, &slow_resp, slow_resp.len, 0, null, null);
+    try std.testing.expect(ns >= 12);
+    try std.testing.expectEqual(@as(u8, 0xDE), slow_resp[0]);
+    try std.testing.expectEqual(@as(u8, 0x01), slow_resp[1]);
 }

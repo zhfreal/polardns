@@ -708,19 +708,53 @@ pub const UpstreamPoolManager = struct {
         var fallback_resp: ?[]u8 = null;
         defer if (fallback_resp) |fb| self.allocator.free(fb);
 
-        for (sorted) |up| {
+        const total_start = timer.nowMs();
+        const total_budget_ms: u64 = if (self.timeout_ms > 0) self.timeout_ms else 5000;
+        var servfail_count: usize = 0;
+
+        for (sorted, 0..) |up, idx| {
             if (cancel) |cs| {
                 if (cs.isCancelled()) break;
             }
+            if (self.shutting_down.load(.acquire)) break;
+
+            const elapsed_total_i64 = timer.nowMs() - total_start;
+            if (idx > 0 and elapsed_total_i64 >= @as(i64, @intCast(total_budget_ms))) break;
+            const remaining_budget_ms: u64 = if (elapsed_total_i64 <= 0)
+                total_budget_ms
+            else if (@as(u64, @intCast(elapsed_total_i64)) >= total_budget_ms)
+                0
+            else
+                total_budget_ms - @as(u64, @intCast(elapsed_total_i64));
+            if (remaining_budget_ms == 0) break;
+
+            const remaining_attempts = sorted.len - idx;
+            const attempt_timeout_ms: u64 = if (remaining_attempts == 1)
+                remaining_budget_ms
+            else
+                @max(1, (remaining_budget_ms + 1) / 2);
+
             var key_buf: [512]u8 = undefined;
             const up_key = up.format(&key_buf) catch "unknown";
 
             var measured_rtt: u32 = 0;
             const start = timer.nowMs();
-            const res = if (self.repeat_times.load(.acquire) > 1)
-                self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, self.timeout_ms, false, &measured_rtt, cancel) catch null
+            var skip_failure_penalty = false;
+            var was_cancelled = false;
+            const res: ?[]u8 = if (self.repeat_times.load(.acquire) > 1)
+                self.resolveAllModeInner(query, &[_]UpstreamProtocol{up}, is_udp, attempt_timeout_ms, false, &measured_rtt, cancel) catch |err| blk: {
+                    if (err == error.Cancelled) was_cancelled = true;
+                    if (err == error.ConnectionLimitReached) skip_failure_penalty = true;
+                    break :blk null;
+                }
             else
-                self.resolveSingleUpstreamMeasuredCancel(query, up, is_udp, self.timeout_ms, &measured_rtt, cancel) catch null;
+                self.resolveSingleUpstreamMeasuredCancel(query, up, is_udp, attempt_timeout_ms, &measured_rtt, cancel) catch |err| blk: {
+                    if (err == error.Cancelled) was_cancelled = true;
+                    if (err == error.ConnectionLimitReached) skip_failure_penalty = true;
+                    break :blk null;
+                };
+
+            if (was_cancelled) break;
 
             if (res) |resp| {
                 if (UpstreamProtocol.isGoodResponse(resp)) {
@@ -728,7 +762,9 @@ pub const UpstreamPoolManager = struct {
                     self.rtt_tracker.recordSuccess(up_key, elapsed) catch {};
                     return resp;
                 } else if (UpstreamProtocol.isAcceptableResponse(resp)) {
-                    if (!UpstreamProtocol.isTruncated(resp)) {
+                    const is_tc = UpstreamProtocol.isTruncated(resp);
+                    const is_servfail = !is_tc and resp.len >= 4 and (resp[3] & 0x0F) == 2;
+                    if (!is_tc) {
                         self.rtt_tracker.recordFailure(up_key) catch {};
                     }
                     if (fallback_resp == null) {
@@ -736,11 +772,16 @@ pub const UpstreamPoolManager = struct {
                     } else {
                         self.allocator.free(resp);
                     }
+                    if (is_servfail) {
+                        servfail_count += 1;
+                        // Two distinct upstreams confirmed SERVFAIL; avoid wasting time on remaining upstreams.
+                        if (servfail_count >= 2) break;
+                    }
                 } else {
                     self.rtt_tracker.recordFailure(up_key) catch {};
                     self.allocator.free(resp);
                 }
-            } else {
+            } else if (!skip_failure_penalty) {
                 self.rtt_tracker.recordFailure(up_key) catch {};
             }
         }
@@ -2519,4 +2560,133 @@ test "pool: CancelSignal cancels resolveCancel and resolveSingleUpstreamMeasured
 
     const resp_single = try mgr.resolveSingleUpstreamMeasuredCancel(&q, up, true, 300, null, cancel);
     try std.testing.expectEqual(@as(?[]u8, null), resp_single);
+}
+
+test "pool: resolveSequential bounds total timeout and stops early after 2 SERVFAILs" {
+    const allocator = std.testing.allocator;
+
+    const s1 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s1.fd);
+    const s2 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s2.fd);
+    const s3 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s3.fd);
+    const s4 = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s4.fd);
+
+    const Shared = struct {
+        hits: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+    };
+    var shared = Shared{};
+
+    const ServfailServer = struct {
+        fn run(fd: os_compat.posix.system.fd_t, sh: *Shared) void {
+            while (!sh.stop.load(.acquire)) {
+                var pfd = [_]os_compat.posix.pollfd{.{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 }};
+                const pr = os_compat.posix.poll(&pfd, 20) catch break;
+                if (pr <= 0) continue;
+                var qbuf: [512]u8 = undefined;
+                var csa: utils.SockAddr = undefined;
+                var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+                const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+                if (os_compat.posix.errno(n) != .SUCCESS or n < 12) continue;
+                _ = sh.hits.fetchAdd(1, .acq_rel);
+                var ts = os_compat.posix.timespec{ .sec = 0, .nsec = 40 * 1_000_000 };
+                _ = os_compat.posix.system.nanosleep(&ts, null);
+                qbuf[2] = 0x81;
+                qbuf[3] = 0x82; // SERVFAIL
+                _ = os_compat.posix.system.sendto(fd, &qbuf, @intCast(n), 0, &csa.any, clen);
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, ServfailServer.run, .{ s1.fd, &shared });
+    const t2 = try std.Thread.spawn(.{}, ServfailServer.run, .{ s2.fd, &shared });
+    const t3 = try std.Thread.spawn(.{}, ServfailServer.run, .{ s3.fd, &shared });
+    const t4 = try std.Thread.spawn(.{}, ServfailServer.run, .{ s4.fd, &shared });
+    defer {
+        shared.stop.store(true, .release);
+        t1.join();
+        t2.join();
+        t3.join();
+        t4.join();
+    }
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 400 });
+    defer mgr.deinit();
+
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    var b3: [64]u8 = undefined;
+    var b4: [64]u8 = undefined;
+    try mgr.addGroupUpstream(Tag.Proxy, transport.parseUpstream(try std.fmt.bufPrint(&b1, "udp://127.0.0.1:{d}", .{s1.port})).?);
+    try mgr.addGroupUpstream(Tag.Proxy, transport.parseUpstream(try std.fmt.bufPrint(&b2, "udp://127.0.0.1:{d}", .{s2.port})).?);
+    try mgr.addGroupUpstream(Tag.Proxy, transport.parseUpstream(try std.fmt.bufPrint(&b3, "udp://127.0.0.1:{d}", .{s3.port})).?);
+    try mgr.addGroupUpstream(Tag.Proxy, transport.parseUpstream(try std.fmt.bufPrint(&b4, "udp://127.0.0.1:{d}", .{s4.port})).?);
+
+    const q = [_]u8{ 0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const t0 = timer.nowMs();
+    const resp = try mgr.resolve(&q, Tag.Proxy, true);
+    const elapsed = timer.nowMs() - t0;
+
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expectEqual(@as(u8, 2), resp.?[3] & 0x0F); // SERVFAIL
+    // Must stop after 2 SERVFAIL responses instead of hitting all 4 upstreams.
+    try std.testing.expectEqual(@as(usize, 2), shared.hits.load(.acquire));
+    try std.testing.expect(elapsed < 350);
+}
+
+test "pool: resolveSequential shares timeout budget so silent first upstream does not starve second" {
+    const allocator = std.testing.allocator;
+
+    const s_silent = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_silent.fd);
+    const s_ok = try bindLoopbackUdpSocket();
+    defer _ = os_compat.posix.system.close(s_ok.fd);
+
+    const OkServer = struct {
+        fn run(fd: os_compat.posix.system.fd_t) void {
+            var pfd = [_]os_compat.posix.pollfd{.{ .fd = fd, .events = os_compat.posix.POLL.IN, .revents = 0 }};
+            if ((os_compat.posix.poll(&pfd, 1000) catch 0) <= 0) return;
+            var qbuf: [512]u8 = undefined;
+            var csa: utils.SockAddr = undefined;
+            var clen: os_compat.posix.socklen_t = @sizeOf(utils.SockAddr);
+            const n = os_compat.posix.system.recvfrom(fd, &qbuf, qbuf.len, 0, &csa.any, &clen);
+            if (os_compat.posix.errno(n) != .SUCCESS or n < 12) return;
+            qbuf[2] = 0x81;
+            qbuf[3] = 0x80; // NOERROR
+            _ = os_compat.posix.system.sendto(fd, &qbuf, @intCast(n), 0, &csa.any, clen);
+        }
+    };
+
+    const t_ok = try std.Thread.spawn(.{}, OkServer.run, .{s_ok.fd});
+    defer t_ok.join();
+
+    const mgr = try UpstreamPoolManager.init(allocator, .{ .timeout_ms = 200 });
+    defer mgr.deinit();
+
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const up_silent = transport.parseUpstream(try std.fmt.bufPrint(&b1, "udp://127.0.0.1:{d}", .{s_silent.port})).?;
+    const up_ok = transport.parseUpstream(try std.fmt.bufPrint(&b2, "udp://127.0.0.1:{d}", .{s_ok.port})).?;
+    try mgr.addGroupUpstream(Tag.Proxy, up_silent);
+    try mgr.addGroupUpstream(Tag.Proxy, up_ok);
+
+    // Seed s_silent with lower RTT so it is tried first.
+    var k1_buf: [128]u8 = undefined;
+    var k2_buf: [128]u8 = undefined;
+    try mgr.rtt_tracker.recordSuccess(try up_silent.format(&k1_buf), 5);
+    try mgr.rtt_tracker.recordSuccess(try up_ok.format(&k2_buf), 30);
+
+    const q = [_]u8{ 0x56, 0x78, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0 };
+    const t0 = timer.nowMs();
+    const resp = try mgr.resolve(&q, Tag.Proxy, true);
+    const elapsed = timer.nowMs() - t0;
+
+    try std.testing.expect(resp != null);
+    defer allocator.free(resp.?);
+    try std.testing.expect(UpstreamProtocol.isGoodResponse(resp.?));
+    try std.testing.expect(elapsed < 250);
 }

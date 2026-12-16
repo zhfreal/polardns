@@ -1,0 +1,52 @@
+Package: polardns
+Version: 1.24.0-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 5268
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns-lean, polardns-test, polardns-lean-test
+Replaces: polardns-lean, polardns-test, polardns-lean-test
+Filename: pool/stable/p/polardns/polardns_1.24.0-1_armhf.deb
+Size: 1478448
+MD5sum: 403df9788037ba5073a81bbd4e1749a8
+SHA1: ce2f171012d8da51e259afadf054d8d8f895c8a8
+SHA256: d595d5499cfbd74ca66c0b48fd3d07bfe09c30ba49f5c2d803e2d9ee749d8ef2
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (full static build)
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the full-featured static musl build including DoT, DoH,
+ DoQ, DoH3 (QUIC), TOML/YAML configuration, web-rules, ipset/nftables, and
+ regex/keyword rule matching.
+
+Package: polardns-lean
+Version: 1.24.0-1
+Architecture: armhf
+Maintainer: PolarDNS Maintainers <https://github.com/zhfreal/polardns>
+Installed-Size: 2160
+Depends: ca-certificates, libcap2-bin
+Recommends: systemd
+Conflicts: polardns, polardns-test, polardns-lean-test
+Replaces: polardns, polardns-test, polardns-lean-test
+Provides: polardns
+Filename: pool/stable/p/polardns/polardns-lean_1.24.0-1_armhf.deb
+Size: 740124
+MD5sum: 010b4f1fffe163f6a6f7c10f166f6182
+SHA1: 5bac067f4da471ceae1813338ee6be7c75142b59
+SHA256: cbc7aba5f35919646bbaa967610d672914bf300079aa5acce4db1bcf5475664b
+Section: net
+Priority: optional
+Homepage: https://github.com/zhfreal/polardns
+Description: High-performance rule-based DNS proxy and router (lean tls,toml,wolfssl)
+ PolarDNS is a modern, high-performance rule-based DNS proxy and router
+ supporting smart domain routing, encrypted DNS (DoT/DoH/DoQ/DoH3), local
+ caching, adblocking, and Linux firewall set integration.
+ .
+ This package provides the ultra-lean static musl build (features:
+ tls,toml,wolfssl) optimized for minimal disk and memory footprint.
+

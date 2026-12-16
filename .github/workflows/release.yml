@@ -412,6 +412,26 @@ jobs:
           fi
           ls -lh release-assets/
 
+      - name: Check existing release notes
+        id: check_notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          existing_body="$(gh release view "${TAG}" -R "${REPO}" --json body -q .body 2>/dev/null || true)"
+          if [ -n "$(printf '%s' "${existing_body}" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "${existing_body}" > existing-release-body.md
+            echo "has_body=true" >> "${GITHUB_OUTPUT}"
+            echo "body_path=existing-release-body.md" >> "${GITHUB_OUTPUT}"
+            echo "Preserving existing release notes for ${TAG}."
+          else
+            echo "has_body=false" >> "${GITHUB_OUTPUT}"
+            echo "body_path=" >> "${GITHUB_OUTPUT}"
+            echo "No existing release notes for ${TAG}; will auto-generate."
+          fi
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -419,7 +439,8 @@ jobs:
           name: PolarDNS ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           draft: false
-          generate_release_notes: true
+          body_path: ${{ steps.check_notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.check_notes.outputs.has_body != 'true' }}
           files: release-assets/*
 
   publish-repo:

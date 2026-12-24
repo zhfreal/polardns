@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLAR_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
+DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.1")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 REVISION="1"
 CHANNEL="stable"    # stable | testing

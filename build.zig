@@ -183,7 +183,7 @@ pub fn build(b: *std.Build) void {
     const has_explicit_opt = b.user_input_options.get("optimize") != null or b.user_input_options.get("release") != null;
     const optimize = if (lean and !has_explicit_opt) .small else std_optimize;
 
-    const pkg_version = "1.24.0";
+    const pkg_version = "1.24.1";
     const effective_version = b.option([]const u8, "version", "Override PolarDNS version string") orelse pkg_version;
 
     // Git commit detection

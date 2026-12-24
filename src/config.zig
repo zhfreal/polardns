@@ -3861,7 +3861,7 @@ test "config: tomlc99 parses multiline strings, dotted keys, and complex tables"
         \\/var/polardns/test'''
         \\
         \\user_agent = """
-        \\PolarDNS/1.24.0
+        \\PolarDNS/1.24.1
         \\Build 2026"""
         \\
         \\limits.timeout_ms = 1500
@@ -3909,7 +3909,7 @@ test "config: tomlc99 parses multiline strings, dotted keys, and complex tables"
     try std.testing.expectEqualStrings("/var/polardns/test", cfg1.workspace.?);
 
     try std.testing.expect(cfg1.user_agent != null);
-    try std.testing.expect(std.mem.indexOf(u8, cfg1.user_agent.?, "PolarDNS/1.24.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg1.user_agent.?, "PolarDNS/1.24.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg1.user_agent.?, "Build 2026") != null);
 
     try std.testing.expectEqual(@as(u32, 1500), cfg1.timeout_ms);

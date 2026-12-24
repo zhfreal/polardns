@@ -42,7 +42,7 @@ if [ ! -x "${ZIG_BIN}" ]; then
 fi
 
 # Detect PolarDNS version and commit
-DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
+DEFAULT_VERSION="$(grep -o 'pkg_version = "[^"]*"' "${POLAR_ROOT}/build.zig" | head -n1 | cut -d'"' -f2 || echo "1.24.1")"
 VERSION="${VERSION:-${DEFAULT_VERSION}}"
 COMMIT="$(cd "${POLAR_ROOT}" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
 

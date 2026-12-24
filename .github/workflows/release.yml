@@ -62,7 +62,7 @@ jobs:
           INPUT_PUBLISH_REPO: ${{ inputs.publish_repo }}
         run: |
           set -euo pipefail
-          default_ver="$(grep -o 'pkg_version = "[^"]*"' build.zig | head -n1 | cut -d'"' -f2 || echo "1.24.0")"
+          default_ver="$(grep -o 'pkg_version = "[^"]*"' build.zig | head -n1 | cut -d'"' -f2 || echo "1.24.1")"
 
           if [ "${EVENT_NAME}" = "release" ]; then
             tag="${REL_TAG}"

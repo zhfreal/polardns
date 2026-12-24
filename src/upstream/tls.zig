@@ -70,6 +70,7 @@ pub const c = if (!build_options.enable_tls) struct {
     pub const SSL = struct {};
     pub const SSL_CTX = struct {};
     pub const SSL_SESSION = struct {};
+    pub const TLS1_3_VERSION: c_int = 0x0304;
     pub fn SSL_shutdown(_: *SSL) c_int {
         return 0;
     }
@@ -81,10 +82,22 @@ pub const c = if (!build_options.enable_tls) struct {
     pub fn SSL_SESSION_up_ref(_: *SSL_SESSION) c_int {
         return 0;
     }
+    pub fn SSL_SESSION_dup(_: *SSL_SESSION) ?*SSL_SESSION {
+        return null;
+    }
+    pub fn SSL_SESSION_get_timeout(_: *const SSL_SESSION) c_long {
+        return 0;
+    }
     pub fn SSL_SESSION_is_resumable(_: *const SSL_SESSION) c_int {
         return 0;
     }
     pub fn SSL_SESSION_free(_: ?*SSL_SESSION) void {}
+    pub fn SSL_version(_: *SSL) c_int {
+        return 0;
+    }
+    pub fn SSL_session_reused(_: *SSL) c_int {
+        return 0;
+    }
     pub fn ERR_clear_error() void {}
 } else struct {
     pub const SSL_CTX = opaque {};
@@ -107,6 +120,8 @@ pub const c = if (!build_options.enable_tls) struct {
 
     pub const SSL_CTRL_SET_SESS_CACHE_MODE: c_int = 44;
     pub const SSL_SESS_CACHE_CLIENT: c_long = 0x0001;
+    pub const TLS1_3_VERSION: c_int = 0x0304;
+    pub const CallbackSessionTicket = *const fn (?*SSL, ?[*]const u8, c_int, ?*anyopaque) callconv(.c) c_int;
 
     pub extern "c" fn wolfSSL_Init() c_int;
     pub extern "c" fn wolfTLS_client_method() ?*const SSL_METHOD;
@@ -138,8 +153,15 @@ pub const c = if (!build_options.enable_tls) struct {
     pub extern "c" fn wolfSSL_get1_session(ssl: *SSL) ?*SSL_SESSION;
     pub extern "c" fn wolfSSL_set_session(to: *SSL, session: ?*SSL_SESSION) c_int;
     pub extern "c" fn wolfSSL_SESSION_up_ref(ses: *SSL_SESSION) c_int;
+    pub extern "c" fn wolfSSL_SESSION_dup(ses: *SSL_SESSION) ?*SSL_SESSION;
+    pub extern "c" fn wolfSSL_SESSION_get_timeout(ses: *const SSL_SESSION) c_long;
     pub extern "c" fn wolfSSL_SESSION_is_resumable(ses: *const SSL_SESSION) c_int;
     pub extern "c" fn wolfSSL_SESSION_free(ses: ?*SSL_SESSION) void;
+    pub extern "c" fn wolfSSL_version(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_session_reused(ssl: *SSL) c_int;
+    pub extern "c" fn wolfSSL_set_SessionTicket_cb(ssl: *SSL, cb: ?CallbackSessionTicket, ctx: ?*anyopaque) c_int;
+    pub extern "c" fn wolfSSL_get_app_data(ssl: *const SSL) ?*anyopaque;
+    pub extern "c" fn wolfSSL_set_app_data(ssl: *SSL, arg: ?*anyopaque) c_int;
     pub extern "c" fn wolfSSL_set_verify(s: *SSL, mode: c_int, callback: ?*const anyopaque) void;
     pub extern "c" fn wolfSSL_ERR_clear_error() void;
 
@@ -193,8 +215,15 @@ pub const c = if (!build_options.enable_tls) struct {
     pub const SSL_get1_session = wolfSSL_get1_session;
     pub const SSL_set_session = wolfSSL_set_session;
     pub const SSL_SESSION_up_ref = wolfSSL_SESSION_up_ref;
+    pub const SSL_SESSION_dup = wolfSSL_SESSION_dup;
+    pub const SSL_SESSION_get_timeout = wolfSSL_SESSION_get_timeout;
     pub const SSL_SESSION_is_resumable = wolfSSL_SESSION_is_resumable;
     pub const SSL_SESSION_free = wolfSSL_SESSION_free;
+    pub const SSL_version = wolfSSL_version;
+    pub const SSL_session_reused = wolfSSL_session_reused;
+    pub const SSL_set_SessionTicket_cb = wolfSSL_set_SessionTicket_cb;
+    pub const SSL_get_app_data = wolfSSL_get_app_data;
+    pub const SSL_set_app_data = wolfSSL_set_app_data;
     pub const SSL_set_verify = wolfSSL_set_verify;
     pub const ERR_clear_error = wolfSSL_ERR_clear_error;
 
@@ -202,6 +231,113 @@ pub const c = if (!build_options.enable_tls) struct {
         return wolfSSL_CTX_set_session_cache_mode(ctx, mode);
     }
 };
+
+pub const ClonedSession = struct {
+    session: *c.SSL_SESSION,
+    expires_ms: i64,
+    ticket_gen: usize,
+};
+
+const DEFAULT_SESSION_TTL_S: i64 = 300;
+const MAX_SESSION_TTL_S: i64 = 86_400;
+const SESSION_EXPIRY_MARGIN_MS: i64 = 5_000;
+
+fn onSessionTicketReceived(
+    ssl_opt: ?*c.SSL,
+    _: ?[*]const u8,
+    ticket_len: c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    if (build_options.enable_tls) {
+        if (ssl_opt) |ssl| {
+            if (ticket_len > 0) {
+                const prev = @intFromPtr(c.SSL_get_app_data(ssl));
+                const next = prev +% 1;
+                _ = c.SSL_set_app_data(ssl, @ptrFromInt(if (next == 0) 1 else next));
+            }
+        }
+    }
+    return 0;
+}
+
+/// Install a per-SSL ticket receipt counter on `ssl` (stored in wolfSSL app_data slot 0).
+/// Must be called before `SSL_connect` on client SSL objects that participate in session caching.
+pub fn installSessionTicketTracker(ssl: *c.SSL) void {
+    if (!build_options.enable_tls) return;
+    _ = c.SSL_set_app_data(ssl, null);
+    _ = c.SSL_set_SessionTicket_cb(ssl, &onSessionTicketReceived, null);
+}
+
+pub fn getSessionTicketGen(ssl: *const c.SSL) usize {
+    if (!build_options.enable_tls) return 0;
+    return @intFromPtr(c.SSL_get_app_data(ssl));
+}
+
+/// Compute monotonic expiration timestamp (ms) for a wolfSSL session.
+pub fn computeSessionExpiresMs(sess: *const c.SSL_SESSION, now_ms: i64) i64 {
+    if (!build_options.enable_tls) return now_ms;
+    const raw_timeout = c.SSL_SESSION_get_timeout(sess);
+    const ttl_s: i64 = if (raw_timeout > 0)
+        @min(@as(i64, @intCast(raw_timeout)), MAX_SESSION_TTL_S)
+    else
+        DEFAULT_SESSION_TTL_S;
+    const ttl_ms = ttl_s * 1000;
+    const margin = if (ttl_ms > SESSION_EXPIRY_MARGIN_MS * 2) SESSION_EXPIRY_MARGIN_MS else 0;
+    return now_ms + (ttl_ms - margin);
+}
+
+/// Apply a detached duplicate of `cached_session` onto `ssl` so the cached object is never
+/// mutated in place by wolfSSL (`wolfSSL_SetSession` shares heap sessions by refcount).
+pub fn applyDetachedSession(ssl: *c.SSL, cached_session: *c.SSL_SESSION) bool {
+    if (!build_options.enable_tls) return false;
+    const dup = c.SSL_SESSION_dup(cached_session) orelse {
+        c.ERR_clear_error();
+        return false;
+    };
+    defer c.SSL_SESSION_free(dup);
+    if (c.SSL_set_session(ssl, dup) != 1) {
+        c.ERR_clear_error();
+        return false;
+    }
+    return true;
+}
+
+/// Extract a detached, immutable `SSL_SESSION` suitable for caching if and only if `ssl`
+/// holds a fresh, consistent session since `last_ticket_gen` / `cached_initial`:
+/// - TLS 1.3: ONLY when `SetTicket` has fired on this connection (`ticket_gen > 0` and
+///   `ticket_gen != last_ticket_gen`), preventing wolfSSL's in-place `DeriveResumptionSecret`
+///   overwrite from pairing an old ticket with a new connection's `masterSecret`.
+/// - TLS 1.2: once after handshake (`!cached_initial`) or whenever a new ticket arrives.
+pub fn extractFreshCacheableSession(
+    ssl: *c.SSL,
+    last_ticket_gen: usize,
+    cached_initial: bool,
+) ?ClonedSession {
+    if (!build_options.enable_tls) return null;
+    const ticket_gen = getSessionTicketGen(ssl);
+    const is_tls13 = (c.SSL_version(ssl) == c.TLS1_3_VERSION);
+    if (is_tls13) {
+        if (ticket_gen == 0 or ticket_gen == last_ticket_gen) return null;
+    } else {
+        if (ticket_gen == 0 or ticket_gen == last_ticket_gen) {
+            if (cached_initial or c.SSL_session_reused(ssl) == 1) return null;
+        }
+    }
+
+    const sess = c.SSL_get1_session(ssl) orelse return null;
+    defer c.SSL_SESSION_free(sess);
+    if (c.SSL_SESSION_is_resumable(sess) != 1) return null;
+
+    const dup = c.SSL_SESSION_dup(sess) orelse {
+        c.ERR_clear_error();
+        return null;
+    };
+    return .{
+        .session = dup,
+        .expires_ms = computeSessionExpiresMs(dup, timer.nowMs()),
+        .ticket_gen = ticket_gen,
+    };
+}
 
 fn punycodeAdapt(delta_in: u32, numpoints: u32, first_time: bool) u32 {
     var delta: u32 = if (first_time) delta_in / 700 else delta_in / 2;
@@ -584,6 +720,8 @@ fn connectAndHandshakeDot(
     cached_session: ?*c.SSL_SESSION,
     deadline_ms: i64,
     cancel: ?CancelSignal,
+    out_resumed_handshake_failed: ?*bool,
+    out_session_apply_failed: ?*bool,
 ) !?struct { fd: os_compat.posix.system.fd_t, ssl: *c.SSL } {
     if (cancel) |cs| {
         if (cs.isCancelled()) return error.Cancelled;
@@ -640,9 +778,13 @@ fn connectAndHandshakeDot(
     }
     if (!configureSslVerification(ssl, hostname, addr, opts.cert_verify)) return null;
 
+    installSessionTicketTracker(ssl);
+
+    var applied_cached_session = false;
     if (cached_session) |sess| {
-        if (c.SSL_set_session(ssl, sess) != 1) {
-            c.ERR_clear_error();
+        applied_cached_session = applyDetachedSession(ssl, sess);
+        if (!applied_cached_session) {
+            if (out_session_apply_failed) |p| p.* = true;
         }
     }
 
@@ -662,10 +804,19 @@ fn connectAndHandshakeDot(
             switch (pollSocketDeadlineCancel(fd, ev, deadline_ms, cancel)) {
                 .ready => {},
                 .cancelled => return error.Cancelled,
-                .timed_out_or_failed => return null,
+                .timed_out_or_failed => {
+                    const eff_dl = if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms;
+                    if (applied_cached_session and timer.nowMs() < eff_dl) {
+                        if (out_resumed_handshake_failed) |p| p.* = true;
+                    }
+                    return null;
+                },
             }
         } else {
             c.ERR_clear_error();
+            if (applied_cached_session) {
+                if (out_resumed_handshake_failed) |p| p.* = true;
+            }
             return null;
         }
     }
@@ -686,7 +837,7 @@ pub const TlsClient = if (build_options.enable_tls) struct {
         errdefer c.SSL_CTX_free(ctx);
 
         const deadline_ms = timer.nowMs() + 5000;
-        const conn = (try connectAndHandshakeDot(ctx, addr, hostname, opts, null, deadline_ms, null)) orelse {
+        const conn = (try connectAndHandshakeDot(ctx, addr, hostname, opts, null, deadline_ms, null, null, null)) orelse {
             return error.TlsHandshakeFailed;
         };
         return .{
@@ -862,7 +1013,7 @@ pub fn resolveViaDot(
     defer c.SSL_CTX_free(ssl_ctx);
 
     const deadline_ms = timer.nowMs() + @as(i64, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
-    const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, null, deadline_ms, null)) orelse return null;
+    const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, null, deadline_ms, null, null, null)) orelse return null;
     var dead_fatal = false;
     defer {
         if (!dead_fatal) {
@@ -881,7 +1032,8 @@ pub const DotConn = struct {
     fd: os_compat.posix.system.fd_t,
     ssl: *c.SSL,
     last_used_ms: i64,
-    last_cached_session: ?*c.SSL_SESSION = null,
+    last_cached_ticket_gen: usize = 0,
+    cached_initial_session: bool = false,
     dead_fatal: bool = false,
 
     pub fn isDead(self: DotConn) bool {
@@ -916,9 +1068,6 @@ pub const DotConn = struct {
     }
 
     pub fn close(self: DotConn) void {
-        if (self.last_cached_session) |sess| {
-            c.SSL_SESSION_free(sess);
-        }
         if (!self.dead_fatal) {
             _ = c.SSL_shutdown(self.ssl);
         }
@@ -932,6 +1081,7 @@ pub const DotConn = struct {
 pub const SingleDotPool = struct {
     conns: std.ArrayList(DotConn),
     cached_session: ?*c.SSL_SESSION = null,
+    cached_session_expires_ms: i64 = 0,
     active_leases: usize = 0,
     last_used_ms: i64 = 0,
 
@@ -944,6 +1094,7 @@ pub const SingleDotPool = struct {
             c.SSL_SESSION_free(sess);
             self.cached_session = null;
         }
+        self.cached_session_expires_ms = 0;
     }
 };
 
@@ -1261,6 +1412,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         new_pool.* = .{
             .conns = .empty,
             .cached_session = null,
+            .cached_session_expires_ms = 0,
             .active_leases = 0,
             .last_used_ms = timer.nowMs(),
         };
@@ -1340,23 +1492,16 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         var should_close = dead;
         var updated = conn;
 
-        var new_sess_to_cache: ?*c.SSL_SESSION = null;
+        var new_cloned: ?ClonedSession = null;
         if (!dead) {
-            if (c.SSL_get1_session(conn.ssl)) |new_sess| {
-                if (updated.last_cached_session == null or updated.last_cached_session.? != new_sess) {
-                    if (c.SSL_SESSION_is_resumable(new_sess) == 1) {
-                        new_sess_to_cache = new_sess;
-                    } else {
-                        c.SSL_SESSION_free(new_sess);
-                    }
-                } else {
-                    c.SSL_SESSION_free(new_sess);
-                }
-            }
+            new_cloned = extractFreshCacheableSession(
+                conn.ssl,
+                updated.last_cached_ticket_gen,
+                updated.cached_initial_session,
+            );
         }
 
         var old_pool_sess_to_free: ?*c.SSL_SESSION = null;
-        var old_last_sess_to_free: ?*c.SSL_SESSION = null;
         lock_blk: {
             self.lock.lock();
             defer self.lock.unlock();
@@ -1373,13 +1518,13 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
             if (pool.active_leases > 0) pool.active_leases -= 1;
             pool.last_used_ms = now;
 
-            if (new_sess_to_cache) |sess| {
-                const held_ref = (c.SSL_SESSION_up_ref(sess) == 1);
+            if (new_cloned) |cloned| {
                 old_pool_sess_to_free = pool.cached_session;
-                pool.cached_session = sess;
-                new_sess_to_cache = null;
-                old_last_sess_to_free = updated.last_cached_session;
-                updated.last_cached_session = if (held_ref) sess else null;
+                pool.cached_session = cloned.session;
+                pool.cached_session_expires_ms = cloned.expires_ms;
+                updated.last_cached_ticket_gen = cloned.ticket_gen;
+                updated.cached_initial_session = true;
+                new_cloned = null;
             }
 
             if (!dead) {
@@ -1396,11 +1541,8 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
         if (old_pool_sess_to_free) |old| {
             c.SSL_SESSION_free(old);
         }
-        if (old_last_sess_to_free) |old| {
-            c.SSL_SESSION_free(old);
-        }
-        if (new_sess_to_cache) |sess| {
-            c.SSL_SESSION_free(sess);
+        if (new_cloned) |cloned| {
+            c.SSL_SESSION_free(cloned.session);
         }
         if (should_close) {
             updated.close();
@@ -1413,20 +1555,55 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
     }
 
     fn getCachedSession(self: *DotConnectionPool, key: []const u8) ?*c.SSL_SESSION {
-        self.lock.lock();
-        defer self.lock.unlock();
+        const now = timer.nowMs();
+        var expired_to_free: ?*c.SSL_SESSION = null;
+        const result: ?*c.SSL_SESSION = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
 
-        if (self.pools.getPtr(key)) |pool_ptr| {
-            if (pool_ptr.*.cached_session) |sess| {
-                if (c.SSL_SESSION_up_ref(sess) == 1) {
-                    return sess;
+            if (self.pools.getPtr(key)) |pool_ptr| {
+                const pool = pool_ptr.*;
+                if (pool.cached_session) |sess| {
+                    if (pool.cached_session_expires_ms > 0 and now >= pool.cached_session_expires_ms) {
+                        expired_to_free = sess;
+                        pool.cached_session = null;
+                        pool.cached_session_expires_ms = 0;
+                        break :blk null;
+                    }
+                    if (c.SSL_SESSION_up_ref(sess) == 1) {
+                        break :blk sess;
+                    }
+                }
+            }
+            break :blk null;
+        };
+        if (expired_to_free) |old| {
+            c.SSL_SESSION_free(old);
+        }
+        return result;
+    }
+
+    fn invalidateCachedSession(self: *DotConnectionPool, key: []const u8, failed_sess: *c.SSL_SESSION) void {
+        var old_to_free: ?*c.SSL_SESSION = null;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+
+            if (self.pools.getPtr(key)) |pool_ptr| {
+                const pool = pool_ptr.*;
+                if (pool.cached_session == failed_sess) {
+                    old_to_free = pool.cached_session;
+                    pool.cached_session = null;
+                    pool.cached_session_expires_ms = 0;
                 }
             }
         }
-        return null;
+        if (old_to_free) |old| {
+            c.SSL_SESSION_free(old);
+        }
     }
 
-    fn cacheSession(self: *DotConnectionPool, key: []const u8, session: *c.SSL_SESSION) void {
+    fn cacheSession(self: *DotConnectionPool, key: []const u8, session: *c.SSL_SESSION, expires_ms: i64) void {
         var old_to_free: ?*c.SSL_SESSION = null;
         var reject_session = false;
         {
@@ -1439,6 +1616,7 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
                 pool.last_used_ms = timer.nowMs();
                 old_to_free = pool.cached_session;
                 pool.cached_session = session;
+                pool.cached_session_expires_ms = expires_ms;
             } else |_| {
                 reject_session = true;
             }
@@ -1463,34 +1641,40 @@ pub const DotConnectionPool = if (build_options.enable_tls) struct {
     ) !?DotConn {
         const cached_sess = self.getCachedSession(key);
         defer if (cached_sess) |s| c.SSL_SESSION_free(s);
-        const conn = (try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, cached_sess, deadline_ms, cancel)) orelse return null;
 
-        var last_sess: ?*c.SSL_SESSION = null;
+        var resumed_failed = false;
+        var session_apply_failed = false;
+        var conn_opt = try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, cached_sess, deadline_ms, cancel, &resumed_failed, &session_apply_failed);
         if (cached_sess) |cs| {
-            if (c.SSL_SESSION_up_ref(cs) == 1) {
-                last_sess = cs;
+            if (session_apply_failed) {
+                self.invalidateCachedSession(key, cs);
             }
         }
-        if (c.SSL_get1_session(conn.ssl)) |sess| {
-            if (last_sess == null or last_sess.? != sess) {
-                if (c.SSL_SESSION_is_resumable(sess) == 1) {
-                    const held_ref = (c.SSL_SESSION_up_ref(sess) == 1);
-                    self.cacheSession(key, sess);
-                    if (last_sess) |old| c.SSL_SESSION_free(old);
-                    last_sess = if (held_ref) sess else null;
-                } else {
-                    c.SSL_SESSION_free(sess);
-                }
-            } else {
-                c.SSL_SESSION_free(sess);
+        if (conn_opt == null and cached_sess != null and resumed_failed) {
+            // Evict rejected/corrupt cached ticket and fall back to a clean full handshake.
+            self.invalidateCachedSession(key, cached_sess.?);
+            const eff_deadline = if (cancel) |cs| cs.effectiveDeadline(deadline_ms) else deadline_ms;
+            const is_cancelled = if (cancel) |cs| cs.isCancelled() else false;
+            if (!is_cancelled and timer.nowMs() < eff_deadline) {
+                conn_opt = try connectAndHandshakeDot(ssl_ctx, addr, hostname, opts, null, deadline_ms, cancel, null, null);
             }
+        }
+        const conn = conn_opt orelse return null;
+
+        var last_ticket_gen: usize = 0;
+        var cached_initial = false;
+        if (extractFreshCacheableSession(conn.ssl, 0, false)) |cloned| {
+            last_ticket_gen = cloned.ticket_gen;
+            cached_initial = true;
+            self.cacheSession(key, cloned.session, cloned.expires_ms);
         }
 
         return DotConn{
             .fd = conn.fd,
             .ssl = conn.ssl,
             .last_used_ms = timer.nowMs(),
-            .last_cached_session = last_sess,
+            .last_cached_ticket_gen = last_ticket_gen,
+            .cached_initial_session = cached_initial,
         };
     }
 
@@ -1873,4 +2057,208 @@ test "tls: createClientSslCtx configures ALPN dot wire format successfully" {
     if (!build_options.enable_tls) return;
     const ctx = try createClientSslCtx(false, null, "\x03dot");
     defer c.SSL_CTX_free(ctx);
+}
+
+test "tls: DotConnectionPool evicts expired session and CAS-invalidates matching pointer" {
+    if (!build_options.enable_tls) return;
+    const TestC = struct {
+        extern "c" fn wolfSSL_SESSION_new() ?*c.SSL_SESSION;
+    };
+    ensureWolfsslInit();
+
+    const allocator = std.testing.allocator;
+    var pool = DotConnectionPool.init(allocator, 4, 5000);
+    defer pool.deinit();
+
+    const s1 = TestC.wolfSSL_SESSION_new() orelse return error.OutOfMemory;
+    const s2 = TestC.wolfSSL_SESSION_new() orelse {
+        c.SSL_SESSION_free(s1);
+        return error.OutOfMemory;
+    };
+    defer c.SSL_SESSION_free(s2);
+
+    // 1. Cache s1 with future expiry -> retrievable
+    pool.cacheSession("test-key", s1, timer.nowMs() + 60_000);
+    if (pool.getCachedSession("test-key")) |got| {
+        try std.testing.expectEqual(s1, got);
+        c.SSL_SESSION_free(got);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    // 2. CAS invalidation with non-matching pointer s2 must NOT evict s1
+    pool.invalidateCachedSession("test-key", s2);
+    if (pool.getCachedSession("test-key")) |got| {
+        try std.testing.expectEqual(s1, got);
+        c.SSL_SESSION_free(got);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    // 3. CAS invalidation with matching pointer s1 evicts it
+    pool.invalidateCachedSession("test-key", s1);
+    try std.testing.expect(pool.getCachedSession("test-key") == null);
+
+    // 4. Expired session is evicted on getCachedSession
+    const s3 = TestC.wolfSSL_SESSION_new() orelse return error.OutOfMemory;
+    pool.cacheSession("test-key", s3, timer.nowMs() - 1);
+    try std.testing.expect(pool.getCachedSession("test-key") == null);
+}
+
+test "tls: DotConnectionPool TLS 1.3 resumption survives missing NewSessionTicket and recovers after decrypt_error" {
+    if (!build_options.enable_tls or os_compat.is_windows) return;
+
+    const SrvC = struct {
+        extern "c" fn wolfTLS_server_method() ?*const c.SSL_METHOD;
+        extern "c" fn wolfSSL_CTX_use_certificate_buffer(ctx: *c.SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
+        extern "c" fn wolfSSL_CTX_use_PrivateKey_buffer(ctx: *c.SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
+        extern "c" fn wolfSSL_CTX_UseSessionTicket(ctx: *c.SSL_CTX) c_int;
+        extern "c" fn wolfSSL_CTX_set_num_tickets(ctx: *c.SSL_CTX, num: c_int) c_int;
+        extern "c" fn wolfSSL_accept(ssl: *c.SSL) c_int;
+        extern "c" fn wolfSSL_no_ticket_TLSv13(ssl: *c.SSL) c_int;
+        extern "c" fn wolfSSL_session_reused(ssl: *c.SSL) c_int;
+        const SSL_FILETYPE_PEM: c_int = 1;
+    };
+
+    ensureWolfsslInit();
+    const meth = SrvC.wolfTLS_server_method() orelse return error.SslInitFailed;
+    const srv_ctx = c.SSL_CTX_new(meth) orelse return error.SslInitFailed;
+    defer c.SSL_CTX_free(srv_ctx);
+
+    const test_cert_pem =
+        "-----BEGIN CERTIFICATE-----\n" ++
+        "MIIBfTCCASOgAwIBAgIUe1DeHRnSaG+2takm+YoeqD/HEtMwCgYIKoZIzj0EAwIw\n" ++
+        "FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTA0MjMyOFoXDTM2MTEyODA0\n" ++
+        "MjMyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n" ++
+        "AQcDQgAECZZCISdpej+E0cuSSKdAi6DIIkDnVWXfMMqPCJm+8qTcyHwm7d2783rw\n" ++
+        "iqcmbURo7TrV3Bw8074FKKz5HXsxRKNTMFEwHQYDVR0OBBYEFIAkWfP1bVS6cMKw\n" ++
+        "Cor2EyjqYBomMB8GA1UdIwQYMBaAFIAkWfP1bVS6cMKwCor2EyjqYBomMA8GA1Ud\n" ++
+        "EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgBlxiUcxpnVYWfy0hvf6PJg4H\n" ++
+        "Iu3UcbYUeZDJHHuyOfoCIQCo8qybuha4dIQ5ggBT/lpOog8NJuQgaJBGCT97/eDY\n" ++
+        "Cw==\n" ++
+        "-----END CERTIFICATE-----\n";
+    const test_key_pem =
+        "-----BEGIN PRIVATE KEY-----\n" ++
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY0kKubjaoSVP67dt\n" ++
+        "F+dk6fwqiSMaq0TwRjsJ+SZS4/ihRANCAAQJlkIhJ2l6P4TRy5JIp0CLoMgiQOdV\n" ++
+        "Zd8wyo8Imb7ypNzIfCbt3bvzevCKpyZtRGjtOtXcHDzTvgUorPkdezFE\n" ++
+        "-----END PRIVATE KEY-----\n";
+    try std.testing.expectEqual(@as(c_int, 1), SrvC.wolfSSL_CTX_use_certificate_buffer(srv_ctx, test_cert_pem.ptr, @intCast(test_cert_pem.len), SrvC.SSL_FILETYPE_PEM));
+    try std.testing.expectEqual(@as(c_int, 1), SrvC.wolfSSL_CTX_use_PrivateKey_buffer(srv_ctx, test_key_pem.ptr, @intCast(test_key_pem.len), SrvC.SSL_FILETYPE_PEM));
+    _ = c.SSL_CTX_ctrl(srv_ctx, 123, 0x0304, null); // TLS 1.3 only
+    _ = SrvC.wolfSSL_CTX_UseSessionTicket(srv_ctx);
+    _ = SrvC.wolfSSL_CTX_set_num_tickets(srv_ctx, 1);
+
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
+
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.testing.expect(os_compat.posix.errno(os_compat.posix.system.bind(listen_fd, @ptrCast(&sa_in), @sizeOf(os_compat.posix.sockaddr.in))) == .SUCCESS);
+    try std.testing.expect(os_compat.posix.errno(os_compat.posix.system.listen(listen_fd, 8)) == .SUCCESS);
+
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @ptrCast(&bound_sa), &bound_len);
+    const port = std.mem.bigToNative(u16, bound_sa.port);
+    const addr = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+
+    var conn2_reused: std.atomic.Value(bool) = .init(false);
+    var conn3_reused: std.atomic.Value(bool) = .init(false);
+    var conn4_retry_full: std.atomic.Value(bool) = .init(false);
+
+    const Server = struct {
+        fn handleDotOnce(ctx: *c.SSL_CTX, lfd: os_compat.posix.system.fd_t, disable_ticket: bool, out_reused: ?*std.atomic.Value(bool)) void {
+            const cfd_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(cfd_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(cfd_rc);
+            defer _ = os_compat.posix.system.close(cfd);
+
+            const ssl = c.SSL_new(ctx) orelse return;
+            defer c.SSL_free(ssl);
+            if (disable_ticket) {
+                _ = SrvC.wolfSSL_no_ticket_TLSv13(ssl);
+            }
+            if (c.SSL_set_fd(ssl, cfd) != 1) return;
+            if (SrvC.wolfSSL_accept(ssl) != 1) return;
+            if (out_reused) |flag| {
+                flag.store(SrvC.wolfSSL_session_reused(ssl) == 1, .release);
+            }
+
+            var req: [64]u8 = undefined;
+            const n = c.SSL_read(ssl, &req, @intCast(req.len));
+            if (n < 14) return;
+            var resp = [_]u8{ 0, 12, req[2], req[3], 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0 };
+            _ = c.SSL_write(ssl, &resp, @intCast(resp.len));
+            _ = c.SSL_shutdown(ssl);
+        }
+
+        fn sendDecryptErrorAndClose(lfd: os_compat.posix.system.fd_t) void {
+            const cfd_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(cfd_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(cfd_rc);
+            defer _ = os_compat.posix.system.close(cfd);
+
+            var ch_buf: [2048]u8 = undefined;
+            _ = os_compat.posix.system.read(cfd, &ch_buf, ch_buf.len);
+            // Exact fatal TLS 1.3 decrypt_error alert (0x33) returned by Cloudflare/Google on bad PSK binder.
+            const alert = [_]u8{ 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x33 };
+            _ = os_compat.posix.system.write(cfd, &alert, alert.len);
+        }
+
+        fn run(
+            ctx: *c.SSL_CTX,
+            lfd: os_compat.posix.system.fd_t,
+            c2_reused: *std.atomic.Value(bool),
+            c3_reused: *std.atomic.Value(bool),
+            c4_full: *std.atomic.Value(bool),
+        ) void {
+            // Conn 1: full handshake + issues TLS 1.3 NewSessionTicket, then closes.
+            handleDotOnce(ctx, lfd, false, null);
+            // Conn 2: resumed handshake, suppresses NewSessionTicket (previously poisoned cached_session!).
+            handleDotOnce(ctx, lfd, true, c2_reused);
+            // Conn 3: resumed handshake again; must succeed without decrypt_error!
+            handleDotOnce(ctx, lfd, true, c3_reused);
+            // Conn 4a: inject fatal decrypt_error alert on resumed ClientHello.
+            sendDecryptErrorAndClose(lfd);
+            // Conn 4b: automatic retry must perform a clean full handshake (not resumed).
+            var retry_reused: std.atomic.Value(bool) = .init(true);
+            handleDotOnce(ctx, lfd, false, &retry_reused);
+            c4_full.store(!retry_reused.load(.acquire), .release);
+        }
+    };
+
+    const srv_thread = try std.Thread.spawn(.{}, Server.run, .{ srv_ctx, listen_fd, &conn2_reused, &conn3_reused, &conn4_retry_full });
+    var srv_joined = false;
+    defer if (!srv_joined) srv_thread.join();
+
+    const allocator = std.testing.allocator;
+    // idle_timeout_ms=10 so we can flush idle conns between calls via pruneIdle / server close.
+    var pool = DotConnectionPool.init(allocator, 4, 5000);
+    defer pool.deinit();
+
+    const opts = transport.UpstreamOptions{ .cert_verify = false };
+    const tx_ids = [_][2]u8{ .{ 0x11, 0x11 }, .{ 0x22, 0x22 }, .{ 0x33, 0x33 }, .{ 0x44, 0x44 } };
+    for (tx_ids) |id| {
+        const q = [_]u8{ id[0], id[1], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const resp = (try pool.resolve(allocator, &q, addr, "localhost", opts, 3000)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(resp);
+        try std.testing.expectEqual(id[0], resp[0]);
+        try std.testing.expectEqual(id[1], resp[1]);
+        // Give the peer's FIN a brief moment to arrive so the next query opens a fresh TLS connection.
+        var req = os_compat.posix.timespec{ .sec = 0, .nsec = 15_000_000 };
+        _ = os_compat.posix.system.nanosleep(&req, null);
+    }
+
+    srv_thread.join();
+    srv_joined = true;
+
+    try std.testing.expect(conn2_reused.load(.acquire));
+    try std.testing.expect(conn3_reused.load(.acquire));
+    try std.testing.expect(conn4_retry_full.load(.acquire));
 }

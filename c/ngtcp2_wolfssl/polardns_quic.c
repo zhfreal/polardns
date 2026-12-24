@@ -648,6 +648,10 @@ WOLFSSL_CTX *polardns_quic_client_ctx_new(
         wolfSSL_CTX_free(ctx);
         return NULL;
     }
+    /* DoH3/DoQ client connections do not resume TLS sessions; disable wolfSSL's
+     * internal global session cache so server NewSessionTicket messages do not
+     * contend on or populate unused cache entries. */
+    wolfSSL_CTX_set_session_cache_mode(ctx, WOLFSSL_SESS_CACHE_OFF);
     if (insecure_skip_verify) {
         wolfSSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     } else {

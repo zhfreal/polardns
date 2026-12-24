@@ -1809,14 +1809,11 @@ const DohConn = struct {
     keep_alive_ok: bool = true,
     dead: bool = false,
     hpack_dyn: HpackDynTable = .{},
-    last_cached_session: ?*tls.c.SSL_SESSION = null,
+    last_cached_ticket_gen: usize = 0,
+    cached_initial_session: bool = false,
 
     fn close(self: *DohConn) void {
         if (build_options.enable_tls) {
-            if (self.last_cached_session) |sess| {
-                tls.c.SSL_SESSION_free(sess);
-                self.last_cached_session = null;
-            }
             if (self.io.ssl) |ssl| {
                 if (!self.io.dead_fatal) {
                     _ = tls.c.SSL_shutdown(ssl);
@@ -2463,6 +2460,7 @@ const SingleDohPool = struct {
     active_leases: usize = 0,
     in_use_refs: usize = 0,
     cached_session: ?*tls.c.SSL_SESSION = null,
+    cached_session_expires_ms: i64 = 0,
     last_used_ms: i64 = 0,
 
     fn deinit(self: *SingleDohPool, allocator: std.mem.Allocator) void {
@@ -2471,6 +2469,7 @@ const SingleDohPool = struct {
         self.conns = .empty;
         const sess = self.cached_session;
         self.cached_session = null;
+        self.cached_session_expires_ms = 0;
         self.lock.unlock();
 
         for (conns.items) |*conn| {
@@ -2962,25 +2961,18 @@ pub const DohClientPool = struct {
         const unusable = c.dead or !c.keep_alive_ok or c.io.fd < 0;
         var should_close = unusable;
 
-        var new_sess_to_cache: ?*tls.c.SSL_SESSION = null;
-        if (build_options.enable_tls and !unusable) {
+        var new_cloned: ?tls.ClonedSession = null;
+        if (build_options.enable_tls and !c.dead and !c.io.dead_fatal and c.io.fd >= 0) {
             if (c.io.ssl) |ssl| {
-                if (tls.c.SSL_get1_session(ssl)) |new_sess| {
-                    if (c.last_cached_session == null or c.last_cached_session.? != new_sess) {
-                        if (tls.c.SSL_SESSION_is_resumable(new_sess) == 1) {
-                            new_sess_to_cache = new_sess;
-                        } else {
-                            tls.c.SSL_SESSION_free(new_sess);
-                        }
-                    } else {
-                        tls.c.SSL_SESSION_free(new_sess);
-                    }
-                }
+                new_cloned = tls.extractFreshCacheableSession(
+                    ssl,
+                    c.last_cached_ticket_gen,
+                    c.cached_initial_session,
+                );
             }
         }
 
         var old_pool_sess_to_free: ?*tls.c.SSL_SESSION = null;
-        var old_last_sess_to_free: ?*tls.c.SSL_SESSION = null;
         const pool_opt = self.acquirePoolRef(key, false) catch null;
         if (pool_opt) |p| {
             defer self.releasePoolRef(p);
@@ -2989,13 +2981,13 @@ pub const DohClientPool = struct {
             if (p.active_leases > 0) p.active_leases -= 1;
 
             if (build_options.enable_tls) {
-                if (new_sess_to_cache) |sess| {
-                    const held_ref = (tls.c.SSL_SESSION_up_ref(sess) == 1);
+                if (new_cloned) |cloned| {
                     old_pool_sess_to_free = p.cached_session;
-                    p.cached_session = sess;
-                    new_sess_to_cache = null;
-                    old_last_sess_to_free = c.last_cached_session;
-                    c.last_cached_session = if (held_ref) sess else null;
+                    p.cached_session = cloned.session;
+                    p.cached_session_expires_ms = cloned.expires_ms;
+                    c.last_cached_ticket_gen = cloned.ticket_gen;
+                    c.cached_initial_session = true;
+                    new_cloned = null;
                 }
             }
 
@@ -3014,8 +3006,7 @@ pub const DohClientPool = struct {
         }
         if (build_options.enable_tls) {
             if (old_pool_sess_to_free) |old| tls.c.SSL_SESSION_free(old);
-            if (old_last_sess_to_free) |old| tls.c.SSL_SESSION_free(old);
-            if (new_sess_to_cache) |sess| tls.c.SSL_SESSION_free(sess);
+            if (new_cloned) |cloned| tls.c.SSL_SESSION_free(cloned.session);
         }
         if (should_close) {
             c.close();
@@ -3040,37 +3031,185 @@ pub const DohClientPool = struct {
         const p = (self.acquirePoolRef(key, false) catch return null) orelse return null;
         defer self.releasePoolRef(p);
 
-        p.lock.lock();
-        defer p.lock.unlock();
-        if (p.cached_session) |sess| {
-            if (tls.c.SSL_SESSION_up_ref(sess) == 1) {
-                return sess;
+        const now = timer.nowMs();
+        var expired_to_free: ?*tls.c.SSL_SESSION = null;
+        const result: ?*tls.c.SSL_SESSION = blk: {
+            p.lock.lock();
+            defer p.lock.unlock();
+            if (p.cached_session) |sess| {
+                if (p.cached_session_expires_ms > 0 and now >= p.cached_session_expires_ms) {
+                    expired_to_free = sess;
+                    p.cached_session = null;
+                    p.cached_session_expires_ms = 0;
+                    break :blk null;
+                }
+                if (tls.c.SSL_SESSION_up_ref(sess) == 1) {
+                    break :blk sess;
+                }
             }
-        }
-        return null;
+            break :blk null;
+        };
+        if (expired_to_free) |old| tls.c.SSL_SESSION_free(old);
+        return result;
     }
 
-    fn cacheSession(self: *DohClientPool, key: []const u8, ssl: *tls.c.SSL) void {
+    fn invalidateCachedSession(self: *DohClientPool, key: []const u8, failed_sess: *tls.c.SSL_SESSION) void {
         if (!build_options.enable_tls) return;
-        const sess = tls.c.SSL_get1_session(ssl) orelse return;
-        if (tls.c.SSL_SESSION_is_resumable(sess) != 1) {
-            tls.c.SSL_SESSION_free(sess);
-            return;
+        const p = (self.acquirePoolRef(key, false) catch return) orelse return;
+        defer self.releasePoolRef(p);
+
+        var old_to_free: ?*tls.c.SSL_SESSION = null;
+        p.lock.lock();
+        if (p.cached_session == failed_sess) {
+            old_to_free = p.cached_session;
+            p.cached_session = null;
+            p.cached_session_expires_ms = 0;
         }
+        p.lock.unlock();
+        if (old_to_free) |old| tls.c.SSL_SESSION_free(old);
+    }
+
+    fn cacheClonedSession(self: *DohClientPool, key: []const u8, cloned: tls.ClonedSession) void {
+        if (!build_options.enable_tls) return;
         const p = (self.acquirePoolRef(key, false) catch {
-            tls.c.SSL_SESSION_free(sess);
+            tls.c.SSL_SESSION_free(cloned.session);
             return;
         }) orelse {
-            tls.c.SSL_SESSION_free(sess);
+            tls.c.SSL_SESSION_free(cloned.session);
             return;
         };
         defer self.releasePoolRef(p);
 
         p.lock.lock();
         const old = p.cached_session;
-        p.cached_session = sess;
+        p.cached_session = cloned.session;
+        p.cached_session_expires_ms = cloned.expires_ms;
         p.lock.unlock();
         if (old) |o| tls.c.SSL_SESSION_free(o);
+    }
+
+    fn connectFreshOnce(
+        self: *DohClientPool,
+        url: *const ParsedDohUrl,
+        target_ip_opt: ?net.IpAddress,
+        connect_addr: net.IpAddress,
+        proxy_opt: ?ProxySpec,
+        opts: UpstreamOptions,
+        deadline_ms: i64,
+        key: []const u8,
+        cached_session: ?*tls.c.SSL_SESSION,
+        cancel: ?CancelSignal,
+        out_resumed_handshake_failed: ?*bool,
+        out_session_apply_failed: ?*bool,
+    ) !?DohConn {
+        if (cancel) |c| {
+            if (c.isCancelled()) return null;
+        }
+        const rem = deadline_ms - timer.nowMs();
+        if (rem <= 0) return null;
+
+        var tcp_conn = connection_pool.connectNonBlockingCancel(connect_addr, opts.mark, @intCast(rem), true, cancel) catch return null;
+        var conn_handed_off = false;
+        defer if (!conn_handed_off) tcp_conn.close();
+
+        var io = IoStream{ .fd = tcp_conn.fd };
+        if (proxy_opt) |proxy| {
+            const tun_ok = switch (proxy.kind) {
+                .http_connect => tunnelHttpConnect(&io, proxy, url.host, url.port, deadline_ms, cancel) catch false,
+                .socks5, .socks5h => tunnelSocks5(&io, proxy, url.host, url.port, target_ip_opt, deadline_ms, cancel) catch false,
+            };
+            if (!tun_ok) return null;
+        }
+
+        var is_h2 = false;
+        var last_ticket_gen: usize = 0;
+        var cached_initial = false;
+        if (url.is_https and build_options.enable_tls) {
+            const ctx = try self.getOrCreateSslCtx(opts.cert_verify, opts.ca_certs);
+            defer tls.c.SSL_CTX_free(ctx);
+            const ssl = tls.c.SSL_new(ctx) orelse {
+                tls.c.ERR_clear_error();
+                return null;
+            };
+            var ssl_handed_off = false;
+            defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
+
+            const native_fd = os_compat.nativeSocketForSsl(tcp_conn.fd);
+            if (native_fd < 0 or tls.c.SSL_set_fd(ssl, native_fd) != 1) {
+                tls.c.ERR_clear_error();
+                return null;
+            }
+            const verify_addr = target_ip_opt orelse connect_addr;
+            if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) {
+                tls.c.ERR_clear_error();
+                return null;
+            }
+
+            tls.installSessionTicketTracker(ssl);
+
+            var applied_cached_session = false;
+            if (cached_session) |cached| {
+                applied_cached_session = tls.applyDetachedSession(ssl, cached);
+                if (!applied_cached_session) {
+                    if (out_session_apply_failed) |p| p.* = true;
+                }
+            }
+
+            while (true) {
+                if (cancel) |c| {
+                    if (c.isCancelled()) return null;
+                }
+                tls.c.ERR_clear_error();
+                const ret = tls.c.SSL_connect(ssl);
+                if (ret == 1) break;
+                const err = tls.c.SSL_get_error(ssl, ret);
+                if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
+                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
+                    switch (pollFdDeadlineCancel(tcp_conn.fd, ev, deadline_ms, cancel)) {
+                        .ready => continue,
+                        .cancelled => return null,
+                        .timed_out_or_failed => {
+                            if (applied_cached_session and timer.nowMs() < deadline_ms) {
+                                if (out_resumed_handshake_failed) |p| p.* = true;
+                            }
+                            return null;
+                        },
+                    }
+                } else {
+                    tls.c.ERR_clear_error();
+                    if (applied_cached_session) {
+                        if (out_resumed_handshake_failed) |p| p.* = true;
+                    }
+                    return null;
+                }
+            }
+
+            if (tls.extractFreshCacheableSession(ssl, 0, false)) |cloned| {
+                last_ticket_gen = cloned.ticket_gen;
+                cached_initial = true;
+                self.cacheClonedSession(key, cloned);
+            }
+
+            var alpn_ptr: ?[*]const u8 = null;
+            var alpn_len: c_uint = 0;
+            tls.c.SSL_get0_alpn_selected(ssl, &alpn_ptr, &alpn_len);
+            if (alpn_ptr) |ap| {
+                if (alpn_len == 2 and std.mem.eql(u8, ap[0..2], "h2")) {
+                    is_h2 = true;
+                }
+            }
+            io.ssl = ssl;
+            ssl_handed_off = true;
+        }
+
+        conn_handed_off = true;
+        return DohConn{
+            .io = io,
+            .is_h2 = is_h2,
+            .last_used_ms = timer.nowMs(),
+            .last_cached_ticket_gen = last_ticket_gen,
+            .cached_initial_session = cached_initial,
+        };
     }
 
     fn connectFresh(
@@ -3103,89 +3242,32 @@ pub const DohClientPool = struct {
             break :blk self.resolveHostViaPool(proxy.host, proxy.port, opts.bootstrap, @intCast(rem_proxy)) orelse return null;
         } else target_ip_opt orelse return null;
 
-        const rem = deadline_ms - timer.nowMs();
-        if (rem <= 0) return null;
-
-        var tcp_conn = connection_pool.connectNonBlockingCancel(connect_addr, opts.mark, @intCast(rem), true, cancel) catch return null;
-        var conn_handed_off = false;
-        defer if (!conn_handed_off) tcp_conn.close();
-
-        var io = IoStream{ .fd = tcp_conn.fd };
-        if (proxy_opt) |proxy| {
-            const tun_ok = switch (proxy.kind) {
-                .http_connect => tunnelHttpConnect(&io, proxy, url.host, url.port, deadline_ms, cancel) catch false,
-                .socks5, .socks5h => tunnelSocks5(&io, proxy, url.host, url.port, target_ip_opt, deadline_ms, cancel) catch false,
-            };
-            if (!tun_ok) return null;
-        }
-
-        var is_h2 = false;
-        if (url.is_https and build_options.enable_tls) {
-            const ctx = try self.getOrCreateSslCtx(opts.cert_verify, opts.ca_certs);
-            defer tls.c.SSL_CTX_free(ctx);
-            const ssl = tls.c.SSL_new(ctx) orelse {
-                tls.c.ERR_clear_error();
-                return null;
-            };
-            var ssl_handed_off = false;
-            defer if (!ssl_handed_off) tls.c.SSL_free(ssl);
-
-            const native_fd = os_compat.nativeSocketForSsl(tcp_conn.fd);
-            if (native_fd < 0 or tls.c.SSL_set_fd(ssl, native_fd) != 1) {
-                tls.c.ERR_clear_error();
-                return null;
-            }
-            const verify_addr = target_ip_opt orelse connect_addr;
-            if (!tls.configureSslVerification(ssl, url.host, verify_addr, opts.cert_verify)) {
-                tls.c.ERR_clear_error();
-                return null;
-            }
-
-            if (self.getCachedSession(key)) |cached| {
-                defer tls.c.SSL_SESSION_free(cached);
-                _ = tls.c.SSL_set_session(ssl, cached);
-            }
-
-            while (true) {
-                if (cancel) |c| {
-                    if (c.isCancelled()) return null;
-                }
-                tls.c.ERR_clear_error();
-                const ret = tls.c.SSL_connect(ssl);
-                if (ret == 1) break;
-                const err = tls.c.SSL_get_error(ssl, ret);
-                if (err == tls.c.SSL_ERROR_WANT_READ or err == tls.c.SSL_ERROR_WANT_WRITE) {
-                    const ev: i16 = if (err == tls.c.SSL_ERROR_WANT_READ) os_compat.posix.POLL.IN else os_compat.posix.POLL.OUT;
-                    switch (pollFdDeadlineCancel(tcp_conn.fd, ev, deadline_ms, cancel)) {
-                        .ready => continue,
-                        .cancelled, .timed_out_or_failed => return null,
-                    }
-                } else {
-                    tls.c.ERR_clear_error();
-                    return null;
-                }
-            }
-
-            self.cacheSession(key, ssl);
-
-            var alpn_ptr: ?[*]const u8 = null;
-            var alpn_len: c_uint = 0;
-            tls.c.SSL_get0_alpn_selected(ssl, &alpn_ptr, &alpn_len);
-            if (alpn_ptr) |ap| {
-                if (alpn_len == 2 and std.mem.eql(u8, ap[0..2], "h2")) {
-                    is_h2 = true;
-                }
-            }
-            io.ssl = ssl;
-            ssl_handed_off = true;
-        }
-
-        conn_handed_off = true;
-        return DohConn{
-            .io = io,
-            .is_h2 = is_h2,
-            .last_used_ms = timer.nowMs(),
+        const cached_sess = if (url.is_https and build_options.enable_tls) self.getCachedSession(key) else null;
+        defer if (build_options.enable_tls) {
+            if (cached_sess) |s| tls.c.SSL_SESSION_free(s);
         };
+
+        var resumed_failed = false;
+        var session_apply_failed = false;
+        if (try self.connectFreshOnce(url, target_ip_opt, connect_addr, proxy_opt, opts, deadline_ms, key, cached_sess, cancel, &resumed_failed, &session_apply_failed)) |conn| {
+            if (build_options.enable_tls and session_apply_failed) {
+                if (cached_sess) |cs| self.invalidateCachedSession(key, cs);
+            }
+            return conn;
+        }
+        if (build_options.enable_tls and session_apply_failed) {
+            if (cached_sess) |cs| self.invalidateCachedSession(key, cs);
+        }
+
+        if (build_options.enable_tls and cached_sess != null and resumed_failed) {
+            // Evict rejected/corrupt cached ticket and retry once with a clean full handshake.
+            self.invalidateCachedSession(key, cached_sess.?);
+            const is_cancelled = if (cancel) |c| c.isCancelled() else false;
+            if (!is_cancelled and timer.nowMs() < deadline_ms) {
+                return self.connectFreshOnce(url, target_ip_opt, connect_addr, proxy_opt, opts, deadline_ms, key, null, cancel, null, null);
+            }
+        }
+        return null;
     }
 
     pub fn resolveWithIp(
@@ -3816,6 +3898,235 @@ test "transport: UpstreamProtocol.format preserves default and distinguishes mar
     try std.testing.expectEqualStrings("tls://dns.google:853#mark=7#bootstrap=9.9.9.9", try up_both.format(&b4));
     try std.testing.expect(up_both.dot.opts.cert_verify_set);
     try std.testing.expect(!up_both.dot.opts.cert_verify);
+}
+
+test "transport: DohClientPool evicts expired session and CAS-invalidates matching pointer" {
+    if (!build_options.enable_tls) return;
+    const TestC = struct {
+        extern "c" fn wolfSSL_SESSION_new() ?*tls.c.SSL_SESSION;
+    };
+    tls.ensureWolfsslInit();
+
+    const allocator = std.testing.allocator;
+    var pool = DohClientPool.init(allocator);
+    defer pool.deinit();
+
+    // Ensure SingleDohPool entry exists for "doh-test-key"
+    const p = (try pool.acquirePoolRef("doh-test-key", true)).?;
+    pool.releasePoolRef(p);
+
+    const s1 = TestC.wolfSSL_SESSION_new() orelse return error.OutOfMemory;
+    const s2 = TestC.wolfSSL_SESSION_new() orelse {
+        tls.c.SSL_SESSION_free(s1);
+        return error.OutOfMemory;
+    };
+    defer tls.c.SSL_SESSION_free(s2);
+
+    pool.cacheClonedSession("doh-test-key", .{
+        .session = s1,
+        .expires_ms = timer.nowMs() + 60_000,
+        .ticket_gen = 1,
+    });
+    if (pool.getCachedSession("doh-test-key")) |got| {
+        try std.testing.expectEqual(s1, got);
+        tls.c.SSL_SESSION_free(got);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    // Mismatched CAS must not evict s1
+    pool.invalidateCachedSession("doh-test-key", s2);
+    if (pool.getCachedSession("doh-test-key")) |got| {
+        try std.testing.expectEqual(s1, got);
+        tls.c.SSL_SESSION_free(got);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+
+    // Matching CAS evicts s1
+    pool.invalidateCachedSession("doh-test-key", s1);
+    try std.testing.expect(pool.getCachedSession("doh-test-key") == null);
+
+    // Expired session evicted on getCachedSession
+    const s3 = TestC.wolfSSL_SESSION_new() orelse return error.OutOfMemory;
+    pool.cacheClonedSession("doh-test-key", .{
+        .session = s3,
+        .expires_ms = timer.nowMs() - 1,
+        .ticket_gen = 2,
+    });
+    try std.testing.expect(pool.getCachedSession("doh-test-key") == null);
+}
+
+test "transport: DohClientPool TLS 1.3 resumption survives missing NewSessionTicket and recovers after decrypt_error" {
+    if (!build_options.enable_tls or os_compat.is_windows) return;
+
+    const SrvC = struct {
+        extern "c" fn wolfTLS_server_method() ?*const tls.c.SSL_METHOD;
+        extern "c" fn wolfSSL_CTX_use_certificate_buffer(ctx: *tls.c.SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
+        extern "c" fn wolfSSL_CTX_use_PrivateKey_buffer(ctx: *tls.c.SSL_CTX, in: [*]const u8, sz: c_long, format: c_int) c_int;
+        extern "c" fn wolfSSL_CTX_UseSessionTicket(ctx: *tls.c.SSL_CTX) c_int;
+        extern "c" fn wolfSSL_CTX_set_num_tickets(ctx: *tls.c.SSL_CTX, num: c_int) c_int;
+        extern "c" fn wolfSSL_accept(ssl: *tls.c.SSL) c_int;
+        extern "c" fn wolfSSL_no_ticket_TLSv13(ssl: *tls.c.SSL) c_int;
+        extern "c" fn wolfSSL_session_reused(ssl: *tls.c.SSL) c_int;
+        const SSL_FILETYPE_PEM: c_int = 1;
+    };
+
+    tls.ensureWolfsslInit();
+    const meth = SrvC.wolfTLS_server_method() orelse return error.SslInitFailed;
+    const srv_ctx = tls.c.SSL_CTX_new(meth) orelse return error.SslInitFailed;
+    defer tls.c.SSL_CTX_free(srv_ctx);
+
+    const test_cert_pem =
+        "-----BEGIN CERTIFICATE-----\n" ++
+        "MIIBfTCCASOgAwIBAgIUe1DeHRnSaG+2takm+YoeqD/HEtMwCgYIKoZIzj0EAwIw\n" ++
+        "FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTA0MjMyOFoXDTM2MTEyODA0\n" ++
+        "MjMyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n" ++
+        "AQcDQgAECZZCISdpej+E0cuSSKdAi6DIIkDnVWXfMMqPCJm+8qTcyHwm7d2783rw\n" ++
+        "iqcmbURo7TrV3Bw8074FKKz5HXsxRKNTMFEwHQYDVR0OBBYEFIAkWfP1bVS6cMKw\n" ++
+        "Cor2EyjqYBomMB8GA1UdIwQYMBaAFIAkWfP1bVS6cMKwCor2EyjqYBomMA8GA1Ud\n" ++
+        "EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgBlxiUcxpnVYWfy0hvf6PJg4H\n" ++
+        "Iu3UcbYUeZDJHHuyOfoCIQCo8qybuha4dIQ5ggBT/lpOog8NJuQgaJBGCT97/eDY\n" ++
+        "Cw==\n" ++
+        "-----END CERTIFICATE-----\n";
+    const test_key_pem =
+        "-----BEGIN PRIVATE KEY-----\n" ++
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY0kKubjaoSVP67dt\n" ++
+        "F+dk6fwqiSMaq0TwRjsJ+SZS4/ihRANCAAQJlkIhJ2l6P4TRy5JIp0CLoMgiQOdV\n" ++
+        "Zd8wyo8Imb7ypNzIfCbt3bvzevCKpyZtRGjtOtXcHDzTvgUorPkdezFE\n" ++
+        "-----END PRIVATE KEY-----\n";
+    try std.testing.expectEqual(@as(c_int, 1), SrvC.wolfSSL_CTX_use_certificate_buffer(srv_ctx, test_cert_pem.ptr, @intCast(test_cert_pem.len), SrvC.SSL_FILETYPE_PEM));
+    try std.testing.expectEqual(@as(c_int, 1), SrvC.wolfSSL_CTX_use_PrivateKey_buffer(srv_ctx, test_key_pem.ptr, @intCast(test_key_pem.len), SrvC.SSL_FILETYPE_PEM));
+    _ = tls.c.SSL_CTX_ctrl(srv_ctx, 123, 0x0304, null); // TLS 1.3 only
+    _ = SrvC.wolfSSL_CTX_UseSessionTicket(srv_ctx);
+    _ = SrvC.wolfSSL_CTX_set_num_tickets(srv_ctx, 1);
+
+    const s_rc = os_compat.posix.system.socket(os_compat.posix.AF.INET, os_compat.posix.SOCK.STREAM, 0);
+    try std.testing.expect(os_compat.posix.errno(s_rc) == .SUCCESS);
+    const listen_fd: os_compat.posix.system.fd_t = @intCast(s_rc);
+    defer _ = os_compat.posix.system.close(listen_fd);
+
+    var sa_in = os_compat.posix.sockaddr.in{
+        .family = os_compat.posix.AF.INET,
+        .port = 0,
+        .addr = @as(u32, @bitCast([4]u8{ 127, 0, 0, 1 })),
+    };
+    try std.testing.expect(os_compat.posix.errno(os_compat.posix.system.bind(listen_fd, @ptrCast(&sa_in), @sizeOf(os_compat.posix.sockaddr.in))) == .SUCCESS);
+    try std.testing.expect(os_compat.posix.errno(os_compat.posix.system.listen(listen_fd, 8)) == .SUCCESS);
+
+    var bound_sa: os_compat.posix.sockaddr.in = undefined;
+    var bound_len: os_compat.posix.socklen_t = @sizeOf(os_compat.posix.sockaddr.in);
+    _ = os_compat.posix.system.getsockname(listen_fd, @ptrCast(&bound_sa), &bound_len);
+    const port = std.mem.bigToNative(u16, bound_sa.port);
+
+    var conn2_reused: std.atomic.Value(bool) = .init(false);
+    var conn3_reused: std.atomic.Value(bool) = .init(false);
+    var conn4_retry_full: std.atomic.Value(bool) = .init(false);
+
+    const Server = struct {
+        fn handleDohOnce(ctx: *tls.c.SSL_CTX, lfd: os_compat.posix.system.fd_t, disable_ticket: bool, out_reused: ?*std.atomic.Value(bool)) void {
+            const cfd_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(cfd_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(cfd_rc);
+            defer _ = os_compat.posix.system.close(cfd);
+
+            const ssl = tls.c.SSL_new(ctx) orelse return;
+            defer tls.c.SSL_free(ssl);
+            if (disable_ticket) {
+                _ = SrvC.wolfSSL_no_ticket_TLSv13(ssl);
+            }
+            if (tls.c.SSL_set_fd(ssl, cfd) != 1) return;
+            if (SrvC.wolfSSL_accept(ssl) != 1) return;
+            if (out_reused) |flag| {
+                flag.store(SrvC.wolfSSL_session_reused(ssl) == 1, .release);
+            }
+
+            var req_buf: [2048]u8 = undefined;
+            var total: usize = 0;
+            var body_start: ?usize = null;
+            while (total < req_buf.len) {
+                const n = tls.c.SSL_read(ssl, req_buf[total..].ptr, @intCast(req_buf.len - total));
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (body_start == null) {
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |idx| {
+                        body_start = idx + 4;
+                    }
+                }
+                if (body_start) |bs| {
+                    if (total >= bs + 12) break;
+                }
+            }
+            const bs = body_start orelse return;
+            if (total < bs + 12) return;
+            const tx0 = req_buf[bs];
+            const tx1 = req_buf[bs + 1];
+
+            var resp_buf: [256]u8 = undefined;
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12\r\nConnection: close\r\n\r\n";
+            @memcpy(resp_buf[0..hdr.len], hdr);
+            const dns_body = [_]u8{ tx0, tx1, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0 };
+            @memcpy(resp_buf[hdr.len .. hdr.len + dns_body.len], &dns_body);
+            _ = tls.c.SSL_write(ssl, &resp_buf, @intCast(hdr.len + dns_body.len));
+            _ = tls.c.SSL_shutdown(ssl);
+        }
+
+        fn sendDecryptErrorAndClose(lfd: os_compat.posix.system.fd_t) void {
+            const cfd_rc = os_compat.posix.system.accept(lfd, null, null);
+            if (os_compat.posix.errno(cfd_rc) != .SUCCESS) return;
+            const cfd: os_compat.posix.system.fd_t = @intCast(cfd_rc);
+            defer _ = os_compat.posix.system.close(cfd);
+
+            var ch_buf: [2048]u8 = undefined;
+            _ = os_compat.posix.system.read(cfd, &ch_buf, ch_buf.len);
+            const alert = [_]u8{ 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x33 };
+            _ = os_compat.posix.system.write(cfd, &alert, alert.len);
+        }
+
+        fn run(
+            ctx: *tls.c.SSL_CTX,
+            lfd: os_compat.posix.system.fd_t,
+            c2_reused: *std.atomic.Value(bool),
+            c3_reused: *std.atomic.Value(bool),
+            c4_full: *std.atomic.Value(bool),
+        ) void {
+            handleDohOnce(ctx, lfd, false, null);
+            handleDohOnce(ctx, lfd, true, c2_reused);
+            handleDohOnce(ctx, lfd, true, c3_reused);
+            sendDecryptErrorAndClose(lfd);
+            var retry_reused: std.atomic.Value(bool) = .init(true);
+            handleDohOnce(ctx, lfd, false, &retry_reused);
+            c4_full.store(!retry_reused.load(.acquire), .release);
+        }
+    };
+
+    const srv_thread = try std.Thread.spawn(.{}, Server.run, .{ srv_ctx, listen_fd, &conn2_reused, &conn3_reused, &conn4_retry_full });
+    var srv_joined = false;
+    defer if (!srv_joined) srv_thread.join();
+
+    const allocator = std.testing.allocator;
+    var pool = DohClientPool.init(allocator);
+    defer pool.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/dns-query", .{port});
+    const opts = UpstreamOptions{ .cert_verify = false };
+
+    const tx_ids = [_][2]u8{ .{ 0xaa, 0x11 }, .{ 0xbb, 0x22 }, .{ 0xcc, 0x33 }, .{ 0xdd, 0x44 } };
+    for (tx_ids) |id| {
+        const q = [_]u8{ id[0], id[1], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const resp = (try pool.resolve(allocator, url, &q, opts, 3000)) orelse return error.TestUnexpectedResult;
+        defer allocator.free(resp);
+        try std.testing.expectEqual(id[0], resp[0]);
+        try std.testing.expectEqual(id[1], resp[1]);
+    }
+
+    srv_thread.join();
+    srv_joined = true;
+
+    try std.testing.expect(conn2_reused.load(.acquire));
+    try std.testing.expect(conn3_reused.load(.acquire));
+    try std.testing.expect(conn4_retry_full.load(.acquire));
 }
 
 test "transport: validateUpstreamResponse rejects QDCOUNT==0 when query has question" {
